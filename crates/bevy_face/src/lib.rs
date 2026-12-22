@@ -25,7 +25,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use face_core::{Detail, Face, FaceGenerator};
-use face_render::{FaceModel, Readback, Renderer, View};
+use face_render::{FaceModel, Framing, Readback, Renderer, View};
 
 pub use face_core::{
     self, Expression, Feature, Gaze, Kit, Presentation, Profile, Rgb, Trait, Variation,
@@ -275,6 +275,7 @@ impl Job {
         let view = View {
             camera: portrait.camera,
             lighting: portrait.lighting,
+            framing: Framing::Portrait,
             width: portrait.width.max(1),
             height: portrait.height.max(1),
             draft,

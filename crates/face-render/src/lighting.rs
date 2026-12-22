@@ -9,8 +9,24 @@ use crate::places::Place;
 use crate::uniforms::Uniforms;
 
 /// Sphere that holds everything that casts shadows (m).
-pub const VOLUME_CENTER: DVec3 = DVec3::new(0.0, 0.2, 0.0);
-pub const VOLUME_RADIUS: f64 = 0.36;
+#[derive(Clone, Copy, Debug)]
+pub struct Volume {
+    pub center: DVec3,
+    pub radius: f64,
+}
+
+impl Volume {
+    /// Head and shoulders.
+    pub const HEAD: Self = Self {
+        center: DVec3::new(0.0, 0.2, 0.0),
+        radius: 0.36,
+    };
+    /// Head to toe, with the arms away from the body.
+    pub const FIGURE: Self = Self {
+        center: DVec3::new(0.0, -0.42, 0.0),
+        radius: 1.0,
+    };
+}
 
 /// Where the portrait is taken: lights, surroundings and backdrop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -311,7 +327,7 @@ pub fn place_harmonics(place: &Place, drawn: &[f64; 27]) -> ([f64; 27], f64) {
 }
 
 /// Matrix of a parallel light that covers the whole volume.
-pub fn light_matrix(towards: DVec3) -> DMat4 {
+pub fn light_matrix(towards: DVec3, volume: &Volume) -> DMat4 {
     let DVec3 { x, y, z } = towards;
     // Must match `basis` in occlusion.frag.
     let sign = if z >= 0.0 { 1.0 } else { -1.0 };
@@ -319,7 +335,8 @@ pub fn light_matrix(towards: DVec3) -> DMat4 {
     let b = x * y * a;
     let tangent = DVec3::new(1.0 + sign * x * x * a, sign * b, -sign * x);
     let bitangent = DVec3::new(b, sign + y * y * a, -y);
-    let row = |axis: DVec3| (axis / VOLUME_RADIUS).extend(-axis.dot(VOLUME_CENTER) / VOLUME_RADIUS);
+    let Volume { center, radius } = *volume;
+    let row = |axis: DVec3| (axis / radius).extend(-axis.dot(center) / radius);
     DMat4::from_cols(row(tangent), row(bitangent), row(-towards), DVec4::W).transpose()
 }
 

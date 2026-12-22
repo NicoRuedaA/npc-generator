@@ -24,6 +24,7 @@ Batch options:
   --turn <degrees>   turn around the head; 0 is the front (22)
   --zoom <factor>    0.6 to 1.4 (1)
   --lens <factor>    0.5 is a close wide lens, 2 a telephoto lens (1)
+  --body <yes|no>    the whole player instead of a portrait (no)
   --output <folder>  where to save them (portraits)";
 
 fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
@@ -37,6 +38,7 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
         camera: Camera::default(),
         expression: None,
         gaze: None,
+        body: false,
     };
     for pair in arguments.chunks(2) {
         let [name, value] = pair else {
@@ -69,6 +71,13 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
             "--turn" => options.camera.yaw = decimal()?.to_radians(),
             "--zoom" => options.camera.distance = 1.0 / decimal()?,
             "--lens" => options.camera.lens = decimal()?,
+            "--body" => {
+                options.body = match value.as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    _ => return Err(format!("--body: neither yes nor no: {value}")),
+                }
+            }
             "--output" => options.output = value.into(),
             _ => return Err(format!("unknown option {name}")),
         }

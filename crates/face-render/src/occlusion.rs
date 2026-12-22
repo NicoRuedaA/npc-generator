@@ -5,8 +5,8 @@
 //! so this runs once per face.
 
 use crate::casters::{Casters, Stage, StrandCaster};
-use crate::lighting::{VOLUME_CENTER, VOLUME_RADIUS, directions};
-use crate::model::{FaceData, OCCLUDER_WIDTH, Solid};
+use crate::lighting::{Volume, directions};
+use crate::model::{FaceData, OCCLUDER_WIDTH};
 use crate::pipelines::{DEPTH_FORMAT, OCCLUSION_FORMAT};
 use crate::portrait::Renderer;
 use crate::uniforms::{Arena, Uniforms};
@@ -64,86 +64,94 @@ impl Renderer {
 
         // Everything that is drawn goes into one uniform buffer first.
         let mut arena = Arena::default();
-        let stage = Stage {
-            layout: &self.programs.depth.layout,
-            indices: &self.head_indices,
-            parts: &self.topology.parts,
-        };
-        let strands = [&face.hair, &face.beard]
-            .into_iter()
-            .flatten()
-            .map(|strands| StrandCaster {
-                strands,
-                index_count: strands.occluders,
-                width_scale: OCCLUDER_WIDTH,
-                coverage: 1.0,
-            });
-        let casters = Casters {
-            strands: strands.collect(),
-            lashes: false,
-            eyes: true,
-            envelope: true,
-            skip_socket: false,
-        };
-        let pipelines = &self.pipelines.occlusion_shadows;
-        let maps: Vec<_> = directions(DIRECTIONS)
-            .map(|direction| stage.casters(&mut arena, pipelines, face, direction, SIZE, &casters))
-            .collect();
-
         let texture_size = [WIDTH as i32, height as i32];
         let texel = 1.0 / f64::from(SIZE);
         let axes: Vec<f64> = directions(DIRECTIONS).flat_map(|d| d.to_array()).collect();
-        let mut gather = Uniforms::new(&self.programs.occlusion.layout);
-        gather
-            .set("uAoDirections", &axes)
-            .set("uVolume", &VOLUME_CENTER.extend(VOLUME_RADIUS).to_array())
-            .set(
-                "uBias",
-                &[2.0 * VOLUME_RADIUS * texel * 1.25, 1.5 * texel, texel],
-            )
-            .set_int("uTarget", &texture_size);
-        let mut average = Uniforms::new(&self.programs.smooth.layout);
-        average.set_int("uTarget", &texture_size);
         let blocks = &face.blocks;
         let head_count = self.topology.vertex_count as u32;
-        let mut points: Vec<(&wgpu::Buffer, u32, u32)> = Vec::new();
-        let mut smoothed: Vec<(&wgpu::Buffer, u32, u32)> = Vec::new();
-        let mut block = |vertices, neighbors: Option<_>, count, base: u32| {
-            points.push((
-                vertices,
-                count,
-                arena.push(gather.set_int("uBase", &[base as i32])),
-            ));
-            if let Some(neighbors) = neighbors {
-                let uniforms = arena.push(average.set_int("uBase", &[base as i32]));
-                smoothed.push((neighbors, count, uniforms));
-            }
-        };
-        block(&face.head, Some(&self.head_neighbors), head_count, 0);
+
+        type Block<'a> = (&'a wgpu::Buffer, Option<&'a wgpu::Buffer>, u32, u32);
+        let mut upper: Vec<Block> = vec![(&face.head, Some(&self.head_neighbors), head_count, 0)];
         if let Some(envelope) = &face.envelope {
-            block(
+            upper.push((
                 envelope,
                 Some(&self.head_neighbors),
                 head_count,
                 blocks.envelope,
-            );
+            ));
         }
         let bust = &face.bust;
-        block(
+        let bust: Block = (
             &bust.vertices,
-            Some(&face.bust_neighbors),
+            face.bust_neighbors.as_ref(),
             bust.vertex_count,
             blocks.bust,
         );
+        if !face.whole {
+            upper.push(bust);
+        }
         for (mesh, base) in [(&face.bun, blocks.bun), (&face.frames, blocks.frames)] {
-            if let Some(Solid {
-                vertices,
-                vertex_count,
-                ..
-            }) = mesh
-            {
-                block(vertices, None, *vertex_count, base);
+            if let Some(solid) = mesh {
+                upper.push((&solid.vertices, None, solid.vertex_count, base));
             }
+        }
+        // A body takes maps of its own: over all of it they would be too
+        // coarse for the face.
+        let mut rounds = vec![(Volume::HEAD, upper)];
+        if face.whole {
+            rounds.push((Volume::FIGURE, vec![bust]));
+        }
+
+        let pipelines = &self.pipelines.occlusion_shadows;
+        let mut smoothed: Vec<(&wgpu::Buffer, u32, u32)> = Vec::new();
+        let mut average = Uniforms::new(&self.programs.smooth.layout);
+        average.set_int("uTarget", &texture_size);
+        let mut gathered = Vec::new();
+        for (volume, blocks) in rounds {
+            let stage = Stage {
+                layout: &self.programs.depth.layout,
+                indices: &self.head_indices,
+                parts: &self.topology.parts,
+                volume,
+            };
+            let strands = [&face.hair, &face.beard]
+                .into_iter()
+                .flatten()
+                .map(|strands| StrandCaster {
+                    strands,
+                    index_count: strands.occluders,
+                    width_scale: OCCLUDER_WIDTH,
+                    coverage: 1.0,
+                });
+            let casters = Casters {
+                strands: strands.collect(),
+                lashes: false,
+                eyes: true,
+                envelope: true,
+                skip_socket: false,
+            };
+            let maps: Vec<_> = directions(DIRECTIONS)
+                .map(|direction| {
+                    stage.casters(&mut arena, pipelines, face, direction, SIZE, &casters)
+                })
+                .collect();
+            let Volume { center, radius } = volume;
+            let mut gather = Uniforms::new(&self.programs.occlusion.layout);
+            gather
+                .set("uAoDirections", &axes)
+                .set("uVolume", &center.extend(radius).to_array())
+                .set("uBias", &[2.0 * radius * texel * 1.25, 1.5 * texel, texel])
+                .set_int("uTarget", &texture_size);
+            let mut points: Vec<(&wgpu::Buffer, u32, u32)> = Vec::new();
+            for (vertices, neighbors, count, base) in blocks {
+                let uniforms = arena.push(gather.set_int("uBase", &[base as i32]));
+                points.push((vertices, count, uniforms));
+                if let Some(neighbors) = neighbors {
+                    let uniforms = arena.push(average.set_int("uBase", &[base as i32]));
+                    smoothed.push((neighbors, count, uniforms));
+                }
+            }
+            gathered.push((maps, points));
         }
 
         let buffer = arena.upload(device);
@@ -170,53 +178,61 @@ impl Renderer {
             ],
         );
         let mut encoder = device.create_command_encoder(&Default::default());
-        for (layer, draws) in maps.iter().enumerate() {
-            let view = self
-                .occlusion_depths
-                .create_view(&wgpu::TextureViewDescriptor {
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_array_layer: layer as u32,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                });
-            let mut pass = shadow_pass(&mut encoder, &view);
-            for draw in draws {
-                draw.record(&mut pass, &shadow_bindings);
-            }
-        }
-        let passes = [
-            (
-                &raw_view,
-                wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                &points,
-                &self.pipelines.occlusion,
-                &gather_bindings,
-            ),
-            // Meshes without neighbors keep their raw values.
-            (
-                &smooth_view,
-                wgpu::LoadOp::Load,
-                &smoothed,
-                &self.pipelines.smooth,
-                &smooth_bindings,
-            ),
-        ];
-        for (index, (view, load, blocks, pipeline, bindings)) in passes.into_iter().enumerate() {
-            if index == 1 {
-                encoder.copy_texture_to_texture(
-                    raw.as_image_copy(),
-                    smooth.as_image_copy(),
-                    raw.size(),
-                );
-            }
-            let mut pass = color_pass(&mut encoder, view, load);
+        let fill = |encoder: &mut wgpu::CommandEncoder,
+                    view: &wgpu::TextureView,
+                    load,
+                    blocks: &[(&wgpu::Buffer, u32, u32)],
+                    pipeline: &wgpu::RenderPipeline,
+                    bindings: &wgpu::BindGroup| {
+            let mut pass = color_pass(encoder, view, load);
             pass.set_pipeline(pipeline);
             for (vertices, count, uniforms) in blocks {
                 pass.set_bind_group(0, bindings, &[*uniforms]);
                 pass.set_vertex_buffer(0, vertices.slice(..));
                 pass.draw(0..*count, 0..1);
             }
+        };
+        for (round, (maps, points)) in gathered.iter().enumerate() {
+            for (layer, draws) in maps.iter().enumerate() {
+                let view = self
+                    .occlusion_depths
+                    .create_view(&wgpu::TextureViewDescriptor {
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        base_array_layer: layer as u32,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    });
+                let mut pass = shadow_pass(&mut encoder, &view);
+                for draw in draws {
+                    draw.record(&mut pass, &shadow_bindings);
+                }
+            }
+            let load = match round {
+                0 => wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                _ => wgpu::LoadOp::Load,
+            };
+            let pipeline = &self.pipelines.occlusion;
+            fill(
+                &mut encoder,
+                &raw_view,
+                load,
+                points,
+                pipeline,
+                &gather_bindings,
+            );
         }
+        // Meshes without neighbors keep their raw values.
+        encoder.copy_texture_to_texture(raw.as_image_copy(), smooth.as_image_copy(), raw.size());
+        let pipeline = &self.pipelines.smooth;
+        let load = wgpu::LoadOp::Load;
+        fill(
+            &mut encoder,
+            &smooth_view,
+            load,
+            &smoothed,
+            pipeline,
+            &smooth_bindings,
+        );
         self.queue.submit([encoder.finish()]);
         smooth_view
     }

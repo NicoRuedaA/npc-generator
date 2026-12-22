@@ -16,6 +16,8 @@ layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 scattered; // light on the skin times the luminance of its color, and that luminance
 
 const float PI = 3.14159265;
+// Where the clothes of a body end (m); must match body-core/src/dress.rs.
+const float KIT_SLEEVE = 0.15, KIT_WAIST = 0.90, KIT_HEM = 0.56, KIT_SOCK = 0.41, KIT_SOLE = 0.10;
 // Scatter scale: the physical profile is very narrow at portrait scale, so its
 // distances are scaled (Penner's curvature scale); the result stays subtle.
 const float SCATTER_SCALE = 3.5;
@@ -645,6 +647,7 @@ void main() {
   float lipInside = 0.0; // where closed lips meet
   float upperLid = 0.0;
   vec4 regions = vec4(0.0);
+  bool bareBody = false;
   if (uComponent == 13) {
     // Eyelash strands: fibre shading around the tangent, root-to-tip pigment,
     // key-light shadows from the (stochastic) lash casters, coverage alpha
@@ -1176,8 +1179,32 @@ void main() {
     roughness = 0.78;
     f0 = 0.03;
     wrap = 0.3;
+  } else if (uComponent == 15) {
+    // Body and clothes; vUv is the distance along the arm and the height over
+    // the ground (m), vEyeMask.x the distance to the collar.
+    float under = uCollarPlane.x - vObject.y - 0.12 * (vObject.z - uCollarPlane.y);
+    if (under < 0.0) discard;
+    float along = vUv.x, height = vUv.y;
+    bareBody = along > KIT_SLEEVE || (height < KIT_HEM && height > KIT_SOCK);
+    if (bareBody) {
+      // The tones that the neck has as well.
+      albedo *= vec3(0.93, 0.965, 0.975) * mix(0.84, 1.0, uSkinLightness);
+      albedo *= 0.965 + 0.07 * (noise3(vObject * 900.0) * 0.6 + noise3(vObject * 180.0) * 0.4);
+      albedo *= 1.0 + vec3(0.10, -0.06, -0.12) * (noise3(vObject * 34.0 + uSkinMottleOffset) - 0.5);
+    } else {
+      bool jersey = height > KIT_WAIST;
+      bool trim = jersey && (vEyeMask.x < 0.018 || along > KIT_SLEEVE - 0.014);
+      bool boot = height < KIT_SOLE;
+      albedo = jersey != trim || (height < KIT_SOCK && !boot) ? uKitPrimary : uKitSecondary;
+      if (boot) albedo = vec3(0.018);
+      float weave = noise3(vObject * 2600.0) * 0.6 + noise3(vObject * 600.0) * 0.4;
+      if (!boot) albedo *= 0.86 + 0.14 * weave;
+      roughness = boot ? 0.45 : 0.78;
+      f0 = 0.03;
+      wrap = 0.3;
+    }
   }
-  bool skin = uComponent == 0;
+  bool skin = uComponent == 0 || bareBody;
   if (lipInside > 0.0) {
     // The skin rolls in there; its own normals, creases and shade would draw
     // the triangles of the mesh along the line.

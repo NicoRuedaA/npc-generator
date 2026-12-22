@@ -2,16 +2,16 @@
 
 use std::sync::OnceLock;
 
-use face_core::{Face, HeadTopology};
+use face_core::{Face, HeadTopology, Mesh};
 use glam::{DMat4, DVec3};
 use wgpu::{BindingResource, Color, LoadOp, StoreOp, TextureFormat, TextureUsages, TextureView};
 
 use crate::PORTRAIT_FORMAT;
-use crate::camera::{Camera, FAR, Lens, NEAR, View};
+use crate::camera::{Camera, Framing, Lens, View};
 use crate::casters::{Casters, Draw, Stage, StrandCaster, solid};
 use crate::lighting::{
-    Lighting, SKIN_TABLE, VOLUME_RADIUS, all_harmonics, light_matrix, place_harmonics,
-    scatter_kernel, skin_table,
+    Lighting, SKIN_TABLE, Volume, all_harmonics, light_matrix, place_harmonics, scatter_kernel,
+    skin_table,
 };
 use crate::model::{FaceData, Loader, StrandDetail, index_buffer, neighbor_buffer};
 use crate::occlusion::{color_pass, depth_attachment, shadow_pass};
@@ -35,6 +35,7 @@ mod material {
     pub const BUN: i32 = 9;
     pub const LASH: i32 = 13;
     pub const TEAR_LINE: i32 = 14;
+    pub const BODY: i32 = 15;
 }
 
 /// Occlusion comes from the vertex under the root of the lash.
@@ -295,13 +296,22 @@ impl Renderer {
 
     /// Move a face to graphics memory and work out its soft shadows.
     pub fn load(&self, face: &Face) -> FaceModel {
+        self.load_with(face, None)
+    }
+
+    /// The same with a whole body, made by `body-core`, in place of the bust.
+    pub fn load_figure(&self, face: &Face, body: &Mesh) -> FaceModel {
+        self.load_with(face, Some(body))
+    }
+
+    fn load_with(&self, face: &Face, body: Option<&Mesh>) -> FaceModel {
         let loader = Loader {
             device: &self.device,
             topology: &self.topology,
             mesh_layout: &self.programs.mesh.layout,
             hair_layout: &self.programs.hair.layout,
         };
-        let face = loader.load(face);
+        let face = loader.load(face, body);
         let occlusion = self.bake_occlusion(&face);
         FaceModel { face, occlusion }
     }
@@ -340,6 +350,7 @@ impl Renderer {
         let view = View {
             camera: view.camera.clamped(),
             lighting: view.lighting,
+            framing: view.framing,
             width: view.width.clamp(1, limit),
             height: view.height.clamp(1, limit),
             draft: view.draft,
@@ -370,11 +381,17 @@ impl Renderer {
         let key = lens.to_world(setup.key_direction());
         let rim = lens.to_world(setup.rim_direction());
 
+        let volume = match view.framing {
+            Framing::Portrait => Volume::HEAD,
+            Framing::Figure => Volume::FIGURE,
+        };
+
         let mut arena = Arena::default();
         let stage = Stage {
             layout: &self.programs.depth.layout,
             indices: &self.head_indices,
             parts: &self.topology.parts,
+            volume,
         };
         let casters = |strands, width, coverage| {
             Option::as_ref(strands).map(|strands| StrandCaster {
@@ -420,20 +437,26 @@ impl Renderer {
                 "uViewport",
                 &[f64::from(view.width), f64::from(view.height)],
             )
-            .set("uKeyLightMatrix", &light_matrix(key).to_cols_array())
-            .set("uRimLightMatrix", &light_matrix(rim).to_cols_array())
+            .set(
+                "uKeyLightMatrix",
+                &light_matrix(key, &volume).to_cols_array(),
+            )
+            .set(
+                "uRimLightMatrix",
+                &light_matrix(rim, &volume).to_cols_array(),
+            )
             .set(
                 "uShadowParams",
                 &[
                     1.0,
                     1.0 / f64::from(key_size),
                     setup.key_size,
-                    2.0 * VOLUME_RADIUS,
+                    2.0 * volume.radius,
                 ],
             )
             .set(
                 "uRimShadowParams",
-                &[1.0, 1.0 / f64::from(rim_size), 0.0, 2.0 * VOLUME_RADIUS],
+                &[1.0, 1.0 / f64::from(rim_size), 0.0, 2.0 * volume.radius],
             );
         let drawn = &self.diffuse[view.lighting as usize];
         let around = self.surroundings[view.lighting as usize].get_or_init(|| {
@@ -500,7 +523,8 @@ impl Renderer {
         };
 
         let height = f64::from(view.height);
-        let depth_of_field = match blurred {
+        // From that far away everything is in focus.
+        let depth_of_field = match blurred && view.framing == Framing::Portrait {
             true => [1.0, focus.distance, 0.015 * height, 0.006 * height],
             false => [0.0; 4],
         };
@@ -509,7 +533,7 @@ impl Renderer {
         blur.set("uTexel", &[1.0 / f64::from(view.width), 1.0 / height])
             .set("uOutputSize", &half)
             .set("uDof", &depth_of_field)
-            .set("uClip", &[NEAR, FAR]);
+            .set("uClip", &lens.range);
         let blur = arena.push(&blur);
         let [spread, spread_finish] = [0.0, 1.0].map(|finish| {
             let mut scatter = Uniforms::new(&self.programs.scatter.layout);
@@ -522,7 +546,7 @@ impl Renderer {
                     "uPixels",
                     &[height / (2.0 * (lens.field_of_view / 2.0).tan()) / 1000.0],
                 )
-                .set("uClip", &[NEAR, FAR]);
+                .set("uClip", &lens.range);
             arena.push(&scatter)
         });
         let grain = if view.width.min(view.height) <= 320 {
@@ -536,7 +560,7 @@ impl Renderer {
             .set("uGrainAmplitude", &[grain])
             .set_int("uGrainSeed", &[grain_seed(face.seed, view.camera) as i32])
             .set("uDof", &depth_of_field)
-            .set("uClip", &[NEAR, FAR]);
+            .set("uClip", &lens.range);
         let finish = arena.push(&finish);
 
         let buffer = arena.upload(&self.device);
@@ -794,8 +818,13 @@ impl Renderer {
             draws.push(head(&pipelines.mesh, range, mesh(component, 0)));
         }
         let blocks = &face.blocks;
+        let clothes = if face.whole {
+            material::BODY
+        } else {
+            material::JERSEY
+        };
         for (part, component, block) in [
-            (Some(&face.bust), material::JERSEY, blocks.bust),
+            (Some(&face.bust), clothes, blocks.bust),
             (face.bun.as_ref(), material::BUN, blocks.bun),
             (face.frames.as_ref(), material::FRAME, blocks.frames),
         ] {

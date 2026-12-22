@@ -7,8 +7,9 @@ use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use bevy_face::face_core::{Detail, FaceGenerator, Randomizer};
-use bevy_face::face_render::{Camera, Renderer, View, headless};
+use bevy_face::face_render::{Camera, Framing, Renderer, View, headless};
 use bevy_face::{Expression, Gaze, Lighting, Presentation, Profile};
+use body_core::BodyGenerator;
 
 use crate::files::{file_name, parse_codes, save_png};
 
@@ -25,6 +26,8 @@ pub struct Options {
     /// The usual ones of each face without these.
     pub expression: Option<Expression>,
     pub gaze: Option<Gaze>,
+    /// The whole player instead of head and shoulders.
+    pub body: bool,
 }
 
 /// A random face with a random age and presentation.
@@ -66,10 +69,15 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(&options.output)?;
     let (device, queue) = headless()?;
     let generator = FaceGenerator::new();
+    let bodies = options.body.then(BodyGenerator::new);
     let mut renderer = Renderer::new(&device, &queue, generator.topology());
     let view = View {
         camera: options.camera,
         lighting: options.lighting,
+        framing: match options.body {
+            true => Framing::Figure,
+            false => Framing::Portrait,
+        },
         width: options.size,
         height: options.size,
         draft: false,
@@ -102,8 +110,18 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     // Drawing stopped after an error.
                     let expression = options.expression.unwrap_or(Expression::of(profile));
                     let gaze = options.gaze.unwrap_or(Gaze::of(profile));
-                    let face = generator.generate_with(profile, expression, gaze, detail);
-                    if sender.send(face).is_err() {
+                    let player = match &bodies {
+                        Some(bodies) => {
+                            let figure =
+                                bodies.generate_with(&generator, profile, expression, gaze, detail);
+                            (figure.face, Some(figure.body))
+                        }
+                        None => {
+                            let face = generator.generate_with(profile, expression, gaze, detail);
+                            (face, None)
+                        }
+                    };
+                    if sender.send(player).is_err() {
                         break;
                     }
                 }
@@ -132,10 +150,13 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             .map(|(index, profile)| (*profile, index))
             .collect();
         let faces = faces;
-        for (done, face) in faces.iter().enumerate() {
-            let model = renderer.load(&face);
+        for (done, (face, body)) in faces.iter().enumerate() {
+            let model = match &body {
+                Some(body) => renderer.load_figure(&face, body),
+                None => renderer.load(&face),
+            };
             let index = positions[&face.profile];
-            drop(face);
+            drop((face, body));
             let portrait = renderer.draw(&model, view);
             let pixels = renderer.read(&portrait).wait(&device)?;
             pictures.send((index, pixels))?;

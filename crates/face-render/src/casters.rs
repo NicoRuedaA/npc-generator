@@ -6,7 +6,7 @@ use std::sync::Arc;
 use face_core::HeadParts;
 use glam::DVec3;
 
-use crate::lighting::{VOLUME_RADIUS, light_matrix};
+use crate::lighting::{Volume, light_matrix};
 use crate::model::{FaceData, Solid, Strands};
 use crate::pipelines::ShadowPipelines;
 use crate::uniforms::{Arena, Layout, Uniforms};
@@ -54,6 +54,8 @@ pub struct Stage<'a> {
     pub layout: &'a Arc<Layout>,
     pub indices: &'a wgpu::Buffer,
     pub parts: &'a HeadParts,
+    /// Space that the shadow maps cover.
+    pub volume: Volume,
 }
 
 impl<'a> Stage<'a> {
@@ -68,10 +70,13 @@ impl<'a> Stage<'a> {
         casters: &Casters<'a>,
     ) -> Vec<Draw<'a>> {
         // Strands cover at least about one pixel of the map.
-        let min_half_width = 0.6 * 2.0 * VOLUME_RADIUS / f64::from(size);
+        let min_half_width = 0.6 * 2.0 * self.volume.radius / f64::from(size);
         let mut plain = Uniforms::new(self.layout);
         plain
-            .set("uLightMatrix", &light_matrix(towards_light).to_cols_array())
+            .set(
+                "uLightMatrix",
+                &light_matrix(towards_light, &self.volume).to_cols_array(),
+            )
             .set("uLightDirection", &towards_light.to_array())
             .set("uClip", &[0.0; 3])
             .set("uMinHalfWidth", &[min_half_width])

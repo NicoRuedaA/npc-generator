@@ -66,7 +66,7 @@ const COLLAR_SLOPE: f64 = 0.12;
 
 impl Bust {
     /// Height (m) of a point above the collar plane.
-    pub(crate) fn above_collar(&self, [_, y, z]: Vec3) -> f64 {
+    pub fn above_collar(&self, [_, y, z]: [f64; 3]) -> f64 {
         y + COLLAR_SLOPE * (z - self.collar_z) - self.collar_height
     }
 

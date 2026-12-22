@@ -16,6 +16,7 @@ cargo run -p face-app -- batch --count 1000 --size 256 --output portraits
 cargo run -p face-app -- batch --codes codes.txt
 cargo run -p face-app -- batch --lighting stadium --turn 0 --lens 1.5
 cargo run -p face-app -- batch --expression smile --gaze left
+cargo run -p face-app -- batch --body yes      # head to toe, in progress
 ```
 
 The editor changes every trait, and the gallery offers new faces to start from:
@@ -72,6 +73,7 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 | Crate | Job |
 |---|---|
 | `face-core` | Codes, editing, and geometry; knows no engine |
+| `body-core` | Whole bodies under those heads; only programs that show them need it |
 | `face-render` | Draws portraits on any wgpu device |
 | `bevy_face` | The plugin |
 | `face-app` | The program |
@@ -90,12 +92,14 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that project in `/mnt/dev/face-generator`; another path can be given as an argument.
 
 - `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_skin_ages.py` does it with the color of the skin at each age, `tools/build_irises.py` with the irises, `tools/build_places.py` with the photographs of places, `tools/build_brows.py` with the eyebrows, and `tools/build_identities.py` with the head shapes of `SF4`.
+- `tools/build_body.py` builds the body from Google's GNM Body v4.0, whose head has the same mesh as the generated ones.
 - `tools/compare_realism.sh <face-app> <folder> [earlier folder]` takes the pictures of a fixed group of faces (`reference/realism-codes.txt`), next to earlier ones, and prints the time. It needs ImageMagick.
 
 ## Credits
 
 - Fine skin detail: "Infinite, 3D Head Scan" by Lee Perry-Smith, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), modified. Keep this credit in anything that includes the generator; details in `crates/face-render/data/LICENSE-SCAN.txt`.
 - Head model, head shapes and expressions: Google GNM Head, Apache-2.0; see `crates/face-core/data/LICENSE-GNM.txt`.
+- Body: Google GNM Body v4.0 (preview), Apache-2.0, modified; see `crates/body-core/data/LICENSE-GNM.txt`.
 - Color of the skin at each age: MakeHuman system assets, CC0; see `crates/face-render/data/LICENSE-AGES.txt`.
 - Eyebrows modelled hair by hair: Mindfront for MakeHuman, CC0; see `crates/face-core/data/LICENSE-BROWS.txt`.
 - Patterns of the irises: photographs by Thomas Tolkien, Iskra22, Lizapopova143 and Cristian Ibarra Santillan, [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified. Keep this credit too; details in `crates/face-render/data/LICENSE-IRISES.txt`.

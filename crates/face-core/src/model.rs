@@ -844,7 +844,7 @@ fn solve(matrix: Vec<Vec<f64>>, mut x: Vec<f64>) -> Vec<f64> {
 }
 
 /// Area-weighted smooth vertex normals.
-pub(crate) fn smooth_normals(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<[f32; 3]> {
+pub fn smooth_normals(positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> Vec<[f32; 3]> {
     use crate::math::{add, cross, sub};
     let mut normals = vec![[0f32; 3]; positions.len()];
     for triangle in triangles {

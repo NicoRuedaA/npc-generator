@@ -11,8 +11,35 @@ use crate::lighting::Lighting;
 const TARGET: DVec3 = DVec3::new(0.0, 0.246, 0.018);
 /// Vertical field of view (radians) of the usual lens.
 const FIELD_OF_VIEW: f64 = 0.40;
-pub const NEAR: f64 = 0.05;
-pub const FAR: f64 = 5.0;
+
+/// How much of a player is in the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Framing {
+    /// Head and shoulders.
+    #[default]
+    Portrait,
+    /// Head to toe, for players with a body.
+    Figure,
+}
+
+impl Framing {
+    /// Point the camera looks at, and its distance (m) for each one of
+    /// [`Camera::distance`].
+    fn place(self) -> (DVec3, f64) {
+        match self {
+            Self::Portrait => (TARGET, 1.0),
+            Self::Figure => (DVec3::new(0.0, -0.42, 0.0), 4.75),
+        }
+    }
+
+    /// Nearest and farthest distance (m) that is drawn.
+    fn range(self) -> [f64; 2] {
+        match self {
+            Self::Portrait => [0.05, 5.0],
+            Self::Figure => [1.0, 20.0],
+        }
+    }
+}
 
 /// Where the portrait is taken from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,6 +94,7 @@ impl Camera {
 pub struct View {
     pub camera: Camera,
     pub lighting: Lighting,
+    pub framing: Framing,
     pub width: u32,
     pub height: u32,
     /// Drawn faster, with rougher hair, while something still moves.
@@ -79,6 +107,7 @@ impl View {
         Self {
             camera: Camera::default(),
             lighting: Lighting::default(),
+            framing: Framing::default(),
             width: size,
             height: size,
             draft: false,
@@ -92,6 +121,8 @@ pub(crate) struct Lens {
     pub view: DMat4,
     pub projection: DMat4,
     pub field_of_view: f64,
+    /// Nearest and farthest distance (m) that is drawn.
+    pub range: [f64; 2],
 }
 
 impl Lens {
@@ -107,7 +138,9 @@ impl Lens {
             -pitch.sin(),
             yaw.cos() * pitch.cos(),
         );
-        let eye = TARGET + direction * distance * lens;
+        let (target, unit) = view.framing.place();
+        let range = view.framing.range();
+        let eye = target + direction * distance * unit * lens;
         let field_of_view = if lens == 1.0 {
             FIELD_OF_VIEW
         } else {
@@ -116,9 +149,10 @@ impl Lens {
         let aspect = f64::from(view.width) / f64::from(view.height);
         Self {
             eye,
-            view: look_at_mat4(eye, TARGET, DVec3::Y),
-            projection: perspective(field_of_view, aspect, NEAR, FAR),
+            view: look_at_mat4(eye, target, DVec3::Y),
+            projection: perspective(field_of_view, aspect, range[0], range[1]),
             field_of_view,
+            range,
         }
     }
 

@@ -10,7 +10,8 @@ pub struct Mesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
-    /// Lashes only: half-width (m), per-strand random, lower-lid flag, unused.
+    /// Lashes: half-width (m), per-strand random, lower-lid flag, unused.
+    /// Bodies: only the third, distance to the collar (m).
     pub surface: Vec<[f32; 4]>,
     /// Lashes and tear line: head vertex whose ambient occlusion each vertex takes.
     pub roots: Vec<u32>,

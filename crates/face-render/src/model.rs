@@ -21,7 +21,8 @@ pub struct MeshVertex {
     pub normal: [f32; 3],
     pub uv: [f32; 2],
     pub fields: [u8; FIELD_COUNT],
-    /// Head: crease, curvature and eyelid masks. Lashes: strand shape.
+    /// Head: crease, curvature and eyelid masks. Lashes: strand shape. Body:
+    /// distance to the collar third.
     pub surface: [f32; 4],
     /// Position on the average head.
     pub template: [f32; 3],
@@ -183,8 +184,11 @@ pub(crate) struct FaceData {
     pub head: wgpu::Buffer,
     /// Solid stand-in for the hair, for soft shadows.
     pub envelope: Option<wgpu::Buffer>,
+    /// The jersey, or everything below the collar of a player with a body.
     pub bust: Solid,
-    pub bust_neighbors: wgpu::Buffer,
+    pub bust_neighbors: Option<wgpu::Buffer>,
+    /// Has a body instead of a bust.
+    pub whole: bool,
     pub bun: Option<Solid>,
     pub frames: Option<Solid>,
     pub lenses: Option<Solid>,
@@ -270,12 +274,12 @@ pub struct Loader<'a> {
 }
 
 impl Loader<'_> {
-    pub fn load(&self, face: &Face) -> FaceData {
+    pub fn load(&self, face: &Face, body: Option<&Mesh>) -> FaceData {
         let device = self.device;
         let appearance = &face.appearance;
         let count = self.topology.vertex_count as u32;
         let solid = |mesh: &Mesh| Solid::new(device, mesh);
-        let bust = solid(&face.bust.mesh);
+        let bust = solid(body.unwrap_or(&face.bust.mesh));
         let bun = face.bun.as_ref().map(solid);
         let frames = face.glasses.as_ref().map(|glasses| solid(&glasses.frames));
         let mut blocks = OcclusionBlocks {
@@ -302,10 +306,10 @@ impl Loader<'_> {
             envelope: appearance
                 .hair_style
                 .map(|_| vertex_buffer(device, &envelope(face))),
-            bust_neighbors: neighbor_buffer(
-                device,
-                &bust_neighbors(face.bust.mesh.positions.len()),
-            ),
+            bust_neighbors: body
+                .is_none()
+                .then(|| neighbor_buffer(device, &bust_neighbors(face.bust.mesh.positions.len()))),
+            whole: body.is_some(),
             lenses: face.glasses.as_ref().map(|glasses| solid(&glasses.lenses)),
             lashes: solid(&face.eyes.lashes),
             tear_line: solid(&face.eyes.tear_line),

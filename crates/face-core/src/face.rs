@@ -7,7 +7,7 @@ use crate::appearance::{Appearance, SkinRegions};
 use crate::eyes::{EyeTopology, EyeballVertices, Eyes};
 use crate::facial_hair::{FacialFields, FacialHair, Skin, beard_underlay, brow_underlay};
 use crate::hair::{self, Part, Scalp, ScalpFields};
-use crate::math::{Vec3, dot, length, normalize_or, scale, sub, wide};
+use crate::math::{Vec3, add, dot, length, lerp3, normalize_or, scale, sub, wide};
 use crate::mesh::{Detail, Mesh, StrandMesh};
 use crate::model::{Model, smooth_normals};
 use crate::outfit::{BUST_SEGMENTS, Bun, Bust, Glasses};
@@ -49,6 +49,43 @@ pub struct HeadTopology {
     pub neighbors: Vec<[i32; NEIGHBORS]>,
     /// Nose tip, alae, lower lids, mouth, chin and brow centers of the average head.
     pub region_anchors: [[f64; 3]; 8],
+    /// Point of the surface of each vertex: vertices along texture seams share one.
+    pub sources: Vec<u32>,
+    /// First vertex of each point of the surface.
+    pub points: Vec<u32>,
+}
+
+/// Neck of a body, for heads that are joined to one. Both lists have a value
+/// for each of [`HeadTopology::points`].
+#[derive(Clone, Debug)]
+pub struct Neck {
+    /// Place on the body (m).
+    pub positions: Vec<[f32; 3]>,
+    /// How much of the own shape stays: 0 at the seam, 1 from the jaw up.
+    pub share: Vec<f32>,
+}
+
+impl Neck {
+    /// Moves the points over to the body, and says how far the body has to
+    /// move to meet them: heads differ in where they carry their neck.
+    fn join(&self, points: &mut [Vec3]) -> Vec3 {
+        let (mut shift, mut total) = ([0.0; 3], 0.0);
+        for ((point, &place), &share) in points.iter().zip(&self.positions).zip(&self.share) {
+            // The most in the middle of the transition.
+            let weight = f64::from(share * (1.0 - share));
+            let gap = sub(*point, wide(place));
+            shift = add(shift, scale(gap, weight));
+            total += weight;
+        }
+        // Sideways both are in the middle already.
+        let shift = [0.0, shift[1] / total, shift[2] / total];
+        for ((point, &place), &share) in points.iter_mut().zip(&self.positions).zip(&self.share) {
+            if share < 1.0 {
+                *point = lerp3(add(wide(place), shift), *point, share.into());
+            }
+        }
+        shift
+    }
 }
 
 /// Roots of the hair painted on the skin.
@@ -267,6 +304,8 @@ impl FaceGenerator {
             parts,
             neighbors: neighbors(&all, sources, &representative),
             region_anchors: region_anchors.map(average),
+            sources: sources.clone(),
+            points: representative.clone(),
         };
         Self {
             neck: neck_loop(&source_skin, &template),
@@ -301,12 +340,37 @@ impl FaceGenerator {
         gaze: Gaze,
         detail: Detail,
     ) -> Face {
+        self.build(profile, expression, gaze, detail, None).0
+    }
+
+    /// A face whose neck goes over into that of a body, and how far (m) the
+    /// body moves to meet it.
+    pub fn generate_on(
+        &self,
+        neck: &Neck,
+        profile: &Profile,
+        expression: Expression,
+        gaze: Gaze,
+        detail: Detail,
+    ) -> (Face, [f64; 3]) {
+        self.build(profile, expression, gaze, detail, Some(neck))
+    }
+
+    fn build(
+        &self,
+        profile: &Profile,
+        expression: Expression,
+        gaze: Gaze,
+        detail: Detail,
+        neck: Option<&Neck>,
+    ) -> (Face, Vec3) {
         let appearance = Appearance::of(profile);
         let sources = &self.model.head.sources;
         let mut points = self.model.positions(profile, expression);
         if gaze != Gaze::Ahead {
             self.eyes.turn(&mut points, gaze.angles());
         }
+        let shift = neck.map_or([0.0; 3], |neck| neck.join(&mut points));
         let points: Vec<Vec3> = points
             .into_iter()
             .map(|point| wide(crate::math::narrow(point)))
@@ -363,7 +427,7 @@ impl FaceGenerator {
             None => (StrandMesh::default(), None),
         };
         let [beard_tint, beard_follicles] = beard_underlay(&appearance.beard_style);
-        Face {
+        let face = Face {
             expression,
             skin_regions: SkinRegions::of(profile),
             surface: sources
@@ -406,7 +470,8 @@ impl FaceGenerator {
             beard,
             brows,
             bust,
-        }
+        };
+        (face, shift)
     }
 
     fn envelope(
