@@ -249,3 +249,21 @@ fn every_hairstyle_grows_in_every_expression() {
         assert!(face.hair.vertices.iter().all(|v| finite(&v.position)));
     }
 }
+
+#[test]
+fn codes_from_before_the_hair_traits_stay_the_same() {
+    let code = "SF4~sports/default-v2~6bbq4y~13b~1g~q~f~111827~f97316~3340585c0f3f3308132d303b331f32282f26201c3539~0jo5stj";
+    let profile: Profile = code.parse().unwrap();
+    assert_eq!(profile.to_string(), code);
+    for item in [
+        Trait::HairWaves,
+        Trait::HairFrizz,
+        Trait::BrowDensity,
+        Trait::LashDensity,
+    ] {
+        let variation = profile.variation().unwrap();
+        assert_eq!(variation.get(item), Variation::NEUTRAL.get(item));
+        let changed = profile.with_trait(item, 80);
+        assert_eq!(changed.to_string().parse(), Ok(changed));
+    }
+}

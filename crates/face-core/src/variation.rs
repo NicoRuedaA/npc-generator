@@ -63,6 +63,11 @@ traits! {
     Asymmetry "asymmetry" 0
     /// Average to striking proportions of the eyes, nose, mouth and head.
     Distinctiveness "distinctiveness" 0
+    /// Straighter or wavier than the haircut.
+    HairWaves "hairWaves" 50
+    HairFrizz "hairFrizz" 0
+    BrowDensity "browDensity" 50
+    LashDensity "lashDensity" 50
 }
 
 impl Trait {
@@ -72,6 +77,8 @@ impl Trait {
 const COUNT: usize = Trait::ALL.len();
 /// Traits of the first `SF3` codes; later ones are neutral in them.
 const FIRST_COUNT: usize = 21;
+/// Traits of the first `SF4` codes.
+const SECOND_COUNT: usize = 22;
 
 /// Levels of all [`Trait`]s of one face.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -120,6 +127,10 @@ impl Variation {
                 Trait::Fullness => 0.45 + (bell - 0.5) * 1.3,
                 Trait::Asymmetry => 0.15 + bell * 0.7,
                 Trait::Distinctiveness => 0.35 + bell * 0.6,
+                Trait::HairWaves => bell,
+                Trait::HairFrizz => rare * 0.6,
+                Trait::BrowDensity => bell,
+                Trait::LashDensity => bell + if feminine { 0.12 } else { 0.0 },
             };
             variation = variation.with(item, (level * f64::from(Trait::MAX)).round() as u8);
         }
@@ -147,9 +158,16 @@ impl Variation {
         self.amount(item) * 2.0 - 1.0
     }
 
-    /// Two hexadecimal digits per trait.
+    /// Two hexadecimal digits per trait, without the later ones when all that
+    /// follow are neutral: codes from before them stay the same.
     pub(crate) fn encode(&self) -> String {
-        self.0.iter().map(|level| format!("{level:02x}")).collect()
+        let Self(neutral) = Self::NEUTRAL;
+        let used = (SECOND_COUNT..COUNT)
+            .rev()
+            .find(|&index| self.0[index] != neutral[index])
+            .map_or(SECOND_COUNT, |index| index + 1);
+        let levels = &self.0[..used];
+        levels.iter().map(|level| format!("{level:02x}")).collect()
     }
 
     pub(crate) fn decode(text: &str) -> Option<Self> {

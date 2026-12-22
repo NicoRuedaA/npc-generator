@@ -159,7 +159,7 @@ pub(super) fn density_at(style: &BrowStyle, spot: &BrowSpot) -> f64 {
     };
     let (r, c) = (row.floor(), column.floor());
     let across = |r: f64| lerp(read(r, c), read(r, c + 1.0), column - c);
-    lerp(across(r), across(r + 1.0), row - r) * style.density
+    lerp(across(r), across(r + 1.0), row - r) * style.density * style.fill.min(1.2)
 }
 
 impl FacialHair {
@@ -171,19 +171,21 @@ impl FacialHair {
         let mut strands = StrandBuilder::default();
         let reduced = (hairs.len() as f64 * REDUCED_FRACTION).round() as usize;
         let count = match skin.detail {
-            Detail::Full => hairs.len(),
+            Detail::Full => (hairs.len() as f64 * style.fill.max(1.0)) as usize,
             Detail::Reduced => reduced,
         };
-        for (slot, hair) in hairs[..count].iter().enumerate() {
+        for (slot, hair) in hairs.iter().cycle().take(count).enumerate() {
             let [keep, width, turn, stretch, random, layer]: [f64; 6] =
                 draws(skin.seed, slot, salt);
             // Sparse towards the nose, so that both brows stay apart.
             let apart = smoothstep(-0.1, 0.12, hair.t);
-            if keep > lerp(0.55, 1.0, style.density) * apart {
+            if keep > lerp(0.55, 1.0, style.density) * apart * style.fill.min(1.0) {
                 continue;
             }
-            let t = hair.t * wear.length;
-            let d = hair.d * wear.width + Wear::arch(style, hair.t);
+            // Hairs of a second round grow between the others.
+            let beside = if slot < hairs.len() { 0.0 } else { layer - 0.5 };
+            let t = (hair.t + 0.03 * beside) * wear.length;
+            let d = (hair.d + 1.2 * beside) * wear.width + Wear::arch(style, hair.t);
             let Some(follicle) = self.brow_places.nearest(&self.brow, hair.left, t, d) else {
                 continue;
             };

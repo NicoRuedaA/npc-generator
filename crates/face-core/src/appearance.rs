@@ -92,6 +92,12 @@ pub(crate) fn hair_color(profile: &Profile) -> Vec3 {
     )
 }
 
+/// Share of the usual hairs that a density stands for: 1 in the middle.
+pub(crate) fn fill(variation: &Variation, density: Trait) -> f64 {
+    let offset = variation.offset(density);
+    1.0 + offset * if offset > 0.0 { 0.8 } else { 0.75 }
+}
+
 /// Eyebrows keep their own color when the hair is bleached, dyed or fair:
 /// they are hardly ever lighter than light brown, and black on dark skin.
 fn brow_color(profile: &Profile, hair: Vec3, skin: Vec3) -> Vec3 {
@@ -142,6 +148,8 @@ pub struct HairStyle {
     /// middle comes forward.
     pub(crate) recession: f64,
     pub(crate) peak: f64,
+    /// How much single hairs stray from their lock, 0..1.
+    pub(crate) frizz: f64,
     /// From straight to wavy, 0..1.
     pub(crate) waviness: f64,
     /// Styled by continuous traits, not as in the original project.
@@ -185,6 +193,7 @@ impl HairStyle {
             mess: 0.0,
             recession: 0.0,
             peak: 0.0,
+            frizz: 0.0,
             waviness: 0.0,
             varied: false,
         }
@@ -205,6 +214,8 @@ impl HairStyle {
             // Wavy cuts of the catalog.
             self.waviness = 0.5 + 0.5 * self.waviness;
         }
+        self.waviness = (self.waviness + variation.offset(Trait::HairWaves)).clamp(0.0, 1.0);
+        self.frizz = variation.amount(Trait::HairFrizz);
         self.length_scale = 1.6f64.powf(variation.offset(Trait::HairLength));
         self.volume_scale = 1.5f64.powf(variation.offset(Trait::HairVolume));
         self.varied = true;
@@ -228,6 +239,8 @@ pub(crate) struct BrowStyle {
     /// Modelled eyebrow of new faces, and the height (mm) added to its arch.
     pub model: usize,
     pub lift: f64,
+    /// Hairs compared with the modelled eyebrow.
+    pub fill: f64,
     /// Groomed like a real brow, not as in the original project.
     pub varied: bool,
 }
@@ -257,6 +270,7 @@ impl BrowStyle {
             angular,
             model: 0,
             lift: 0.0,
+            fill: 1.0,
             varied: false,
         }
     }
@@ -387,8 +401,9 @@ impl Appearance {
         });
         const LIP: Vec3 = [0.62, 0.30, 0.30];
         let mut brow_style = BrowStyle::catalog(get(Feature::Brows));
-        if variation.is_some() {
+        if let Some(variation) = variation {
             brow_style.vary(profile);
+            brow_style.fill = fill(variation, Trait::BrowDensity);
         }
         let feminine = profile.presentation() == Presentation::Feminine;
         let lip = match variation {

@@ -165,6 +165,11 @@ impl Groom {
                 }
             }
         }
+        if style.frizz > 0.0 && groom.braids.is_none() && groom.bun.is_none() {
+            groom.frizz *= 1.0 + 3.0 * style.frizz;
+            groom.flyaway += 0.05 * style.frizz;
+            groom.clump *= 1.0 - 0.6 * style.frizz;
+        }
         if mess > 0.0 {
             // Short stubble cannot be untidy.
             let longest = groom.length.iter().copied().fold(0.0, f64::max);

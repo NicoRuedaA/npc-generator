@@ -3,8 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
 
-use crate::Profile;
-use crate::appearance::hair_color;
+use crate::appearance::{fill, hair_color};
 use crate::math::{
     Vec3, add, cross, dot, length, lerp, lerp3, linear_to_srgb, luminance, normalize_or,
     orthogonal, round_to, scale, smoothstep, srgb_to_linear, sub, wide,
@@ -12,6 +11,7 @@ use crate::math::{
 use crate::mesh::Mesh;
 use crate::model::Model;
 use crate::random::{Randomizer, hash_seed};
+use crate::{Profile, Trait};
 
 /// Lid contact angles per eye.
 pub const CONTACT_SAMPLES: usize = 32;
@@ -710,9 +710,9 @@ const LOWER_LASHES: LashStyle = LashStyle {
 
 impl LashStyle {
     /// Lashes of new faces: more of them, thinner and less stuck together.
-    fn finer(self) -> Self {
+    fn finer(self, fill: f64) -> Self {
         Self {
-            count: self.count * 3 / 2,
+            count: (self.count as f64 * 1.5 * fill).round() as usize,
             half_width_mm: self.half_width_mm * if self.lower { 0.8 } else { 0.66 },
             pull: 0.55,
             ..self
@@ -872,8 +872,8 @@ impl Eyes {
         let (mut lashes, mut tear_line) = (Mesh::default(), Mesh::default());
         for (eye, fitted) in topology.eyes.iter().zip(&fitted) {
             for (lid, style) in [(&eye.upper, &UPPER_LASHES), (&eye.lower, &LOWER_LASHES)] {
-                let style = if profile.variation().is_some() {
-                    style.finer()
+                let style = if let Some(variation) = profile.variation() {
+                    style.finer(fill(variation, Trait::LashDensity))
                 } else {
                     *style
                 };
