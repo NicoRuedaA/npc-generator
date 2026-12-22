@@ -64,6 +64,8 @@ pub struct Profile {
     pub(crate) kit: Kit,
     /// `None` for classic faces, which look like those of the original project.
     pub(crate) variation: Option<Variation>,
+    /// Uses every shape of the head model (`SF4`) instead of the first ones.
+    pub(crate) broad: bool,
 }
 
 impl Profile {
@@ -71,6 +73,7 @@ impl Profile {
     pub fn new(seed: u32, age: u8, presentation: Presentation) -> Self {
         let mut face = Self::classic(seed, age, presentation);
         face.variation = Some(Variation::random(&face));
+        face.broad = true;
         for (feature, value) in natural_values(&face) {
             face.write(feature, value);
         }
@@ -94,6 +97,7 @@ impl Profile {
                 secondary: Rgb(secondary),
             },
             variation: None,
+            broad: false,
         }
         .canonical()
     }
@@ -103,7 +107,8 @@ impl Profile {
         Self::new(hash_seed(seed), age, presentation)
     }
 
-    /// Add believable [`Trait`]s to a classic face. Other faces stay the same.
+    /// Add believable [`Trait`]s to a classic face, which keeps its head shape.
+    /// Other faces stay the same.
     #[must_use]
     pub fn enriched(mut self) -> Self {
         self.variation.get_or_insert(Variation::random(&self));

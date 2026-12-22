@@ -5,6 +5,7 @@ use std::f64::consts::PI;
 
 use glam::{DMat4, DVec3, DVec4};
 
+use crate::places::Place;
 use crate::uniforms::Uniforms;
 
 /// Sphere that holds everything that casts shadows (m).
@@ -236,22 +237,15 @@ pub fn directions(count: usize) -> impl Iterator<Item = DVec3> {
 
 /// Diffuse light from the surroundings as spherical harmonics, in the order
 /// and scale the shaders evaluate them.
-fn diffuse_harmonics(setup: &Setup) -> [f64; 27] {
+fn diffuse_harmonics(surroundings: impl Fn(DVec3) -> DVec3) -> [f64; 27] {
     const SAMPLES: usize = 8192;
     const BASIS: [f64; 9] = [
         0.282095, 0.488603, 0.488603, 0.488603, 1.092548, 1.092548, 0.315392, 1.092548, 0.546274,
     ];
-    let lobes = setup
-        .lobes
-        .each_ref()
-        .map(|Lobe(axis, sharpness, color)| (axis.normalize(), *sharpness, *color));
     let mut sums = [0.0; 27];
     for direction in directions(SAMPLES) {
         let DVec3 { x, y, z } = direction;
-        let mut radiance = DVec3::from(setup.ambient);
-        for (axis, sharpness, color) in lobes {
-            radiance += DVec3::from(color) * (sharpness * (axis.dot(direction) - 1.0)).exp();
-        }
+        let radiance = surroundings(direction);
         let shape = [
             1.0,
             y,
@@ -276,7 +270,36 @@ fn diffuse_harmonics(setup: &Setup) -> [f64; 27] {
 
 /// [`diffuse_harmonics`] of every place.
 pub fn all_harmonics() -> [[f64; 27]; Lighting::ALL.len()] {
-    Lighting::ALL.map(|lighting| diffuse_harmonics(lighting.setup()))
+    Lighting::ALL.map(|lighting| {
+        let setup = lighting.setup();
+        let lobes = setup
+            .lobes
+            .each_ref()
+            .map(|Lobe(axis, sharpness, color)| (axis.normalize(), *sharpness, *color));
+        diffuse_harmonics(|direction| {
+            let mut radiance = DVec3::from(setup.ambient);
+            for (axis, sharpness, color) in lobes {
+                radiance += DVec3::from(color) * (sharpness * (axis.dot(direction) - 1.0)).exp();
+            }
+            radiance
+        })
+    })
+}
+
+/// Diffuse light of a photographed place, as bright on average as the drawn
+/// one (`drawn`), and how much brighter than the photograph that is.
+pub fn place_harmonics(place: &Place, drawn: &[f64; 27]) -> ([f64; 27], f64) {
+    // The camera balances part of the color of the place away.
+    let real = diffuse_harmonics(|direction| {
+        let light = place.radiance(direction);
+        light.lerp(
+            DVec3::splat(light.dot(DVec3::new(0.2126, 0.7152, 0.0722))),
+            0.4,
+        )
+    });
+    let level = |light: &[f64; 27]| 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
+    let scale = level(drawn) / level(&real);
+    (real.map(|value| value * scale), scale)
 }
 
 /// Matrix of a parallel light that covers the whole volume.

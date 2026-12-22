@@ -239,6 +239,24 @@ pub(crate) fn drop_lids(drop: f64, landmarks: &[Vec3], template: &[Vec3], positi
     }
 }
 
+/// A smile that reaches the eyes: the cheeks bunch up under them.
+pub(crate) fn raise_cheeks(landmarks: &[Vec3], template: &[Vec3], positions: &mut [Vec3]) {
+    let sides = [true, false].map(|left| Side::new(landmarks, left));
+    for (position, &point) in positions.iter_mut().zip(template) {
+        for side in &sides {
+            let below = smoothstep(1.0 * MM, 7.0 * MM, side.lower_lid[1] - point[1]);
+            let apple = side.place(side.lower_lid, [7.0, -17.0, 0.0]);
+            let apple = bump(point, apple, millimeters([14.0, 10.0, 24.0])) * below;
+            // The fold from the nose to the mouth stays behind.
+            let fold = lerp3(side.nostril, side.mouth_corner, 0.4);
+            let fold = side.place(fold, [4.0, 0.0, 0.0]);
+            let fold = bump(point, fold, millimeters([4.5, 13.0, 16.0]));
+            let push = add(scale([0.8, 2.4, 3.0], apple), scale([0.0, 0.0, -1.1], fold));
+            *position = add(*position, millimeters(side.push(push)));
+        }
+    }
+}
+
 /// Raise the inner and outer halves of the brows (mm); the lids stay.
 pub(crate) fn move_brows(
     [inner, outer]: [f64; 2],

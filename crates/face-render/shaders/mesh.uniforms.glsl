@@ -31,6 +31,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uEnvLobes[5]; // spherical Gaussian axis (view space), sharpness
   vec3 uEnvLobeColors[5];
   vec3 uEnvAmbient;
+  vec4 uPlaceMap; // photographed place on, brightness, levels, unused
   mat4 uKeyLightMatrix; // world -> key-light clip space (fixed light volume)
   vec4 uShadowParams; // enabled, texel size (uv), light size (tan), volume diameter (m)
   mat4 uRimLightMatrix; // world -> rim-light clip space
@@ -41,6 +42,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec3 uSkinMottleOffset; // per-seed offset of the template-space mottling
   vec4 uSkinDetail; // pores, blemishes, moles, veins
   vec4 uSkinDetail2; // age spots, dark circles, detail on, unused
+  vec4 uLidCrease; // height (m), depth, inner height, hood
   vec4 uSkinScan; // side (1 or -1: mirrored), relief, tone, shine
   vec3 uRegionAnchors[8]; // template space: nose tip, alae R/L, lower lids R/L, mouth, chin, brow center
   vec2 uCollarPlane;

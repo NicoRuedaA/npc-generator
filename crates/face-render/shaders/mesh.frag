@@ -243,6 +243,7 @@ float quadAverage(float value) {
 }
 // Mirror lookup of the procedural studio (glass).
 vec3 environmentRadiance(vec3 direction) {
+  if (uPlaceMap.x > 0.5) return textureLod(uPlacePicture, placeAt(direction), max(uPlaceMap.z - 7.0, 0.0)).rgb * uPlaceMap.y;
   vec3 value = uEnvAmbient;
   for (int i = 0; i < 5; ++i) value += uEnvLobeColors[i] * exp(uEnvLobes[i].w * (dot(uEnvLobes[i].xyz, direction) - 1.0));
   return value;
@@ -250,6 +251,11 @@ vec3 environmentRadiance(vec3 direction) {
 // Studio radiance pre-filtered by a GGX-shaped spherical Gaussian around the
 // reflection vector: the analytic inner product of two spherical Gaussians.
 vec3 environmentSpecular(vec3 reflected, float roughness, float nv) {
+  if (uPlaceMap.x > 0.5) {
+    // The smallest level is the roughest; each one before halves the lobe.
+    float level = uPlaceMap.z - 1.0 + log2(clamp(roughness * roughness * 1.3, 0.02, 1.0));
+    return textureLod(uPlacePicture, placeAt(reflected), max(level, 0.0)).rgb * uPlaceMap.y;
+  }
   float alpha = max(roughness * roughness, 0.004);
   float lambda = 0.5 / (alpha * alpha * max(nv, 0.1));
   float normalization = lambda / (1.0 - exp(-2.0 * lambda));
@@ -301,6 +307,11 @@ vec3 skinDiffuse(float nlGeometric, float nlDetail, float curvature) {
 }
 // Scattered light bleeds red into the key-light penumbra.
 vec3 skinShadow(float visibility) {
+  if (uSkinDetail2.z > 0.5) {
+    // Red travels furthest: its shadow starts later and ends softer.
+    vec3 reach = vec3(0.52, 0.82, 0.95);
+    return pow(vec3(clamp(visibility, 0.0, 1.0)), reach);
+  }
   return clamp(vec3(visibility) + vec3(0.62, 0.16, 0.04) * visibility * (1.0 - visibility), 0.0, 1.0);
 }
 float gaussian3(vec3 p, vec3 center, vec3 radius) { vec3 d = (p - center) / radius; return exp(-dot(d, d)); }
@@ -427,6 +438,22 @@ float eyeEnvelopeGap(int eye, vec3 p) {
   float discriminant = b * b - (dot(toCornea, toCornea) - uCorneas[eye].w * uCorneas[eye].w);
   return distance_ - max(uEyeCenters[eye].w, discriminant >= 0.0 ? -b + sqrt(discriminant) : 0.0);
 }
+// Fold of the upper lid: how deep in the groove (x) and how far up the skin
+// that hangs over it (y), 0..1.
+vec2 lidCrease() {
+  // On the average head, so that it stays when the eye turns.
+  vec2 p = vec2(abs(vTemplate.x), vTemplate.y);
+  float u = (p.x - 0.01835) / 0.0255;
+  if (uLidCrease.y <= 0.0 || u < -0.1 || u > 1.3 || abs(p.y - 0.305) > 0.014 || vTemplate.z < 0.09) return vec2(0.0);
+  float inside = clamp(u, 0.0, 1.0);
+  float edge = 0.2989 + 0.00105 * u + 0.0144 * pow(max(inside * (1.0 - inside), 1e-5), 0.6);
+  float height = uLidCrease.x * mix(uLidCrease.z, 1.0, smoothstep(0.0, 0.45, u)) * mix(1.0, 0.8, smoothstep(0.6, 1.1, u));
+  float along = smoothstep(0.0, 0.22, u) * (1.0 - smoothstep(0.85, 1.2, u));
+  float offset = p.y - edge - height + (noise3(vTemplate * 420.0) - 0.5) * 0.0003;
+  float groove = exp(-pow(offset / (offset > 0.0 ? 0.0005 : 0.0009), 2.0));
+  float roll = smoothstep(0.0, 0.0008, offset) * (1.0 - smoothstep(0.0014, 0.0048, offset));
+  return vec2(groove, roll) * along * (1.0 - vB.w);
+}
 // Eye occlusion: lid thickness, lashes and the tear meniscus shade a band of
 // the eyeball along the contact line, wider and darker under the upper lid.
 float eyeOcclusion(int eye, vec3 p) {
@@ -511,6 +538,12 @@ vec3 scleraAlbedo(int eye, vec3 d, float polar, float footprint) {
   float horizontal = abs(dot(d, cross(up, axis)));
   vec3 sclera = vec3(0.42, 0.39, 0.35) * mix(1.0, 0.78, smoothstep(0.5, 1.2, polar));
   float corners = smoothstep(0.35, 0.85, horizontal) * smoothstep(0.45, 0.95, polar);
+  if (uSkinDetail2.z > 0.5) {
+    // Never paper white: a little red everywhere, and more pigment in the
+    // eyes of darker skin.
+    sclera *= mix(vec3(0.70, 0.60, 0.52), vec3(0.88, 0.80, 0.77), uSkinLightness);
+    sclera *= 1.0 + vec3(0.03, -0.1, -0.1) * (noise3(d * 5.0 + uIrisOffset.xyx) - 0.3);
+  }
   sclera = mix(sclera, sclera * vec3(1.06, 0.8, 0.76), corners * 0.6);
   vec3 q = d * 9.0 + vec3(uIrisOffset * 0.37, float(eye) * 7.0);
   float veins = pow(1.0 - abs(2.0 * noise3(q) - 1.0), 12.0) + 0.6 * pow(1.0 - abs(2.0 * noise3(q * 2.7 + 5.0) - 1.0), 16.0);
@@ -586,6 +619,8 @@ void main() {
     float pores = noise3(vObject * 1800.0);
     float wrinkles = ageCreases() * uFlags.z;
     float height = (pores - 0.5) * 0.000018 * poreDetail * (1.0 - vA.x) - wrinkles * 0.00016;
+    vec2 crease = lidCrease();
+    height += (crease.y * mix(0.25, 0.6, uLidCrease.w) - crease.x) * 0.0005 * uLidCrease.y;
     vec3 dpdx = dFdx(vViewPosition), dpdy = dFdy(vViewPosition);
     vec3 r1 = cross(dpdy, normal), r2 = cross(normal, dpdx);
     float determinant = dot(dpdx, r1);
@@ -597,6 +632,8 @@ void main() {
     // Seed-stable regional variation: hemoglobin, periorbital, shaved-beard
     // shadow and sebum (T-zone vs cheeks), scaled per tone/profile on the CPU.
     regions = skinRegionMasks();
+    // The fold is in its own shade, warm from the light under the skin.
+    albedo *= mix(vec3(1.0), vec3(0.6, 0.47, 0.44), crease.x * uLidCrease.y * 0.8);
     // Low-frequency blood-flow mottling keeps fair skin from reading as
     // porcelain; template space + a per-seed offset keeps it surface-attached.
     vec3 mottleCoordinate = vTemplate + uSkinMottleOffset;
@@ -640,8 +677,16 @@ void main() {
       // Broad tone changes: ruddier, sallower and darker areas.
       float broad = noise3(p * 34.0) - 0.5;
       float middle = noise3(p * 95.0 + 5.0) - 0.5;
-      albedo *= 1.0 + vec3(0.05, -0.03, -0.05) * broad * open;
-      albedo *= 1.0 + 0.13 * middle * open;
+      albedo *= 1.0 + vec3(0.10, -0.06, -0.12) * broad * open;
+      albedo *= 1.0 + vec3(0.13, 0.17, 0.18) * middle * open;
+      // The forehead is sallower, the middle of the face has more blood and
+      // the jaw is greyer; dark skin is darker around the face than in it.
+      float high = smoothstep(0.315, 0.345, vTemplate.y) * front;
+      float low = (1.0 - smoothstep(0.205, 0.245, vTemplate.y)) * front;
+      albedo *= mix(vec3(1.0), vec3(1.0, 0.985, 0.91), high * open);
+      albedo *= mix(vec3(1.0), vec3(0.93, 0.965, 0.975), low * open);
+      float around = clamp(max(high, low) + 0.8 * (1.0 - front), 0.0, 1.0);
+      albedo *= mix(1.0, 0.84, around * (1.0 - uSkinLightness) * open);
       // Brightness, redness and shine of the scanned skin.
       albedo *= exp((vec3(0.35) * tone.r + vec3(0.12, -0.16, -0.12) * tone.g) * uSkinScan.z);
       // Pores collect shade and pigment.
@@ -724,6 +769,7 @@ void main() {
       albedo *= mix(vec3(1.0), pair, lip * (1.0 - uSkinLightness) * 0.8);
       albedo *= 1.0 + 0.16 * (noise3(vTemplate * vec3(900.0, 260.0, 300.0)) - 0.5) * lip;
       float seam = lipSeam() * lip;
+      specularWeight *= 1.0 - seam;
       albedo *= mix(vec3(1.0), vec3(0.5, 0.36, 0.36), seam);
       roughness = mix(roughness, 0.4 + 0.1 * (noise3(vTemplate * 700.0) - 0.5), lip);
       // The cheeks behind the corners of the mouth, not a black gap.
@@ -846,7 +892,9 @@ void main() {
       // The upper lid and its lashes shade the top of the eye; the cornea
       // gathers their light on the opposite side of the iris.
       vec2 lid = lidDistance(eye, vObject);
-      occlusion *= mix(1.0, mix(0.55, 1.0, smoothstep(0.0, 0.0052, lid.x)), smoothstep(-0.1, 0.5, lid.y));
+      occlusion *= mix(1.0, mix(0.34, 1.0, smoothstep(0.0, 0.0058, lid.x)), smoothstep(-0.1, 0.5, lid.y));
+      // The ball turns away from the light towards both corners.
+      occlusion *= mix(1.0, 0.72, smoothstep(0.55, 1.05, polar));
       float height = dot(planar, up) / irisRadius;
       albedo *= mix(1.0, 1.22 - 0.42 * smoothstep(-0.8, 0.8, height), iris * (1.0 - pupil));
     }
@@ -863,6 +911,11 @@ void main() {
       float back = smoothstep(0.012, 0.027, abs(vTemplate.x));
       float lower = smoothstep(0.0, 0.003, uRegionAnchors[5].y - 0.001 - vTemplate.y);
       vec3 enamel = vec3(0.74, 0.64, 0.49) * (0.9 + 0.2 * noise3(vTemplate * 420.0));
+      // Every tooth has its own shade; the canines are the yellowest.
+      float across = abs(vTemplate.x) * 1000.0;
+      float tooth = across < 8.4 ? 0.0 : across < 14.6 ? 1.0 : across < 20.4 ? 2.0 : 3.0 + floor((across - 20.4) / 3.5);
+      float own = hash31(vec3(tooth, vTemplate.x > 0.0 ? 1.0 : 2.0, 5.0) + floor(uSkinMottleOffset * 10.0)) - 0.5;
+      enamel *= (1.0 + 0.16 * own) * mix(vec3(1.0), vec3(0.93, 0.88, 0.76), tooth == 2.0 ? 0.8 : 0.4 * (own + 0.5));
       albedo = mix(vec3(0.42, 0.16, 0.15), enamel, vA.z) * mix(1.0, 0.68, back) * mix(1.0, 0.5, lower);
       aoFloor = 0.3;
     }
@@ -919,7 +972,7 @@ void main() {
     // Key softbox catchlight, plus the (dimmer, larger) fill softbox that the
     // environment otherwise only carries as a broad lobe.
     float keyBox = softbox(mirror, uKeyDirection, vec2(1.15, 0.87) * uShadowParams.z);
-    float fillBox = softbox(mirror, FILL_CATCHLIGHT_AXIS, vec2(0.16, 0.2)) * FILL_CATCHLIGHT;
+    float fillBox = softbox(mirror, FILL_CATCHLIGHT_AXIS, vec2(0.16, 0.2)) * FILL_CATCHLIGHT * (1.0 - uPlaceMap.x);
     float lidVisibility = 1.0;
     float lidFade = 1.0;
     float veil = 1.0;
@@ -961,10 +1014,23 @@ void main() {
     albedo *= mix(1.0, rib, collarBand);
     if (uSkinDetail2.z > 0.5) {
       // Folds: soft creases that fall from the shoulders and the collar.
-      vec3 cloth = vec3(vObject.x * 26.0, vObject.y * 9.0 + abs(vObject.x) * 16.0, vObject.z * 24.0) + uSkinMottleOffset;
+      vec3 cloth = vec3(vObject.x * 9.0, vObject.y * 7.0 + sqrt(vObject.x * vObject.x + 0.0016) * 13.0, vObject.z * 9.0) + uSkinMottleOffset;
+      cloth += 0.7 * noise3(cloth * 0.8 + 3.0);
       float loose = smoothstep(0.13, 0.4, vUv.y);
-      float fold = abs(noise3(cloth) - 0.5) * 1.6 + 0.6 * abs(noise3(cloth * 2.1 + 7.0) - 0.5);
-      float height = fold * 0.0065 * loose;
+      // Broad drapes, and a few sharper creases on them.
+      float drape = noise3(cloth);
+      float ridge = (noise3(cloth * 1.7 + 7.0) - 0.5) / 0.085;
+      float crease = exp(-ridge * ridge);
+      float fold = clamp(drape * 0.6 + 0.14 - 0.24 * crease * drape, 0.0, 0.6);
+      // Seams on top of the shoulders and around the sleeves, slightly puckered.
+      float top = abs(abs(vUv.x - 0.5) - 0.25) * 0.9;
+      float sleeve = abs(abs(vObject.x) - 0.155 - 0.10 * (uCollarPlane.x - 0.05 - vObject.y));
+      float line = min(vUv.y < 0.7 ? top : 1.0, sleeve);
+      float width = max(0.0007, fwidth(line));
+      float seam = (1.0 - smoothstep(width * 0.6, width * 1.6, line)) * min(1.0, 0.0011 / width) * loose;
+      float pucker = exp(-line / 0.006) * (noise3(vObject * 210.0) - 0.5) * loose;
+      float height = ((drape - 0.5) * 0.036 - crease * drape * 0.0075) * loose - seam * 0.0006 + pucker * 0.0012;
+      albedo *= 1.0 - 0.35 * seam;
       vec3 px = dFdx(vViewPosition), py = dFdy(vViewPosition);
       vec3 rx = cross(py, normal), ry = cross(normal, px);
       float area = dot(px, rx);
@@ -1008,7 +1074,7 @@ void main() {
   float rimVisibility = rimShadow(worldNormal, dot(geometricNormal, uRimDirection), skin ? 0.3 : wrap) * mix(1.0, bakedOcclusion, 0.5);
   vec3 diffuseLight;
   if (skin) {
-    float curvature = vSurface.y * SCATTER_SCALE;
+    float curvature = vSurface.y * mix(SCATTER_SCALE, 5.5, uSkinDetail2.z) + 0.05 * uSkinDetail2.z;
     diffuseLight = uKeyColor * skinDiffuse(nlKeyGeometric, nlKey, curvature) * skinShadow(shadow) * microShadow
       + uRimColor * skinDiffuse(dot(geometricNormal, uRimDirection), dot(normal, uRimDirection), curvature) * rimVisibility;
     // Thin ears transmit the rim light from behind as a red glow.
@@ -1017,7 +1083,10 @@ void main() {
     diffuseLight = uKeyColor * clamp((nlKey + wrap) / (1.0 + wrap), 0.0, 1.0) * shadow
       + uRimColor * clamp((dot(normal, uRimDirection) + wrap) / (1.0 + wrap), 0.0, 1.0) * rimVisibility;
   }
-  vec3 diffuse = albedo * (diffuseLight + shDiffuse(normal) * multiBounce(ambientVisibility, albedo));
+  vec3 ambientLight = shDiffuse(normal);
+  // Under the skin the soft light spreads over the pores too, red the most.
+  if (skin && uSkinDetail2.z > 0.5) ambientLight = mix(ambientLight, shDiffuse(geometricNormal), vec3(0.85, 0.45, 0.25));
+  vec3 diffuse = albedo * (diffuseLight + ambientLight * multiBounce(ambientVisibility, albedo));
   // Skin: dual GGX lobes (sharp 25% / broad 75%); other materials keep one
   // lobe at their previous strength.
   vec2 lobeRoughness = skin ? vec2(roughness * 0.72, min(roughness * 1.3, 1.0)) : vec2(roughness);
@@ -1044,6 +1113,11 @@ void main() {
   vec2 brdf = environmentBrdf(lobeRoughness.y, nv);
   // The prefiltered studio is evaluated once, at the dominant (broad) lobe.
   vec3 environment = environmentSpecular(reflected, lobeRoughness.y, nv) * (f0Color * brdf.x + brdf.y);
+  if (uSkinDetail2.z > 0.5) {
+    // Folds and cavities see the inside of themselves, not the surroundings.
+    environment *= smoothstep(0.12, 0.62, clamp(vSurface.z, 0.0, 1.0));
+    if (uComponent == 2 || uComponent == 3) environment *= 0.5 * smoothstep(0.15, 0.6, nv);
+  }
   specular = (specular + environment * specularOcclusion(nv, ambientVisibility, roughness)) * specularScale * specularWeight;
   float rimSheen = pow(1.0 - nv, 3.0) * sheen;
   vec3 radiance = (diffuse + specular) * occlusion + uHair * rimSheen * 0.25 * ambientVisibility;

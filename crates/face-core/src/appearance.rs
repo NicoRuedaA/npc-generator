@@ -92,6 +92,25 @@ pub(crate) fn hair_color(profile: &Profile) -> Vec3 {
     )
 }
 
+/// Eyebrows keep their own color when the hair is bleached, dyed or fair:
+/// they are hardly ever lighter than light brown, and black on dark skin.
+fn brow_color(profile: &Profile, hair: Vec3, skin: Vec3) -> Vec3 {
+    let mut random = Randomizer::new(hash_seed(&format!("{}:brow-color", profile.seed())));
+    let fair = smoothstep(0.35, 0.72, luminance(skin));
+    let natural = ramp(&HAIR_COLORS[..5], fair * (1.9 + 1.1 * random.next_f64()));
+    let excess = luminance(hair) - luminance(natural);
+    let own = smoothstep(0.0, 0.16, excess) * 0.85;
+    [0, 1, 2].map(|k| {
+        let color = lerp(hair[k], natural[k], own);
+        // Fine hairs over skin look less red than a whole head of hair.
+        lerp(
+            color,
+            luminance([hair, natural][usize::from(own > 0.5)]),
+            0.15,
+        )
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HairPattern {
     Plain,
@@ -239,7 +258,7 @@ impl BrowStyle {
             Presentation::Neutral => 0.0,
         };
         self.varied = true;
-        self.thickness *= 1.12 + 0.12 * sex + around(0.3);
+        self.thickness *= 0.94 + 0.14 * sex + around(0.3);
         self.arch = (self.arch * 0.8 - 0.2 * sex + around(1.1)).max(0.0);
         self.peak += 0.03 + around(0.09);
         self.length *= 1.0 + around(0.09);
@@ -359,12 +378,13 @@ impl Appearance {
             iris: iris_color(profile),
             hair: pigment(1.0, 34.0, 30.0, 0.75),
             beard: pigment(0.86, 30.0, 32.0, 0.8),
-            brow: pigment(
-                if variation.is_some() { 0.95 } else { 0.68 },
-                46.0,
-                30.0,
-                0.5,
-            ),
+            brow: match variation {
+                Some(_) => Pigment {
+                    base: brow_color(profile, hair, skin).map(|channel| channel * 0.92),
+                    ..pigment(1.0, 46.0, 30.0, 0.5)
+                },
+                None => pigment(0.68, 46.0, 30.0, 0.5),
+            },
             hair_style,
             beard_style: BeardStyle {
                 index: get(Feature::Beard),
@@ -411,6 +431,37 @@ pub struct SkinDetail {
     /// Brown spots that come with age.
     pub age_spots: f64,
     pub dark_circles: f64,
+    pub lid: LidCrease,
+}
+
+/// Fold of the upper eyelid; no two people have the same one.
+#[derive(Clone, Copy, Debug)]
+pub struct LidCrease {
+    /// Height over the lashes in the middle of the eye (mm).
+    pub height: f64,
+    /// 0 is a single lid without a fold.
+    pub depth: f64,
+    /// Height at the inner corner compared with the middle.
+    pub inner: f64,
+    /// How much the skin above hangs over the fold.
+    pub hood: f64,
+}
+
+impl LidCrease {
+    fn of(profile: &Profile) -> Self {
+        let mut random = Randomizer::new(hash_seed(&format!("{}:lid-crease", profile.seed())));
+        let mut next = || random.next_f64();
+        let age = ((f64::from(profile.age()) - 25.0) / 35.0).clamp(0.0, 1.0);
+        let height = 2.4 + 2.8 * (next() + next()) * 0.5;
+        // Some lids have a faint fold or none.
+        let depth = smoothstep(0.08, 0.4, next()) * (0.6 + 0.4 * next());
+        Self {
+            height: height * (1.0 - 0.2 * age),
+            depth,
+            inner: 0.35 + 0.6 * next(),
+            hood: (0.7 * next() + 0.4 * age).min(1.0),
+        }
+    }
 }
 
 impl SkinRegions {
@@ -439,6 +490,7 @@ impl SkinRegions {
             veins: variation.amount(Trait::Redness),
             age_spots: ((f64::from(profile.age()) - 34.0) / 26.0).clamp(0.0, 1.0),
             dark_circles: variation.amount(Trait::DarkCircles),
+            lid: LidCrease::of(profile),
         });
         let shine = variation.map_or(0.0, |variation| variation.offset(Trait::Shine));
         Self {

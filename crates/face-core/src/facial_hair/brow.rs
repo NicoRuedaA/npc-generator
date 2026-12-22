@@ -89,10 +89,10 @@ pub(super) fn groom(style: &BrowStyle) -> Groom {
     if style.varied {
         // More, finer and less regular hairs over a soft shade.
         groom.fill = 1.0;
-        groom.width *= 0.7;
+        groom.width *= 0.56;
         groom.edge_jitter += 0.5;
         groom.fine += 0.14;
-        groom.underlay = 0.3;
+        groom.underlay = 0.36;
         groom.tail_length *= 0.88;
     }
     groom

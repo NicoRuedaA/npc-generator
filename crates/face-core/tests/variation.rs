@@ -17,7 +17,7 @@ fn codes_keep_every_trait() {
         let age = 16 + (seed % 45) as u8;
         let profile = Profile::new(seed, age, PRESENTATIONS[seed as usize % 3]);
         let code = profile.to_string();
-        assert!(code.starts_with("SF3~"));
+        assert!(code.starts_with("SF4~"));
         assert_eq!(code.parse(), Ok(profile), "{code}");
     }
 }
@@ -30,6 +30,32 @@ fn codes_from_before_distinctiveness_keep_their_face() {
     assert_eq!(variation.get(Trait::Asymmetry), 0x41);
     assert_eq!(variation.get(Trait::Distinctiveness), 0);
     assert_eq!(profile.to_string().parse(), Ok(profile));
+    // It keeps the head shape, and the code, of its version.
+    assert!(profile.to_string().starts_with("SF3~"));
+    let changed = profile.with_trait(Trait::Moles, 3).with_age(40);
+    assert!(changed.to_string().starts_with("SF3~"));
+}
+
+#[test]
+fn new_faces_use_more_head_shapes() {
+    let generator = FaceGenerator::new();
+    let positions = |profile: &Profile| {
+        generator
+            .generate_with(profile, Expression::Neutral, Gaze::Ahead, Detail::Reduced)
+            .positions
+    };
+    let broad = Profile::new(7, 30, Presentation::Neutral);
+    let narrow = Profile::classic(7, 30, Presentation::Neutral).enriched();
+    assert!(broad.to_string().starts_with("SF4~"));
+    assert!(narrow.to_string().starts_with("SF3~"));
+    let (a, b) = (positions(&broad), positions(&narrow));
+    let farthest = a
+        .iter()
+        .zip(&b)
+        .map(|(a, b)| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt())
+        .fold(0.0, f32::max);
+    // Different, but still a head.
+    assert!((0.002..0.03).contains(&farthest), "{farthest} m");
 }
 
 #[test]

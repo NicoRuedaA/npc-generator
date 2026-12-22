@@ -26,21 +26,21 @@ The editor changes every trait, and the gallery offers new faces to start from:
 
 ## Codes and traits
 
-New faces have an `SF3` code. On top of the catalog (head, nose, hairstyle, ...) it stores 22 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length and untidiness of the hair, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
+New faces have an `SF4` code. On top of the catalog (head, nose, hairstyle, ...) it stores 22 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length and untidiness of the hair, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
 
-`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names.
+`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face, which keeps its head shape. `SF4` faces use the 170 head shapes of the model instead of the first 32; saved `SF3` codes still load and keep their head shape, with the newer skin, eyes, hair, light and smile. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names.
 
 There are 16 hairstyles, and each player wears them with a different length, volume and hairline:
 
 ![The 16 hairstyles](docs/hairstyles.jpg)
 
-Masculine, feminine and neutral `SF3` faces also differ in shape: jaw, chin, brows, nose, lips, neck and shoulders.
+Masculine, feminine and neutral new faces also differ in shape: jaw, chin, brows, nose, lips, neck and shoulders.
 
 The expression (`Expression::ALL`) and the direction of the eyes (`Gaze::ALL`) belong to the picture. Without a choice, each player has its usual ones:
 
 ![Neutral, alert, soft, focused, smile, angry, sad and tired](docs/expressions.jpg)
 
-The place and the lens also belong to the picture, not to the face:
+The place and the lens also belong to the picture, not to the face. Photographs of real places light the faces, except classic ones, and are the background outdoors; the stadium at night is drawn:
 
 ![The six places: studio, passport, stadium, daylight, overcast and sunset](docs/places.jpg)
 
@@ -83,18 +83,20 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 
 ## Checks
 
-- `cargo test` compares identity, geometry, and pictures of classic faces with recordings of the original, and checks the codes and extremes of the finer traits, the expressions, and the gazes. The picture test needs a graphics card.
+- `cargo test` compares identity, geometry, and pictures of classic faces with recordings of the original, and checks the codes and extremes of the finer traits, the expressions, and the gazes. The picture test needs a graphics card. If its driver is not certified for Vulkan, as on Apple computers with Linux, set `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`.
 - `node reference/generate.mjs` and `node reference/meshes.mjs` record identity and geometry again.
 - `uv run reference/capture.py` takes the 50 pictures in `reference/images` again (about 4 minutes; `--part 1/10` takes five).
 
 Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that project in `/mnt/dev/face-generator`; another path can be given as an argument.
 
-- `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources.
+- `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_places.py` does the same with the photographs of places, and `tools/build_identities.py` with the head shapes of `SF4`.
+- `tools/compare_realism.sh <face-app> <folder> [earlier folder]` takes the pictures of a fixed group of faces (`reference/realism-codes.txt`), next to earlier ones, and prints the time. It needs ImageMagick.
 
 ## Credits
 
 - Fine skin detail: "Infinite, 3D Head Scan" by Lee Perry-Smith, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), modified. Keep this credit in anything that includes the generator; details in `crates/face-render/data/LICENSE-SCAN.txt`.
-- Head model and expressions: Google GNM Head, Apache-2.0; see `crates/face-core/data/LICENSE-GNM.txt`.
+- Head model, head shapes and expressions: Google GNM Head, Apache-2.0; see `crates/face-core/data/LICENSE-GNM.txt`.
+- Photographs of places: [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/places/LICENSE.txt`.
 
 ## License
 

@@ -23,6 +23,7 @@ mod lighting;
 mod model;
 mod occlusion;
 mod pipelines;
+mod places;
 mod portrait;
 mod readback;
 mod scan;
@@ -57,9 +58,14 @@ impl std::fmt::Display for HeadlessError {
 impl std::error::Error for HeadlessError {}
 
 /// Open a graphics device without a window.
+///
+/// The `WGPU_*` environment variables apply. Drivers that are not certified,
+/// like those still in development, are only used with
+/// `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`.
 pub fn headless() -> Result<(wgpu::Device, wgpu::Queue), HeadlessError> {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let options = wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()

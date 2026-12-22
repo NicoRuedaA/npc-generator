@@ -50,10 +50,10 @@ impl Build {
         Self {
             half_width: half_width + 0.02 * full,
             half_depth: 0.112 + 0.03 * full,
-            squareness: 2.45,
-            shoulder_drop: 0.030,
+            squareness: 2.15,
+            shoulder_drop: 0.034,
             slope: [
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.002, 0.005, 0.011, 0.019, 0.022, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.002, 0.008, 0.019, 0.031, 0.036, 0.0,
             ],
         }
     }

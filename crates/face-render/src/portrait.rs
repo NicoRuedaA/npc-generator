@@ -1,5 +1,7 @@
 //! Taking the picture.
 
+use std::sync::OnceLock;
+
 use face_core::{Face, HeadTopology};
 use glam::DVec3;
 use wgpu::{BindingResource, Color, LoadOp, StoreOp, TextureFormat, TextureUsages, TextureView};
@@ -8,11 +10,12 @@ use crate::PORTRAIT_FORMAT;
 use crate::camera::{Camera, FAR, Lens, NEAR, View};
 use crate::casters::{Casters, Draw, Stage, StrandCaster, solid};
 use crate::lighting::{
-    Lighting, SKIN_TABLE, VOLUME_RADIUS, all_harmonics, light_matrix, skin_table,
+    Lighting, SKIN_TABLE, VOLUME_RADIUS, all_harmonics, light_matrix, place_harmonics, skin_table,
 };
 use crate::model::{FaceData, Loader, StrandDetail, index_buffer, neighbor_buffer};
 use crate::occlusion::{color_pass, depth_attachment, shadow_pass};
 use crate::pipelines::{DEPTH_FORMAT, DISTANCE_FORMAT, Pipelines, SAMPLES, SCENE_FORMAT};
+use crate::places::Place;
 use crate::readback::Readback;
 use crate::scan::SkinScan;
 use crate::shaders::{Program, Programs};
@@ -44,6 +47,15 @@ pub(crate) struct Samplers {
     pub nearest: wgpu::Sampler,
     pub linear: wgpu::Sampler,
     pub compare: wgpu::Sampler,
+    /// For pictures whose left and right ends meet.
+    pub around: wgpu::Sampler,
+}
+
+/// A photographed place with its light.
+struct Surroundings {
+    place: Place,
+    diffuse: [f64; 27],
+    brightness: f64,
 }
 
 /// Images whose size depends on the portrait.
@@ -131,6 +143,8 @@ pub struct Renderer {
     skin_scan: SkinScan,
     /// Diffuse surroundings of every [`Lighting`].
     diffuse: [[f64; 27]; Lighting::ALL.len()],
+    /// Loaded when a portrait is first taken there.
+    surroundings: [OnceLock<Surroundings>; Lighting::ALL.len()],
     targets: Option<Targets>,
 }
 
@@ -222,6 +236,14 @@ impl Renderer {
                     wgpu::FilterMode::Linear,
                     Some(wgpu::CompareFunction::LessEqual),
                 ),
+                around: device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("face place sampler"),
+                    address_mode_u: wgpu::AddressMode::Repeat,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                    ..Default::default()
+                }),
             },
             head_indices: index_buffer(device, &topology.indices),
             head_neighbors: neighbor_buffer(device, &topology.neighbors),
@@ -229,6 +251,7 @@ impl Renderer {
             skin_table: skin.create_view(&Default::default()),
             skin_scan: SkinScan::new(device, queue),
             diffuse: all_harmonics(),
+            surroundings: Default::default(),
             targets: None,
             topology: topology.clone(),
             programs,
@@ -378,7 +401,29 @@ impl Renderer {
                 "uRimShadowParams",
                 &[1.0, 1.0 / f64::from(rim_size), 0.0, 2.0 * VOLUME_RADIUS],
             );
-        setup.set_lights(&mut common, &self.diffuse[view.lighting as usize]);
+        let drawn = &self.diffuse[view.lighting as usize];
+        let around = self.surroundings[view.lighting as usize].get_or_init(|| {
+            let place = Place::load(&self.device, &self.queue, view.lighting);
+            let (diffuse, brightness) = place_harmonics(&place, drawn);
+            Surroundings {
+                place,
+                diffuse,
+                brightness,
+            }
+        });
+        // Classic faces keep the drawn places of the original.
+        let photographed = if face.varied { 1.0 } else { 0.0 };
+        let map = [
+            photographed,
+            around.brightness,
+            f64::from(around.place.levels),
+            0.0,
+        ];
+        common.set("uPlaceMap", &map);
+        setup.set_lights(
+            &mut common,
+            if face.varied { &around.diffuse } else { drawn },
+        );
         setup.set_environment(&mut common);
 
         let mut paper = Uniforms::new(&self.programs.background.layout);
@@ -386,6 +431,8 @@ impl Renderer {
             .set("uPaper", &face.paper)
             .set("uAspect", &[f64::from(view.width) / f64::from(view.height)])
             .set("uPan", &[view.camera.yaw, view.camera.pitch])
+            .set("uPlaceMap", &map)
+            .set("uHalfView", &[(lens.field_of_view / 2.0).tan()])
             .set_int("uPlace", &[view.lighting as i32]);
         let paper = arena.push(&paper);
 
@@ -446,6 +493,8 @@ impl Renderer {
             view_of(&self.skin_table),
             view_of(&self.skin_scan.relief),
             view_of(&self.skin_scan.tone),
+            view_of(&around.place.texture),
+            BindingResource::Sampler(&self.samplers.around),
         ];
         let programs = &self.programs;
         let [mesh_bindings, hair_bindings, paper_bindings] =

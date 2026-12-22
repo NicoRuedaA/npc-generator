@@ -14,6 +14,8 @@ const METADATA: &str = include_str!("../data/gnm-player-generator.json");
 const PAYLOAD: &[u8] = include_bytes!("../data/gnm-player-generator.bin");
 /// More expressions of the same model; see `tools/build_expressions.py`.
 const EXPRESSIONS: &[u8] = include_bytes!("../data/gnm-expressions.bin");
+/// The head shapes after the first ones; see `tools/build_identities.py`.
+const IDENTITIES: &[u8] = include_bytes!("../data/gnm-identities.bin");
 const HEAD: &[u8] = include_bytes!("../data/gnm-official-head-render.glb");
 
 /// Standard deviation of the noise around each label's target.
@@ -169,6 +171,8 @@ fn presentation_targets(presentation: Presentation) -> Targets {
 pub struct Identity {
     pub coefficients: Vec<f64>,
     pub feature_weights: Vec<f64>,
+    /// Strength of the later head shapes; empty before `SF4`.
+    more: Vec<f64>,
 }
 
 struct Target {
@@ -212,6 +216,8 @@ pub(crate) struct Model {
     head_count: usize,
     scales: Vec<f64>,
     vectors: Vec<i16>,
+    /// Head shapes after the first `prior_count`, for `SF4` faces.
+    more_scales: Vec<f64>,
     pub field_data: Vec<u8>,
     pub fields: Vec<Field>,
     field_index: HashMap<String, usize>,
@@ -370,10 +376,17 @@ impl Model {
             scales.push(f32::from_le_bytes(scale.try_into().expect("four bytes")).into());
             vectors.extend(words(values, i16::from_le_bytes));
         }
+        let head_count = index(&metadata["dimensions"]["headIdentityCount"]);
+        let more_count = head_count - prior_count;
+        let size = 8 + more_count * (4 + vertex_count * 3);
+        assert_eq!(IDENTITIES.len(), size, "head shapes");
         Self {
             vertex_count,
             prior_count,
-            head_count: index(&metadata["dimensions"]["headIdentityCount"]),
+            more_scales: words(&IDENTITIES[8..8 + more_count * 4], |bytes| {
+                f32::from_le_bytes(bytes).into()
+            }),
+            head_count,
             scales,
             vectors,
             field_data: PAYLOAD[field_offset..].to_vec(),
@@ -445,11 +458,19 @@ impl Model {
     }
 
     /// Stable random head conditioned on the label targets (Matheron's rule).
-    fn condition(&self, seed: u32, targets: &[Target]) -> Identity {
+    fn condition(&self, profile: &Profile, targets: &[Target]) -> Identity {
+        let seed = profile.seed();
         let mut random = Randomizer::new(hash_seed(&format!("gnm-player:base:{seed}")));
         let mut coefficients: Vec<f64> = (0..self.prior_count)
             .map(|_| normal(&mut random).clamp(-PRIOR_LIMIT, PRIOR_LIMIT))
             .collect();
+        if profile.broad {
+            // The first shapes stay the same as in a face without the others.
+            let mut random = Randomizer::new(hash_seed(&format!("gnm-player:more:{seed}")));
+            let more = (self.prior_count..self.head_count)
+                .map(|_| normal(&mut random).clamp(-PRIOR_LIMIT, PRIOR_LIMIT));
+            coefficients.extend(more);
+        }
         let prior = coefficients.clone();
         coefficients.resize(self.head_count, 0.0);
 
@@ -494,6 +515,7 @@ impl Model {
         Identity {
             coefficients,
             feature_weights,
+            more: prior.get(self.prior_count..).unwrap_or(&[]).to_vec(),
         }
     }
 
@@ -529,7 +551,7 @@ impl Model {
                 }
             }
             distinguish(profile, &mut targets);
-            self.condition(profile.seed(), &targets)
+            self.condition(profile, &targets)
         };
         let local = [
             Feature::Eyes,
@@ -568,6 +590,16 @@ impl Model {
         for k in 0..self.prior_count {
             self.add_vector(&mut positions, k, identity.coefficients[k]);
         }
+        let deltas = &IDENTITIES[8 + self.more_scales.len() * 4..];
+        let shapes = deltas.chunks_exact(self.vertex_count * 3);
+        for ((weight, scale), shape) in identity.more.iter().zip(&self.more_scales).zip(shapes) {
+            let factor = weight * scale;
+            for (position, delta) in positions.iter_mut().zip(shape.as_chunks::<3>().0) {
+                for axis in 0..3 {
+                    position[axis] += factor * f64::from(delta[axis] as i8);
+                }
+            }
+        }
         for (feature, &weight) in identity.feature_weights.iter().enumerate() {
             self.add_vector(&mut positions, self.prior_count + feature, weight);
         }
@@ -601,6 +633,7 @@ impl Model {
             crate::aging::move_brows(expression.brows(), &landmarks, &template, &mut positions);
             crate::aging::drop_lids(expression.lids(), &landmarks, &template, &mut positions);
             if expression == Expression::Smile {
+                crate::aging::raise_cheeks(&landmarks, &template, &mut positions);
                 self.hide_lower_teeth(&mut positions);
             }
             if !expression.opens_mouth() {

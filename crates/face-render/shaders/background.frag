@@ -46,6 +46,22 @@ vec3 landscape(vec2 p, float up, vec3 zenith, vec3 horizon, vec3 ground, vec3 cl
 }
 
 void main() {
+  // There is no free photograph of a stadium at night: that one stays drawn.
+  if (uPlace > 2 && uPlaceMap.x > 0.5) {
+    vec2 q = (vScreen * 2.0 - 1.0) * uHalfView * vec2(uAspect, 1.0);
+    float c = cos(uPan.y), s = sin(uPan.y);
+    vec3 direction = normalize(vec3(q.x, q.y * c + s, -c + q.y * s));
+    vec2 at = placeAt(direction) - vec2(uPan.x / 6.2831853, 0.0);
+    // The lens blurs it further away than the head: a disc of samples.
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 24; ++i) {
+      float radius = sqrt((float(i) + 0.5) / 24.0) * 0.0042;
+      float angle = float(i) * 2.39996323;
+      sum += textureLod(uPlacePicture, at + vec2(cos(angle), 2.0 * sin(angle)) * radius, 1.0).rgb;
+    }
+    color = vec4(sum / 24.0 * uPlaceMap.y, 1.0);
+    return;
+  }
   if (uPlace > 0) {
     vec2 q = vec2(vScreen.x * uAspect - uPan.x * 2.2, vScreen.y + uPan.y * 1.8);
     vec3 place;

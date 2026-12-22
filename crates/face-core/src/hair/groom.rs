@@ -126,10 +126,19 @@ impl Groom {
             // Nobody's hair starts at a line.
             // Hair combed along it, away from a parting, must not cross the forehead.
             groom.hairline_softness *= match groom.part {
-                Parting::None => 2.2,
-                _ => 1.2,
+                Parting::None => 3.0,
+                _ => 1.5,
             };
-            groom.baby += 0.2;
+            groom.baby += 0.32;
+            let longest = groom.length.iter().copied().fold(0.0, f64::max);
+            if groom.braids.is_none() && groom.bun.is_none() && longest > 12.0 {
+                // Real hair falls in uneven locks, not in one smooth shell.
+                groom.jitter += 0.12;
+                groom.bumps += 0.16;
+                groom.flyaway += 0.012;
+                groom.clump = (groom.clump * 1.35).min(0.7);
+                groom.frizz *= 1.2;
+            }
             if matches!(groom.comb, Comb::Bun | Comb::Quiff) {
                 // Hair combed back leaves the hairline in full view.
                 groom.count = groom.count * 8 / 5;

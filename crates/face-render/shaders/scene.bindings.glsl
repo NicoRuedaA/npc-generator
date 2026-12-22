@@ -10,6 +10,9 @@ layout(set = 0, binding = 8) uniform texture2D tSkinTable;
 // Fine detail of a scanned skin, in the texture layout of the face.
 layout(set = 0, binding = 9) uniform texture2D tSkinRelief;
 layout(set = 0, binding = 10) uniform texture2D tSkinTone;
+// Photograph of the whole surroundings; the middle is ahead of the camera.
+layout(set = 0, binding = 11) uniform texture2D tPlace;
+layout(set = 0, binding = 12) uniform sampler sAround;
 #define uAoTexture sampler2D(tOcclusion, sNearest)
 #define uShadowMap sampler2DShadow(tKeyShadow, sCompare)
 #define uShadowDepth sampler2D(tKeyDepth, sNearest)
@@ -17,3 +20,7 @@ layout(set = 0, binding = 10) uniform texture2D tSkinTone;
 #define uSkinLut sampler2D(tSkinTable, sLinear)
 #define uSkinRelief sampler2D(tSkinRelief, sLinear)
 #define uSkinTone sampler2D(tSkinTone, sLinear)
+#define uPlacePicture sampler2D(tPlace, sAround)
+vec2 placeAt(vec3 direction) {
+  return vec2(atan(direction.x, -direction.z) / 6.2831853 + 0.5, acos(clamp(direction.y, -1.0, 1.0)) / 3.14159265);
+}

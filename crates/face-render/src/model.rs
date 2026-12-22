@@ -154,6 +154,8 @@ pub(crate) struct FaceData {
     pub collar: [f64; 2],
     pub eye_apexes: [DVec3; 2],
     pub seed: u32,
+    /// Not a classic face.
+    pub varied: bool,
 }
 
 fn linear(color: [f64; 3]) -> [f64; 3] {
@@ -162,6 +164,16 @@ fn linear(color: [f64; 3]) -> [f64; 3] {
 
 fn luminance([r, g, b]: [f64; 3]) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Skin as it reflects light. The catalog tones come from pictures, where the
+/// light has already made them more orange and brighter; `lightness` is 0..1.
+fn living_skin(tone: [f64; 3], lightness: f64) -> [f64; 3] {
+    let level = luminance(tone);
+    let chroma = 0.70 + 0.16 * lightness.powi(2) + 0.18 * (1.0 - lightness).powi(4);
+    let muted = tone.map(|value| level * (value / level).powf(chroma));
+    let scale = (1.0 - 0.2 * lightness * lightness) * level / luminance(muted);
+    muted.map(|value| value * scale)
 }
 
 /// Studio paper in a muted shade of the jersey color.
@@ -272,6 +284,7 @@ impl Loader<'_> {
             collar: [face.bust.collar_height, face.bust.collar_z],
             eye_apexes: [0, 1].map(|side| DVec3::from(rigs[side].apex)),
             seed: face.profile.seed(),
+            varied,
             bust,
             bun,
             frames,
@@ -340,8 +353,13 @@ impl Loader<'_> {
         let regions = &face.skin_regions;
         let detail = &regions.detail;
         let darker = |color: [f64; 3]| linear(color).map(|value| value * 0.62);
-        look.set("uSkin", &linear(appearance.skin))
-            .set("uLip", &linear(appearance.lip))
+        let (mut skin, mut lip) = (linear(appearance.skin), linear(appearance.lip));
+        if detail.is_some() {
+            skin = living_skin(skin, regions.lightness);
+            lip = living_skin(lip, regions.lightness);
+        }
+        look.set("uSkin", &skin)
+            .set("uLip", &lip)
             .set("uIris", &linear(appearance.iris))
             .set("uHair", &linear(appearance.hair.mean()))
             .set("uBeardRoot", &darker(appearance.beard.mean()))
@@ -366,6 +384,12 @@ impl Loader<'_> {
             .set(
                 "uSkinDetail2",
                 &detail.map_or([0.0; 4], |d| [d.age_spots, d.dark_circles, 1.0, 0.0]),
+            )
+            .set(
+                "uLidCrease",
+                &detail.map_or([0.0; 4], |d| {
+                    [d.lid.height * 0.001, d.lid.depth, d.lid.inner, d.lid.hood]
+                }),
             )
             .set(
                 "uSkinScan",

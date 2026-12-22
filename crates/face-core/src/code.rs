@@ -1,4 +1,4 @@
-//! Text codes: `SF3`, `SF2` for classic faces, and the older `SF1` (read only).
+//! Text codes: `SF4`, `SF3` with fewer head shapes, `SF2` for classic faces, and the older `SF1` (read only).
 
 use std::fmt;
 use std::str::FromStr;
@@ -15,7 +15,7 @@ pub const STYLE: &str = "sports/default-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeError {
-    /// Not an SF1, SF2 or SF3 code.
+    /// Not an SF1, SF2, SF3 or SF4 code.
     Unrecognized,
     /// The checksum does not match: mistyped or truncated.
     Damaged,
@@ -45,7 +45,11 @@ impl fmt::Display for Profile {
             Presentation::Neutral => "n",
         };
         // Classic faces keep the code of the original project.
-        let version = if self.variation.is_some() { 3 } else { 2 };
+        let version = match (&self.variation, self.broad) {
+            (None, _) => 2,
+            (Some(_), false) => 3,
+            (Some(_), true) => 4,
+        };
         let mut payload = format!(
             "SF{version}~{STYLE}~{}~{}~{}~{}~{presentation}~{:06x}~{:06x}",
             base36(self.identity),
@@ -68,13 +72,15 @@ impl FromStr for Profile {
     fn from_str(code: &str) -> Result<Self, CodeError> {
         let code = code.trim();
         if code.starts_with("SF3~") {
-            parse_v3(code)
+            parse_varied(code, false)
+        } else if code.starts_with("SF4~") {
+            parse_varied(code, true)
         } else if code.starts_with("SF2~") {
             if code.split('~').count() != 10 {
                 return Err(CodeError::Unrecognized);
             }
             verify_checksum(code, '~')?;
-            parse_fields(code, None)
+            parse_fields(code, None, false)
         } else if code.starts_with("SF1-") {
             parse_v1(code)
         } else {
@@ -84,18 +90,22 @@ impl FromStr for Profile {
 }
 
 /// An `SF2` code with the continuous traits as last field.
-fn parse_v3(code: &str) -> Result<Profile, CodeError> {
+fn parse_varied(code: &str, broad: bool) -> Result<Profile, CodeError> {
     let split = code
         .rsplit_once('~')
         .and_then(|(payload, _)| payload.rsplit_once('~'));
     let (fields, traits) = split.ok_or(CodeError::Unrecognized)?;
     verify_checksum(code, '~')?;
     let variation = Variation::decode(traits).ok_or(CodeError::InvalidField("traits"))?;
-    parse_fields(&format!("{fields}~"), Some(variation))
+    parse_fields(&format!("{fields}~"), Some(variation), broad)
 }
 
-/// The fields that `SF2` and `SF3` share, up to the checksum.
-fn parse_fields(code: &str, variation: Option<Variation>) -> Result<Profile, CodeError> {
+/// The fields that `SF2` and later codes share, up to the checksum.
+fn parse_fields(
+    code: &str,
+    variation: Option<Variation>,
+    broad: bool,
+) -> Result<Profile, CodeError> {
     let parts: Vec<&str> = code.split('~').collect();
     let [
         _,
@@ -128,6 +138,7 @@ fn parse_fields(code: &str, variation: Option<Variation>) -> Result<Profile, Cod
         },
         kit: parse_kit(primary, secondary)?,
         variation,
+        broad,
     }
     .canonical())
 }
@@ -179,6 +190,7 @@ fn parse_v1(code: &str) -> Result<Profile, CodeError> {
         presentation,
         kit: parse_kit(primary, secondary)?,
         variation: None,
+        broad: false,
     }
     .canonical())
 }
