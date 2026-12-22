@@ -133,6 +133,8 @@ struct Job {
     wanted: Portrait,
     /// Keep the face in graphics memory for more pictures.
     live: bool,
+    /// Newest state drawn as a draft.
+    drafted: Option<Portrait>,
     generation: Option<(Shape, Task<Face>)>,
     model: Option<(Shape, FaceModel)>,
     /// Newest portrait that was drawn.
@@ -203,6 +205,7 @@ impl Portraits {
             image: handle.id(),
             wanted: portrait,
             live,
+            drafted: None,
             generation: None,
             model: None,
             drawn: None,
@@ -266,15 +269,19 @@ impl Job {
             gaze: shape.gaze,
             ..self.wanted
         };
+        // Quick while it changes, and again in full once it stays the same.
+        let draft = self.live && self.drafted != Some(self.wanted);
+        self.drafted = Some(self.wanted);
         let view = View {
             camera: portrait.camera,
             lighting: portrait.lighting,
             width: portrait.width.max(1),
             height: portrait.height.max(1),
+            draft,
         };
         let texture = renderer.draw(model, view);
         self.readback = Some((portrait, renderer.read(&texture)));
-        if *shape == self.wanted.shape() {
+        if !draft && *shape == self.wanted.shape() {
             self.drawn = Some(self.wanted);
         }
         true

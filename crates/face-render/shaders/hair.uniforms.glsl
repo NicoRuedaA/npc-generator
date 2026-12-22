@@ -21,6 +21,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec3 uHairGrey; // grey strand colour (linear)
   vec4 uHairFibre; // tip lightening, grey-strand fraction, longitudinal roughness (rad), tip fade start (t)
   vec3 uHairCenter; // head centre (world): the volume normal is radial from it
+  vec2 uTake; // rounding of the coverage (-1: one take), shift of the noise
   float uStrandReal; // 1: soft light through fine strands, as in photographs
   float uStrandDither; // 1: overlapping thin strands add up to a solid edge
   vec2 uStrandOpacity; // body opacity floor of terminal strands, of wisps (fine and stray hairs)

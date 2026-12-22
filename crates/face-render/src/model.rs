@@ -196,6 +196,8 @@ pub(crate) struct FaceData {
     pub blocks: OcclusionBlocks,
     /// Shader values of the skin, eyes and clothes.
     pub look: Uniforms,
+    /// Hue of the skin, luminance 1.
+    pub skin_hue: [f64; 3],
     pub paper: [f64; 3],
     pub collar: [f64; 2],
     pub eye_apexes: [DVec3; 2],
@@ -344,6 +346,10 @@ impl Loader<'_> {
                 },
             ),
             look: self.look(face),
+            skin_hue: {
+                let skin = living_skin(linear(appearance.skin), face.skin_regions.lightness);
+                skin.map(|value| value / luminance(skin))
+            },
             paper: paper(appearance.kit_primary),
             collar: [face.bust.collar_height, face.bust.collar_z],
             eye_apexes: [0, 1].map(|side| DVec3::from(rigs[side].apex)),

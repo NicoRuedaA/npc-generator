@@ -10,7 +10,7 @@ use wgpu::{
 
 use crate::PORTRAIT_FORMAT;
 use crate::model::{MeshVertex, PackedStrand};
-use crate::shaders::{Program, Programs, depth_copy};
+use crate::shaders::{Program, Programs, add, depth_copy};
 
 pub const SCENE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
@@ -136,6 +136,7 @@ pub struct Layouts {
     pub occlusion: wgpu::BindGroupLayout,
     pub smooth: wgpu::BindGroupLayout,
     pub depth_copy: wgpu::BindGroupLayout,
+    pub add: wgpu::BindGroupLayout,
     pub post: wgpu::BindGroupLayout,
 }
 
@@ -151,6 +152,9 @@ pub struct Pipelines {
     pub occlusion: wgpu::RenderPipeline,
     pub smooth: wgpu::RenderPipeline,
     pub depth_copy: wgpu::RenderPipeline,
+    pub add: wgpu::RenderPipeline,
+    pub scatter: wgpu::RenderPipeline,
+    pub scatter_finish: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
     pub composite: wgpu::RenderPipeline,
 }
@@ -164,6 +168,8 @@ struct Setup<'a> {
     buffer: Option<VertexBufferLayout<'a>>,
     topology: PrimitiveTopology,
     color: Option<TextureFormat>,
+    /// A second image of the same format.
+    pair: bool,
     blend: Option<BlendState>,
     /// Depth comparison and whether depth is written.
     depth: Option<(CompareFunction, bool)>,
@@ -182,6 +188,7 @@ impl<'a> Setup<'a> {
             buffer: None,
             topology: PrimitiveTopology::TriangleList,
             color: None,
+            pair: false,
             blend: None,
             depth: None,
             bias: DepthBiasState::default(),
@@ -196,13 +203,13 @@ impl<'a> Setup<'a> {
             bind_group_layouts: &[Some(self.layout)],
             immediate_size: 0,
         });
-        let targets = self.color.map(|format| {
-            Some(wgpu::ColorTargetState {
-                format,
-                blend: self.blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })
+        let target = self.color.map(|format| wgpu::ColorTargetState {
+            format,
+            blend: self.blend,
+            write_mask: wgpu::ColorWrites::ALL,
         });
+        let images = if self.pair { 2 } else { 1 };
+        let targets: Vec<_> = target.into_iter().cycle().take(images).map(Some).collect();
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(self.name),
             layout: Some(&layout),
@@ -232,7 +239,7 @@ impl<'a> Setup<'a> {
                 module: self.fragment.0,
                 entry_point: Some(self.fragment.1),
                 compilation_options: Default::default(),
-                targets: targets.as_slice(),
+                targets: &targets,
             }),
             multiview_mask: None,
             cache: None,
@@ -303,6 +310,7 @@ impl Pipelines {
             occlusion: bindings(device, "face occlusion", true, &[compare, depths]),
             smooth: bindings(device, "face occlusion smoothing", true, &[nearest, plain]),
             depth_copy: bindings(device, "face depth copy", false, &[samples]),
+            add: bindings(device, "face takes", false, &[plain, plain]),
             post: bindings(
                 device,
                 "face finish",
@@ -313,6 +321,7 @@ impl Pipelines {
 
         let scene = |name, program, depth| Setup {
             color: Some(SCENE_FORMAT),
+            pair: true,
             depth: Some(depth),
             samples: SAMPLES,
             ..Setup::new(name, program, &layouts.scene)
@@ -363,6 +372,18 @@ impl Pipelines {
             .build(device)
         };
         let copy = depth_copy(device);
+        let takes = add(device);
+        let sum = |src_factor| {
+            let component = BlendComponent {
+                src_factor,
+                dst_factor: BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            Some(BlendState {
+                color: component,
+                alpha: component,
+            })
+        };
         Self {
             background: scene(
                 "face background",
@@ -409,6 +430,22 @@ impl Pipelines {
                 fragment: (&copy, "fragment"),
                 color: Some(DISTANCE_FORMAT),
                 ..Setup::new("face depth copy", &programs.blur, &layouts.depth_copy)
+            }
+            .build(device),
+            add: Setup {
+                vertex: (&takes, "vertex"),
+                fragment: (&takes, "fragment"),
+                color: Some(SCENE_FORMAT),
+                pair: true,
+                blend: sum(BlendFactor::Constant),
+                ..Setup::new("face takes", &programs.blur, &layouts.add)
+            }
+            .build(device),
+            scatter: screen("face scattering", &programs.scatter, SCENE_FORMAT),
+            scatter_finish: Setup {
+                color: Some(SCENE_FORMAT),
+                blend: sum(BlendFactor::One),
+                ..Setup::new("face scattering", &programs.scatter, &layouts.post)
             }
             .build(device),
             blur: screen("face blur", &programs.blur, SCENE_FORMAT),

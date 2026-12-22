@@ -13,6 +13,7 @@ layout(location = 11) in vec4 vSurface; // cavity, |curvature| (1/mm), baked amb
 layout(location = 12) in vec2 vEyeMask; // skin: lash line, wet margin; strands: coverage, per-strand random
 layout(location = 13) in vec2 vFacialHair; // skin: beard and brow root density of the strands drawn over it
 layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 scattered; // light on the skin times the luminance of its color, and that luminance
 
 const float PI = 3.14159265;
 // Scatter scale: the physical profile is very narrow at portrait scale, so its
@@ -566,7 +567,18 @@ vec3 scleraAlbedo(int eye, vec3 d, float polar, float footprint) {
   vec3 q = d * 9.0 + vec3(uIrisOffset * 0.37, float(eye) * 7.0);
   float veins = pow(1.0 - abs(2.0 * noise3(q) - 1.0), 12.0) + 0.6 * pow(1.0 - abs(2.0 * noise3(q * 2.7 + 5.0) - 1.0), 16.0);
   veins *= smoothstep(0.42, 0.95, polar) * (0.3 + 0.7 * corners) * uIrisDetail2.z * (1.0 - smoothstep(0.00022, 0.0006, footprint));
-  return mix(sclera, vec3(0.34, 0.05, 0.045), clamp(veins, 0.0, 1.0) * 0.5);
+  if (uSkinDetail2.z > 0.5) {
+    // Winding vessels that run from the corners towards the iris and thin out.
+    vec3 w = vec3(dot(d, cross(up, axis)) * 7.0, dot(d, up) * 26.0, 3.0 * float(eye)) + uIrisOffset.xyx;
+    w.y += 5.0 * (noise3(w * vec3(1.1, 0.25, 1.0) + 4.0) - 0.5);
+    float thick = pow(1.0 - abs(2.0 * noise3(w) - 1.0), 14.0);
+    float thin = pow(1.0 - abs(2.0 * noise3(w * vec3(2.3, 2.1, 1.0) + 9.0) - 1.0), 11.0);
+    float seen = 1.0 - smoothstep(0.00018, 0.0005, footprint);
+    veins = max(veins, (thick + thin * 0.7) * seen * smoothstep(0.34, 0.6, polar) * mix(0.6, 1.0, corners) * mix(0.9, 1.4, uIrisDetail2.z));
+    // Smaller ones melt into a pink haze.
+    sclera *= mix(vec3(1.0), vec3(1.0, 0.86, 0.84), smoothstep(0.45, 1.1, polar) * 0.6);
+  }
+  return mix(sclera, vec3(0.34, 0.05, 0.045), clamp(veins, 0.0, 1.0) * mix(0.5, 0.52, uSkinDetail2.z));
 }
 // A studio softbox seen in a mirror direction (view space): a rounded
 // rectangle of angular half-size halfSize (tangents) around axis, with a
@@ -587,6 +599,7 @@ float softbox(vec3 direction, vec3 axis, vec2 halfSize) {
   return shape * (1.1 - 0.35 * dot(q / halfSize, q / halfSize)) * PI / (4.0 * halfSize.x * halfSize.y);
 }
 void main() {
+  scattered = vec4(0.0);
   vec3 viewDirection = safeNormalize(-vViewPosition, vec3(0.0, 0.0, 1.0));
   vec3 normal = safeNormalize(vViewNormal, viewDirection);
   float facing = dot(normal, viewDirection) > 0.0 ? 1.0 : -1.0;
@@ -601,6 +614,7 @@ void main() {
   float sheen = 0.0;
   float cavity = 0.0;
   float specularWeight = 1.0;
+  vec3 pits = vec3(0.0); // slope of the pores, felt twice by the mirror reflection
   float aoFloor = 0.0;
   float lipInside = 0.0; // where closed lips meet
   float upperLid = 0.0;
@@ -688,11 +702,15 @@ void main() {
       vec3 slope = sign(determinant) * (dx * r1 + dy * r2);
       float smooth_ = 1.0 - clamp(vEyeMask.y + vB.w, 0.0, 1.0);
       normal = safeNormalize(abs(determinant) * normal - slope * smooth_, normal);
+      // The film of oil lies on the ridges between the pores, not in them.
+      specularWeight *= 1.0 + clamp((scanBase - 128.0 / 255.0) * 5.0, -0.75, 0.15) * scan.z * open;
       // Patchy sebum breaks up the highlights.
       float patches = noise3(p * 230.0) * 0.6 + noise3(p * 620.0) * 0.4 - 0.5;
       // At a glancing angle the same patches would look like scars.
       float frontal = smoothstep(0.25, 0.75, dot(geometricNormal, viewDirection));
       roughness += patches * 0.24 * open * frontal - 0.05 * lip;
+      // Thin skin around the eyes is drier, and its creases finer.
+      pits = slope * smooth_ * open * frontal * (1.0 - 0.6 * clamp(regions.y, 0.0, 1.0)) / max(abs(determinant), 1e-12);
       // Broad tone changes: ruddier, sallower and darker areas.
       float broad = noise3(p * 34.0) - 0.5;
       float middle = noise3(p * 95.0 + 5.0) - 0.5;
@@ -925,7 +943,7 @@ void main() {
       // The upper lid and its lashes shade the top of the eye; the cornea
       // gathers their light on the opposite side of the iris.
       vec2 lid = lidDistance(eye, vObject);
-      occlusion *= mix(1.0, mix(0.34, 1.0, smoothstep(0.0, 0.0058, lid.x)), smoothstep(-0.1, 0.5, lid.y));
+      occlusion *= mix(1.0, mix(0.26, 1.0, smoothstep(0.0, 0.0068, lid.x)), smoothstep(-0.1, 0.5, lid.y));
       // The ball turns away from the light towards both corners.
       occlusion *= mix(1.0, 0.72, smoothstep(0.55, 1.05, polar));
       float height = dot(planar, up) / irisRadius;
@@ -991,6 +1009,12 @@ void main() {
       vec3 domeNormal = normalize(vObject - uCorneas[eye].xyz);
       vec3 scleraNormal = normalize(vObject - uEyeCenters[eye].xyz);
       vec3 analytic = normalize(mix(domeNormal, scleraNormal, smoothstep(uIrisNormals[eye].w * 0.95, uIrisNormals[eye].w * 1.1, radial)));
+      if (uSkinDetail2.z > 0.5) {
+        // The tears stand higher along the vessels: the wet white glistens.
+        float white = smoothstep(uIrisNormals[eye].w * 1.02, uIrisNormals[eye].w * 1.25, radial);
+        vec3 q = vObject * 900.0;
+        analytic = normalize(analytic + white * 0.09 * (vec3(noise3(q), noise3(q + 31.0), noise3(q + 67.0)) - 0.5));
+      }
       normal = safeNormalize(mat3(uView) * analytic, normal);
       worldNormal = analytic;
     }
@@ -1100,13 +1124,14 @@ void main() {
     geometricNormal = safeNormalize(mix(geometricNormal, outwards, lipInside), geometricNormal);
     cavity *= 1.0 - lipInside;
   }
+  vec3 mirrorNormal = safeNormalize(normal - pits * 0.5, normal);
   float nv = max(dot(normal, viewDirection), 1e-3);
   float bakedOcclusion = mix(max(clamp(vSurface.z, 0.0, 1.0), aoFloor), 0.6, lipInside);
   // Baked AO carries hair/ears/jaw/collar occlusion; the cavity adds creases
   // finer than the bake and a little micro-shadowing of direct light.
   float ambientVisibility = bakedOcclusion * (1.0 - cavity * 0.56);
   // Deeper shade under the nose, the lips and the chin.
-  if (skin && uSkinDetail2.z > 0.5) ambientVisibility = pow(ambientVisibility, 1.35);
+  if (skin && uSkinDetail2.z > 0.5) ambientVisibility = pow(ambientVisibility, 1.2);
   float microShadow = 1.0 - cavity * 0.3;
   float nlKeyGeometric = dot(geometricNormal, uKeyDirection);
   float nlKey = dot(normal, uKeyDirection);
@@ -1155,16 +1180,16 @@ void main() {
   vec3 specular = vec3(0.0);
   for (int index = 0; index < 2; index += 1) {
     vec3 lightDirection = lightDirections[index];
-    float nl = clamp(dot(normal, lightDirection), 0.0, 1.0);
+    float nl = clamp(dot(mirrorNormal, lightDirection), 0.0, 1.0);
     if (nl <= 0.0) continue;
     vec3 halfVector = safeNormalize(lightDirection + viewDirection, normal);
-    float nh = max(dot(normal, halfVector), 0.0);
+    float nh = max(dot(mirrorNormal, halfVector), 0.0);
     vec3 fresnel = f0Color + (1.0 - f0Color) * pow(1.0 - max(dot(halfVector, viewDirection), 0.0), 5.0);
     vec2 widened = sqrt(lobeRoughness * lobeRoughness + widening[index]);
     float lobe = mix(ggxLobe(nh, nl, nv, widened.x), ggxLobe(nh, nl, nv, widened.y), broadWeight);
     specular += lightColors[index] * fresnel * (PI * lobe * nl);
   }
-  vec3 reflected = reflect(-viewDirection, normal);
+  vec3 reflected = reflect(-viewDirection, mirrorNormal);
   vec2 brdf = environmentBrdf(lobeRoughness.y, nv);
   // The prefiltered studio is evaluated once, at the dominant (broad) lobe.
   vec3 environment = environmentSpecular(reflected, lobeRoughness.y, nv) * (f0Color * brdf.x + brdf.y);
@@ -1178,4 +1203,9 @@ void main() {
   vec3 radiance = (diffuse + specular) * occlusion + uHair * rimSheen * 0.25 * ambientVisibility;
   if (any(isnan(radiance)) || any(isinf(radiance))) radiance = albedo * 0.5;
   color = vec4(max(radiance, vec3(0.0)), 1.0);
+  if (skin && uSkinDetail2.z > 0.5) {
+    vec3 light = (diffuseLight + ambientLight * multiBounce(ambientVisibility, albedo)) * occlusion;
+    float level = clamp(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0) * (1.0 - lipInside);
+    if (!any(isnan(light)) && !any(isinf(light))) scattered = vec4(max(light, vec3(0.0)) * level, level);
+  }
 }

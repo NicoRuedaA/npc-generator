@@ -64,5 +64,6 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec3 uBeardRoot; // beard root colour (linear)
   vec3 uBrowRoot; // brow root colour (linear)
   vec4 uFacialUnderlay; // beard root tint, stubble follicle darkening, brow root tint, unused
+  vec2 uTake; // rounding of the coverage (-1: one take), shift of the noise
   vec4 uFlags; // freckles, scar, ageShading, unused
 };

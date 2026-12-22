@@ -69,6 +69,8 @@ pub struct View {
     pub lighting: Lighting,
     pub width: u32,
     pub height: u32,
+    /// Drawn faster, with rougher hair, while something still moves.
+    pub draft: bool,
 }
 
 impl View {
@@ -79,6 +81,7 @@ impl View {
             lighting: Lighting::default(),
             width: size,
             height: size,
+            draft: false,
         }
     }
 }

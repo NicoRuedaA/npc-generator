@@ -72,6 +72,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         lighting: options.lighting,
         width: options.size,
         height: options.size,
+        draft: false,
     };
     let detail = if options.size <= 320 {
         Detail::Reduced
@@ -81,7 +82,8 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let workers = std::thread::available_parallelism()?
         .get()
         .saturating_sub(2)
-        .clamp(1, MOST_WORKERS);
+        // Large pictures need the memory themselves, and drawing them takes longer.
+        .clamp(1, if options.size > 1000 { 2 } else { MOST_WORKERS });
     let start = Instant::now();
 
     let next = AtomicUsize::new(0);

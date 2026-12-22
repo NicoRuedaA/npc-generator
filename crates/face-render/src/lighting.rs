@@ -302,7 +302,11 @@ pub fn place_harmonics(place: &Place, drawn: &[f64; 27]) -> ([f64; 27], f64) {
     let scale = level(drawn) / level(&real);
     // Photographers fill the shadows in: part of the drawn light, which
     // reaches the side away from the key, stays.
-    let light = std::array::from_fn(|k| 0.55 * scale * real[k] + 0.7 * drawn[k]);
+    // A reflector adds the same from everywhere.
+    let light = std::array::from_fn(|k| {
+        let reflector = if k < 3 { 0.3 * drawn[k] } else { 0.0 };
+        0.55 * scale * real[k] + 0.7 * drawn[k] + reflector
+    });
     (light, scale)
 }
 
@@ -379,4 +383,50 @@ pub fn skin_table() -> Vec<u8> {
         }
     }
     table
+}
+
+/// Taps of the light spreading under the skin, along one direction.
+const SCATTER_TAPS: usize = 25;
+/// Distance (mm) of the outermost taps.
+const SCATTER_REACH: f64 = 5.0;
+
+/// Shares of red, green and blue, and distance (mm), of every tap.
+///
+/// Sum of Gaussians for skin by d'Eon and Luebke (GPU Gems 3, chapter 14):
+/// variances in mm2 and weights.
+pub fn scatter_kernel() -> Vec<f64> {
+    const PROFILE: [(f64, [f64; 3]); 6] = [
+        (0.0064, [0.233, 0.455, 0.649]),
+        (0.0484, [0.100, 0.336, 0.344]),
+        (0.187, [0.118, 0.198, 0.0]),
+        (0.567, [0.113, 0.007, 0.007]),
+        (1.99, [0.358, 0.004, 0.0]),
+        (7.41, [0.078, 0.0, 0.0]),
+    ];
+    const STEPS: usize = 200;
+    let half = (SCATTER_TAPS / 2) as f64;
+    // Closer together in the middle.
+    let place = |tap: f64| {
+        let along = (tap - half) / half;
+        SCATTER_REACH * along * along.abs()
+    };
+    (0..SCATTER_TAPS)
+        .flat_map(|tap| {
+            let tap = tap as f64;
+            let (from, to) = (place(tap - 0.5), place(tap + 0.5));
+            let mut share = [0.0; 3];
+            for step in 0..STEPS {
+                let x = from + (to - from) * (step as f64 + 0.5) / STEPS as f64;
+                for (variance, weights) in PROFILE {
+                    let density = (-x * x / (2.0 * variance)).exp()
+                        / (2.0 * std::f64::consts::PI * variance).sqrt();
+                    for (share, weight) in share.iter_mut().zip(weights) {
+                        *share += weight * density * (to - from) / STEPS as f64;
+                    }
+                }
+            }
+            let [red, green, blue] = share;
+            [red, green, blue, place(tap)]
+        })
+        .collect()
 }

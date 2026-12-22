@@ -3,14 +3,15 @@
 use std::sync::OnceLock;
 
 use face_core::{Face, HeadTopology};
-use glam::DVec3;
+use glam::{DMat4, DVec3};
 use wgpu::{BindingResource, Color, LoadOp, StoreOp, TextureFormat, TextureUsages, TextureView};
 
 use crate::PORTRAIT_FORMAT;
 use crate::camera::{Camera, FAR, Lens, NEAR, View};
 use crate::casters::{Casters, Draw, Stage, StrandCaster, solid};
 use crate::lighting::{
-    Lighting, SKIN_TABLE, VOLUME_RADIUS, all_harmonics, light_matrix, place_harmonics, skin_table,
+    Lighting, SKIN_TABLE, VOLUME_RADIUS, all_harmonics, light_matrix, place_harmonics,
+    scatter_kernel, skin_table,
 };
 use crate::model::{FaceData, Loader, StrandDetail, index_buffer, neighbor_buffer};
 use crate::occlusion::{color_pass, depth_attachment, shadow_pass};
@@ -43,6 +44,10 @@ const NO_OCCLUSION: i32 = -2;
 /// Largest pixel (m) at which eyelashes are still visible.
 const LASH_PIXEL: f64 = 0.0009;
 
+/// How far (pixels) each take of a picture is moved. Thin hairs only ever
+/// cover the first samples of a pixel, so these have to reach all of it.
+const TAKES: [[f64; 2]; 4] = [[-0.36, -0.12], [0.12, -0.36], [0.36, 0.12], [-0.12, 0.36]];
+
 pub(crate) struct Samplers {
     pub nearest: wgpu::Sampler,
     pub linear: wgpu::Sampler,
@@ -65,8 +70,14 @@ struct Targets {
     key_shadow: wgpu::Texture,
     rim_shadow: wgpu::Texture,
     scene: TextureView,
+    /// Light on the skin, see `scatter.frag`.
+    scene_skin: TextureView,
     scene_depth: TextureView,
     color: TextureView,
+    skin: TextureView,
+    /// Sums of the takes of one picture.
+    sums: [TextureView; 2],
+    spread: TextureView,
     distance: TextureView,
     blur: wgpu::Texture,
 }
@@ -107,21 +118,23 @@ impl Targets {
         };
         let view = |texture: wgpu::Texture| texture.create_view(&Default::default());
         let full = [width, height];
+        let samples = || {
+            let usage = TextureUsages::empty();
+            texture(device, full, SCENE_FORMAT, SAMPLES, usage)
+        };
         let shadow = if width.max(height) <= 320 { 1024 } else { 2048 };
         Self {
             width,
             height,
             key_shadow: make([shadow; 2], DEPTH_FORMAT, 1),
             rim_shadow: make([shadow / 2; 2], DEPTH_FORMAT, 1),
-            scene: view(texture(
-                device,
-                full,
-                SCENE_FORMAT,
-                SAMPLES,
-                TextureUsages::empty(),
-            )),
+            scene: view(samples()),
+            scene_skin: view(samples()),
             scene_depth: view(make(full, DEPTH_FORMAT, SAMPLES)),
             color: view(make(full, SCENE_FORMAT, 1)),
+            skin: view(make(full, SCENE_FORMAT, 1)),
+            sums: [(); 2].map(|()| view(make(full, SCENE_FORMAT, 1))),
+            spread: view(make(full, SCENE_FORMAT, 1)),
             distance: view(make(full, DISTANCE_FORMAT, 1)),
             blur: make(full.map(|side| side.div_ceil(2)), SCENE_FORMAT, 1),
         }
@@ -140,6 +153,7 @@ pub struct Renderer {
     pub(crate) head_neighbors: wgpu::Buffer,
     pub(crate) occlusion_depths: wgpu::Texture,
     skin_table: TextureView,
+    scatter_kernel: Vec<f64>,
     skin_scan: SkinScan,
     /// Diffuse surroundings of every [`Lighting`].
     diffuse: [[f64; 27]; Lighting::ALL.len()],
@@ -249,6 +263,7 @@ impl Renderer {
             head_neighbors: neighbor_buffer(device, &topology.neighbors),
             occlusion_depths: Self::occlusion_depths(device),
             skin_table: skin.create_view(&Default::default()),
+            scatter_kernel: scatter_kernel(),
             skin_scan: SkinScan::new(device, queue),
             diffuse: all_harmonics(),
             surroundings: Default::default(),
@@ -309,6 +324,7 @@ impl Renderer {
             lighting: view.lighting,
             width: view.width.clamp(1, limit),
             height: view.height.clamp(1, limit),
+            draft: view.draft,
         };
         let targets = match self.targets.take() {
             Some(targets) if (targets.width, targets.height) == (view.width, view.height) => {
@@ -438,10 +454,33 @@ impl Renderer {
             .set_int("uPlace", &[view.lighting as i32]);
         let paper = arena.push(&paper);
 
-        let draws = self.scene(&mut arena, face, &common, key, detail, lashes);
-
         // Small pictures stay sharp.
         let blurred = view.width.min(view.height) >= 321;
+        // Large ones of new faces are the mean of several, each moved by less
+        // than a pixel: hair gets clean edges.
+        let fine = face.varied && blurred;
+        let takes: Vec<_> = if fine && !view.draft {
+            let count = TAKES.len() as f64;
+            (TAKES.iter().enumerate())
+                .map(|(index, &[x, y])| {
+                    let moved = DVec3::new(
+                        2.0 * x / f64::from(view.width),
+                        2.0 * y / f64::from(view.height),
+                        0.0,
+                    );
+                    let projection = DMat4::from_translation(moved) * lens.projection;
+                    let share = (index as f64 + 0.5) / count;
+                    common
+                        .set("uProjection", &projection.to_cols_array())
+                        .set("uTake", &[share, share]);
+                    self.scene(&mut arena, face, &common, key, detail, lashes)
+                })
+                .collect()
+        } else {
+            common.set("uTake", &[-1.0, 0.0]);
+            vec![self.scene(&mut arena, face, &common, key, detail, lashes)]
+        };
+
         let height = f64::from(view.height);
         let depth_of_field = match blurred {
             true => [1.0, focus.distance, 0.015 * height, 0.006 * height],
@@ -454,6 +493,20 @@ impl Renderer {
             .set("uDof", &depth_of_field)
             .set("uClip", &[NEAR, FAR]);
         let blur = arena.push(&blur);
+        let [spread, spread_finish] = [0.0, 1.0].map(|finish| {
+            let mut scatter = Uniforms::new(&self.programs.scatter.layout);
+            scatter
+                .set("uKernel", &self.scatter_kernel)
+                .set("uTint", &face.skin_hue)
+                .set("uFinish", &[finish])
+                .set("uTexel", &[1.0 / f64::from(view.width), 1.0 / height])
+                .set(
+                    "uPixels",
+                    &[height / (2.0 * (lens.field_of_view / 2.0).tan()) / 1000.0],
+                )
+                .set("uClip", &[NEAR, FAR]);
+            arena.push(&scatter)
+        });
         let grain = if view.width.min(view.height) <= 320 {
             0.006
         } else {
@@ -503,18 +556,24 @@ impl Renderer {
         let [mesh_bindings, hair_bindings, paper_bindings] =
             [&programs.mesh, &programs.hair, &programs.background]
                 .map(|program| self.bind(&layouts.scene, program, &buffer, &inputs));
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("face scene"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.scene,
+        for (index, draws) in takes.iter().enumerate() {
+            let image = |view, resolved| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
                     depth_slice: None,
-                    resolve_target: Some(&targets.color),
+                    resolve_target: Some(resolved),
                     ops: wgpu::Operations {
-                        load: LoadOp::Clear(Color::BLACK),
+                        load: LoadOp::Clear(Color::TRANSPARENT),
                         store: StoreOp::Discard,
                     },
-                })],
+                })
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("face scene"),
+                color_attachments: &[
+                    image(&targets.scene, &targets.color),
+                    image(&targets.scene_skin, &targets.skin),
+                ],
                 depth_stencil_attachment: Some(depth_attachment(
                     &targets.scene_depth,
                     StoreOp::Store,
@@ -524,14 +583,22 @@ impl Renderer {
             pass.set_pipeline(&self.pipelines.background);
             pass.set_bind_group(0, &paper_bindings, &[paper]);
             pass.draw(0..3, 0..1);
-            for draw in &draws {
+            for draw in draws {
                 let hair = std::ptr::eq(draw.pipeline, &self.pipelines.hair);
                 draw.record(
                     &mut pass,
                     if hair { &hair_bindings } else { &mesh_bindings },
                 );
             }
+            drop(pass);
+            if takes.len() > 1 {
+                self.add_take(&mut encoder, targets, index == 0, takes.len());
+            }
         }
+        let [color, skin] = match &targets.sums {
+            [color, skin] if takes.len() > 1 => [color, skin],
+            _ => [&targets.color, &targets.skin],
+        };
 
         // Without a blur pass the shader never reads the blurred image.
         let blur_view = targets.blur.create_view(&Default::default());
@@ -557,39 +624,112 @@ impl Renderer {
             TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
         );
         let portrait_view = portrait.create_view(&Default::default());
-        let mut screen = |target, pipeline, program, uniforms: u32, blur| {
+        let mut screen = |target, load, pipeline, program, uniforms: u32, color, blur| {
             let inputs = [
                 nearest.clone(),
                 linear.clone(),
-                view_of(&targets.color),
+                view_of(color),
                 view_of(&targets.distance),
                 view_of(blur),
             ];
             let bindings = self.bind(&layouts.post, program, &buffer, &inputs);
-            let mut pass = color_pass(&mut encoder, target, LoadOp::Clear(Color::BLACK));
+            let mut pass = color_pass(&mut encoder, target, load);
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bindings, &[uniforms]);
             pass.draw(0..3, 0..1);
         };
+        let clear = LoadOp::Clear(Color::BLACK);
+        // Shaders do not read the images they draw to; any other fills the slot.
+        if fine {
+            screen(
+                &targets.spread,
+                clear,
+                &self.pipelines.scatter,
+                &programs.scatter,
+                spread,
+                skin,
+                color,
+            );
+            screen(
+                color,
+                LoadOp::Load,
+                &self.pipelines.scatter_finish,
+                &programs.scatter,
+                spread_finish,
+                skin,
+                &targets.spread,
+            );
+        }
         if blurred {
-            // The blur shader does not read its own output; any image fills the slot.
             screen(
                 &blur_view,
+                clear,
                 &self.pipelines.blur,
                 &programs.blur,
                 blur,
-                &targets.color,
+                color,
+                skin,
             );
         }
         screen(
             &portrait_view,
+            clear,
             &self.pipelines.composite,
             &programs.composite,
             finish,
+            color,
             &blur_view,
         );
         self.queue.submit([encoder.finish()]);
         portrait
+    }
+
+    /// Add the picture just drawn to the mean of all takes.
+    fn add_take(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &Targets,
+        first: bool,
+        count: usize,
+    ) {
+        let entry = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: BindingResource::TextureView(view),
+        };
+        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("face takes"),
+            layout: &self.pipelines.layouts.add,
+            entries: &[entry(0, &targets.color), entry(1, &targets.skin)],
+        });
+        let sums = targets.sums.each_ref().map(|view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: match first {
+                        true => LoadOp::Clear(Color::TRANSPARENT),
+                        false => LoadOp::Load,
+                    },
+                    store: StoreOp::Store,
+                },
+            })
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("face takes"),
+            color_attachments: &sums,
+            ..Default::default()
+        });
+        let share = 1.0 / count as f64;
+        pass.set_pipeline(&self.pipelines.add);
+        pass.set_blend_constant(Color {
+            r: share,
+            g: share,
+            b: share,
+            a: share,
+        });
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Draw calls of the picture itself, in order.

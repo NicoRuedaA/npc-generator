@@ -59,6 +59,7 @@ pub struct Programs {
     pub occlusion: Program,
     pub smooth: Program,
     pub blur: Program,
+    pub scatter: Program,
     pub composite: Program,
 }
 
@@ -119,6 +120,12 @@ impl Programs {
                 screen,
                 &[LENS, source!("blur.frag")],
             ),
+            scatter: program(
+                "face scattering",
+                [post, source!("scatter.uniforms.glsl")],
+                screen,
+                &[source!("scatter.frag")],
+            ),
             composite: program(
                 "face composite",
                 [post, source!("composite.uniforms.glsl")],
@@ -127,6 +134,14 @@ impl Programs {
             ),
         }
     }
+}
+
+/// Adds a take of the picture, and of the light on its skin, to the others.
+pub fn add(device: &wgpu::Device) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("face takes"),
+        source: wgpu::ShaderSource::Wgsl(source!("add.wgsl").into()),
+    })
 }
 
 /// Copies one sample of the multisampled depth: averaged depths would belong

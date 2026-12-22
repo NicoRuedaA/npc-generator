@@ -4,6 +4,7 @@ layout(location = 2) in vec3 vTangent;
 layout(location = 3) in vec4 vStrand;
 layout(location = 4) in float vAmbient;
 layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 scattered;
 
 // Longitudinal fibre lobe: a normalized Gaussian in sin(theta_i) + sin(theta_r).
 float fibreLobe(float x, float width) { return exp(-0.5 * x * x / (width * width)) / (width * 2.5066283); }
@@ -61,6 +62,7 @@ float rimVisibility(vec3 position, vec3 normal) {
   return texture(uRimShadowMap, vec3(coord.xy, coord.z - texel * 3.0));
 }
 void main() {
+  scattered = vec4(0.0);
   float t = clamp(vStrand.x, 0.0, 1.0);
   float random = vStrand.y;
   float kind = vStrand.z; // scalp: 0 hair, 1 flyaway, 2 baby hair, 3 braid, 4 bun; beard and brows: 0 terminal, 1 stray, 2 fine

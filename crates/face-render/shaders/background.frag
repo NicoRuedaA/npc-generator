@@ -1,5 +1,6 @@
 layout(location = 0) in vec2 vScreen;
 layout(location = 0) out vec4 color;
+layout(location = 1) out vec4 scattered;
 float hash21(vec2 p) {
   vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.103, 0.0973));
   q += dot(q, q.yzx + 33.33);
@@ -46,6 +47,7 @@ vec3 landscape(vec2 p, float up, vec3 zenith, vec3 horizon, vec3 ground, vec3 cl
 }
 
 void main() {
+  scattered = vec4(0.0);
   // There is no free photograph of a stadium at night: that one stays drawn.
   if (uPlace > 2 && uPlaceMap.x > 0.5) {
     vec2 q = (vScreen * 2.0 - 1.0) * uHalfView * vec2(uAspect, 1.0);
