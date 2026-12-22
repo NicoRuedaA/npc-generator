@@ -23,6 +23,43 @@ fn codes_keep_every_trait() {
 }
 
 #[test]
+fn codes_from_before_distinctiveness_keep_their_face() {
+    let code = "SF3~sports/default-v2~5sjnfn~w0~8c~o~f~be123c~0f172a~48460d0e51253f002a222d203c19263a3a2a472841~1smrnjo";
+    let profile: Profile = code.parse().unwrap();
+    let variation = profile.variation().unwrap();
+    assert_eq!(variation.get(Trait::Asymmetry), 0x41);
+    assert_eq!(variation.get(Trait::Distinctiveness), 0);
+    assert_eq!(profile.to_string().parse(), Ok(profile));
+}
+
+#[test]
+fn distinctiveness_moves_faces_apart() {
+    let generator = FaceGenerator::new();
+    let spread = |level| {
+        let faces: Vec<_> = (0..6)
+            .map(|seed| {
+                let profile = Profile::new(seed, 30, Presentation::Neutral)
+                    .with_trait(Trait::Distinctiveness, level);
+                let detail = Detail::Reduced;
+                generator
+                    .generate_with(&profile, Expression::Neutral, Gaze::Ahead, detail)
+                    .positions
+            })
+            .collect();
+        let mut total = 0.0;
+        for (index, a) in faces.iter().enumerate() {
+            for b in &faces[..index] {
+                let pairs = a.as_flattened().iter().zip(b.as_flattened());
+                total += pairs.map(|(a, b)| f64::from(a - b).powi(2)).sum::<f64>();
+            }
+        }
+        total
+    };
+    let (average, striking) = (spread(0), spread(100));
+    assert!(striking > average * 1.05, "{average} {striking}");
+}
+
+#[test]
 fn every_trait_changes_the_code() {
     let profile = Profile::new(7, 30, Presentation::Neutral);
     for &item in Trait::ALL {

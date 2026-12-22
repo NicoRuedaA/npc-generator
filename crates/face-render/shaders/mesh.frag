@@ -353,7 +353,8 @@ float skinRelief(vec3 p, float footprint, float pores, float lip) {
 const vec3 SCAN_REGION = vec3(0.25, 0.33, 0.5);
 vec3 scanPlace() {
   vec2 uv = (vUv - SCAN_REGION.xy) / SCAN_REGION.z;
-  vec2 edge = smoothstep(vec2(0.0), vec2(0.12), uv) * (1.0 - smoothstep(vec2(0.88), vec2(1.0), uv));
+  // The sides of the face are stretched in the layout.
+  vec2 edge = smoothstep(vec2(0.1, 0.05), vec2(0.28, 0.2), uv) * (1.0 - smoothstep(vec2(0.72, 0.85), vec2(0.9, 1.0), uv));
   uv.x = uSkinScan.x < 0.0 ? 1.0 - uv.x : uv.x;
   return vec3(uv, edge.x * edge.y);
 }
@@ -367,6 +368,33 @@ float skinSpots(vec3 p, float cell, float chance, vec2 radii, float softness, fl
   float distance_ = length(fract(q) - center) * cell + (noise3(p * 700.0) - 0.5) * radius * 0.6;
   float edge = max(radius * softness, footprint);
   return (1.0 - smoothstep(radius - edge, radius + edge, distance_)) * min(1.0, radius / footprint);
+}
+
+// Freckles: like skinSpots, but crowded in places and of uneven strength.
+float freckles(vec3 p, float cell, float chance, vec2 radii, float footprint) {
+  vec3 q = p / cell;
+  vec3 id = floor(q);
+  float crowd = smoothstep(0.2, 0.65, noise3(id * cell * 110.0 + 4.0));
+  if (hash31(id + 5.0) > chance * crowd) return 0.0;
+  vec3 center = 0.25 + 0.5 * vec3(hash31(id + 13.0), hash31(id + 29.0), hash31(id + 43.0));
+  float radius = mix(radii.x, radii.y, pow(hash31(id + 61.0), 2.5));
+  float distance_ = length(fract(q) - center) * cell + (noise3(p * 1500.0) - 0.5) * radius * 1.1;
+  float edge = max(radius * 0.55, footprint);
+  return (1.0 - smoothstep(radius - edge, radius + edge, distance_)) * min(1.0, radius / footprint) * (0.3 + 0.7 * hash31(id + 71.0));
+}
+// Inside of the nostrils (template space), 0..1.
+float nostrilMask() {
+  vec3 d = vec3(abs(vTemplate.x), vTemplate.yz) - vec3(0.0074, 0.2615, 0.1333);
+  const vec2 LONG = vec2(-0.346, 0.938);
+  float along = dot(d.xz, LONG);
+  float across = dot(d.xz, vec2(LONG.y, -LONG.x));
+  return 1.0 - smoothstep(0.55, 1.2, length(vec3(along / 0.0072, across / 0.0036, d.y / 0.0052)));
+}
+// Shade where the lips meet, 0..1 (template space).
+float lipSeam() {
+  float side = clamp(pow(vTemplate.x / 0.0255, 2.0), 0.0, 1.0);
+  float upper = mix(0.2345, 0.2307, side), lower = mix(0.2299, 0.2307, side);
+  return 1.0 - smoothstep(-0.0004, 0.0016, max(vTemplate.y - upper, lower - vTemplate.y));
 }
 
 int nearestEye(vec3 p) { return distance(p, uEyeCenters[0].xyz) <= distance(p, uEyeCenters[1].xyz) ? 0 : 1; }
@@ -465,6 +493,14 @@ vec3 irisStroma(float u, float angle, float pixelAngle) {
   stroma *= 1.0 - 0.35 * crypts;
   // Darker limbal ring, softened so it never reads as an outline.
   stroma = mix(stroma, base * 0.32, smoothstep(0.7, 1.0, u + 0.08 * (bundles - 0.5)) * uIrisDetail2.x * 0.8);
+  if (uSkinDetail2.z > 0.5) {
+    // Bright threads over a dark ground, and a broad dark rim.
+    float threads = smoothstep(0.42, 0.72, coarse * 0.6 + fine * 0.4);
+    stroma *= mix(0.5, 1.85, threads * 0.5 + smoothstep(0.3, 0.7, bundles) * 0.5);
+    stroma = mix(stroma, fibreColor * 1.25, collarette * 0.4);
+    stroma = mix(vec3(dot(stroma, vec3(0.2126, 0.7152, 0.0722))), stroma, 0.72) * 0.88;
+    stroma *= mix(1.0, 0.3, smoothstep(0.72, 1.0, u + 0.1 * (bundles - 0.5)));
+  }
   return mix(stroma, vec3(0.04, 0.026, 0.017), (1.0 - smoothstep(0.0, 0.07, u)) * 0.85);
 }
 // Off-white sclera with a warm tint, pinker towards the canthi, darker away
@@ -492,7 +528,7 @@ float softbox(vec3 direction, vec3 axis, vec2 halfSize) {
   // Tangent-plane coordinates stay bounded away from the light, so the
   // anti-aliasing width (fwidth) never explodes across the reflection.
   vec2 q = vec2(dot(direction, right), dot(direction, up)) / max(facing, 0.5);
-  float radius = 0.3 * min(halfSize.x, halfSize.y);
+  float radius = mix(0.3, 0.8, uSkinDetail2.z) * min(halfSize.x, halfSize.y);
   vec2 corner = abs(q) - halfSize + radius;
   float sdf = length(max(corner, 0.0)) + min(max(corner.x, corner.y), 0.0) - radius;
   float edge = clamp(fwidth(sdf), 0.002, 0.03);
@@ -589,7 +625,7 @@ void main() {
       dx *= 1.0 - 0.7 * scan.z;
       dy *= 1.0 - 0.7 * scan.z;
       float scanBase = textureGrad(uSkinRelief, scan.xy, scanX, scanY).r;
-      float relief = uSkinScan.y * scan.z * mix(1.0, 0.7, lip);
+      float relief = uSkinScan.y * scan.z * mix(1.0, 0.3, lip);
       dx += (textureGrad(uSkinRelief, scan.xy + scanX, scanX, scanY).r - scanBase) * relief;
       dy += (textureGrad(uSkinRelief, scan.xy + scanY, scanX, scanY).r - scanBase) * relief;
       vec3 tone = (textureGrad(uSkinTone, scan.xy, scanX, scanY).rgb - 128.0 / 255.0) * 2.0 * scan.z;
@@ -598,7 +634,9 @@ void main() {
       normal = safeNormalize(abs(determinant) * normal - slope * smooth_, normal);
       // Patchy sebum breaks up the highlights.
       float patches = noise3(p * 230.0) * 0.6 + noise3(p * 620.0) * 0.4 - 0.5;
-      roughness += patches * 0.24 * open - 0.05 * lip;
+      // At a glancing angle the same patches would look like scars.
+      float frontal = smoothstep(0.25, 0.75, dot(geometricNormal, viewDirection));
+      roughness += patches * 0.24 * open * frontal - 0.05 * lip;
       // Broad tone changes: ruddier, sallower and darker areas.
       float broad = noise3(p * 34.0) - 0.5;
       float middle = noise3(p * 95.0 + 5.0) - 0.5;
@@ -678,7 +716,37 @@ void main() {
     albedo = mix(albedo, uLip, smoothstep(0.15, 0.85, vA.x));
     roughness = mix(roughness, 0.44, vA.x);
     albedo = mix(albedo, vec3(0.28, 0.07, 0.07), vA.y);
-    if (uFlags.x > 0.5) {
+    if (uSkinDetail2.z > 0.5) {
+      float lip = smoothstep(0.15, 0.85, vA.x);
+      // Dark lips are darker above and pinker below.
+      float below = smoothstep(0.0015, -0.0015, vTemplate.y - 0.2322);
+      vec3 pair = mix(vec3(0.72, 0.68, 0.7), vec3(1.22, 1.06, 1.06), below);
+      albedo *= mix(vec3(1.0), pair, lip * (1.0 - uSkinLightness) * 0.8);
+      albedo *= 1.0 + 0.16 * (noise3(vTemplate * vec3(900.0, 260.0, 300.0)) - 0.5) * lip;
+      float seam = lipSeam() * lip;
+      albedo *= mix(vec3(1.0), vec3(0.5, 0.36, 0.36), seam);
+      roughness = mix(roughness, 0.4 + 0.1 * (noise3(vTemplate * 700.0) - 0.5), lip);
+      // The cheeks behind the corners of the mouth, not a black gap.
+      albedo = mix(albedo, vec3(0.36, 0.105, 0.095), vA.y);
+      aoFloor = max(aoFloor, 0.4 * vA.y);
+      specularWeight *= 1.0 - vA.y;
+      float nostril = nostrilMask();
+      albedo = mix(albedo, albedo * vec3(0.16, 0.08, 0.07), nostril);
+      occlusion *= 1.0 - 0.6 * nostril;
+      specularWeight *= 1.0 - nostril;
+    }
+    if (uFlags.x > 0.5 && uSkinDetail2.z > 0.5) {
+      vec3 p = skinPlace();
+      float footprint = max(length(dFdx(vObject)), length(dFdy(vObject)));
+      float open = (1.0 - vA.x) * (1.0 - vA.y) * (1.0 - vB.w) * (1.0 - clamp(vEyeMask.y, 0.0, 1.0)) * (1.0 - smoothstep(-6.0, 4.0, vC.x));
+      float zone = open * mix(0.22, 1.0, smoothstep(0.1, 0.6, vB.y) * smoothstep(4.0, 24.0, vE.w) * (1.0 - smoothstep(50.0, 80.0, vE.w))) * smoothstep(0.1, 0.5, vC.y);
+      float small = freckles(p, 0.0013, 0.8, vec2(0.0002, 0.0005), footprint);
+      float middle = freckles(p + 1.7, 0.0023, 0.75, vec2(0.0004, 0.00095), footprint);
+      float large = freckles(p + 5.3, 0.005, 0.5, vec2(0.0008, 0.0018), footprint) * 0.6;
+      float spots = clamp(1.0 - (1.0 - small * 0.8) * (1.0 - middle) * (1.0 - large), 0.0, 1.0);
+      vec3 pigment = mix(vec3(0.66, 0.45, 0.31), vec3(0.5, 0.33, 0.24), noise3(p * 260.0));
+      albedo *= mix(vec3(1.0), pigment, spots * zone * 0.85);
+    } else if (uFlags.x > 0.5) {
       // Sparse, individually resolved pigment spots; never a whole-skin tint.
       vec2 cell = floor(vObject.xy * 530.0);
       vec2 local = fract(vObject.xy * 530.0);
@@ -774,6 +842,14 @@ void main() {
     // into the visible opening they would blacken the lid junction. The
     // analytic lid occlusion above models that junction instead.
     aoFloor = 0.5;
+    if (uSkinDetail2.z > 0.5) {
+      // The upper lid and its lashes shade the top of the eye; the cornea
+      // gathers their light on the opposite side of the iris.
+      vec2 lid = lidDistance(eye, vObject);
+      occlusion *= mix(1.0, mix(0.55, 1.0, smoothstep(0.0, 0.0052, lid.x)), smoothstep(-0.1, 0.5, lid.y));
+      float height = dot(planar, up) / irisRadius;
+      albedo *= mix(1.0, 1.22 - 0.42 * smoothstep(-0.8, 0.8, height), iris * (1.0 - pupil));
+    }
     // The tear film and cornea (glass pass) carry the sharp reflections.
     roughness = 0.5;
     f0 = 0.012;
@@ -787,7 +863,8 @@ void main() {
       float back = smoothstep(0.012, 0.027, abs(vTemplate.x));
       float lower = smoothstep(0.0, 0.003, uRegionAnchors[5].y - 0.001 - vTemplate.y);
       vec3 enamel = vec3(0.74, 0.64, 0.49) * (0.9 + 0.2 * noise3(vTemplate * 420.0));
-      albedo = mix(vec3(0.42, 0.16, 0.15), enamel, vA.z) * mix(1.0, 0.5, back) * mix(1.0, 0.4, lower);
+      albedo = mix(vec3(0.42, 0.16, 0.15), enamel, vA.z) * mix(1.0, 0.68, back) * mix(1.0, 0.5, lower);
+      aoFloor = 0.3;
     }
     wrap = 0.2;
   } else if (uComponent == 3) {
@@ -908,6 +985,8 @@ void main() {
   // Baked AO carries hair/ears/jaw/collar occlusion; the cavity adds creases
   // finer than the bake and a little micro-shadowing of direct light.
   float ambientVisibility = bakedOcclusion * (1.0 - cavity * 0.56);
+  // Deeper shade under the nose, the lips and the chin.
+  if (skin && uSkinDetail2.z > 0.5) ambientVisibility = pow(ambientVisibility, 1.35);
   float microShadow = 1.0 - cavity * 0.3;
   float nlKeyGeometric = dot(geometricNormal, uKeyDirection);
   float nlKey = dot(normal, uKeyDirection);
@@ -943,7 +1022,7 @@ void main() {
   // lobe at their previous strength.
   vec2 lobeRoughness = skin ? vec2(roughness * 0.72, min(roughness * 1.3, 1.0)) : vec2(roughness);
   float broadWeight = skin ? 0.75 : 1.0;
-  float specularScale = skin ? 1.0 : 0.55;
+  float specularScale = skin ? mix(1.0, 1.25, uSkinDetail2.z) : 0.55;
   vec3 f0Color = vec3(f0);
   vec3 lightDirections[2] = vec3[2](uKeyDirection, uRimDirection);
   vec3 lightColors[2] = vec3[2](uKeyColor * shadow * microShadow, uRimColor * rimVisibility);

@@ -6,6 +6,7 @@ mod walker;
 
 pub(crate) use beard::underlay as beard_underlay;
 pub(crate) use brow::underlay as brow_underlay;
+pub(crate) use walker::smooth;
 use walker::{Patch, Walker};
 
 use crate::appearance::Appearance;

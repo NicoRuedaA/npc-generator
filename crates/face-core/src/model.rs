@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::math::{Vec3, narrow, normalize, smoothstep, wide};
 use crate::random::{Randomizer, hash_seed};
-use crate::{Expression, Feature, Presentation, Profile};
+use crate::{Expression, Feature, Presentation, Profile, Trait};
 
 const METADATA: &str = include_str!("../data/gnm-player-generator.json");
 const PAYLOAD: &[u8] = include_bytes!("../data/gnm-player-generator.bin");
@@ -89,6 +89,51 @@ fn label_targets(feature: Feature, value: u32) -> Targets {
 }
 
 /// Typical differences between the faces of men and women, as z-scores.
+/// Move every proportion away from the average, differently for each face.
+fn distinguish(profile: &Profile, targets: &mut Vec<Target>) {
+    // Feature, spread, and shift that opens the eyes of most faces.
+    const SPREADS: [(&str, f64, f64); 17] = [
+        ("faceWidth", 0.7, 0.0),
+        ("jawWidth", 0.7, 0.0),
+        ("chinWidth", 1.1, 0.0),
+        ("faceHeight", 0.9, 0.0),
+        ("foreheadHeight", 1.1, 0.0),
+        ("noseLength", 1.4, 0.0),
+        ("noseWidth", 1.4, 0.0),
+        ("noseProjection", 1.4, 0.0),
+        ("bridgeHeight", 1.5, 0.0),
+        ("mouthWidth", 1.3, 0.0),
+        ("lipThickness", 1.4, 0.0),
+        ("eyeWidth", 1.1, 0.0),
+        ("eyeOpening", 0.9, 1.1),
+        ("canthalTilt", 1.3, 0.0),
+        ("eyeDepth", 1.2, 0.0),
+        ("browHeight", 1.1, 0.0),
+        ("earProjection", 0.4, 0.0),
+    ];
+    let amount = profile
+        .variation()
+        .map_or(0.0, |variation| variation.amount(Trait::Distinctiveness));
+    if amount == 0.0 {
+        return;
+    }
+    for (feature, spread, shift) in SPREADS {
+        let source = format!("distinctiveness:{}:{feature}", profile.seed());
+        let draw = normal(&mut Randomizer::new(hash_seed(&source)));
+        let z = (draw * spread + shift) * amount;
+        if let Some(target) = targets.iter_mut().find(|t| t.feature == feature) {
+            target.value = (target.value + z).clamp(-TARGET_LIMIT, TARGET_LIMIT);
+        } else {
+            targets.push(Target {
+                feature,
+                value: z,
+                added: true,
+                sources: source,
+            });
+        }
+    }
+}
+
 fn presentation_targets(presentation: Presentation) -> Targets {
     match presentation {
         Presentation::Masculine => &[
@@ -129,6 +174,8 @@ pub struct Identity {
 struct Target {
     feature: &'static str,
     value: f64,
+    /// Added to the natural value of the face instead of replacing it.
+    added: bool,
     sources: String,
 }
 
@@ -429,7 +476,12 @@ impl Model {
             .map(|(target, &a)| {
                 let text = format!("gnm-player:target:{}:{}", target.feature, target.sources);
                 let noise = normal(&mut Randomizer::new(hash_seed(&text)));
-                target.value + TARGET_TAU * noise - product(self.gradient(a), &prior)
+                let natural = product(self.gradient(a), &prior);
+                if target.added {
+                    let limit = natural.abs().max(TARGET_LIMIT);
+                    return (natural + target.value).clamp(-limit, limit) - natural;
+                }
+                target.value + TARGET_TAU * noise - natural
             })
             .collect();
         let mut feature_weights = vec![0.0; self.features.len()];
@@ -470,11 +522,13 @@ impl Model {
                         targets.push(Target {
                             feature,
                             value: z,
+                            added: false,
                             sources,
                         });
                     }
                 }
             }
+            distinguish(profile, &mut targets);
             self.condition(profile.seed(), &targets)
         };
         let local = [

@@ -20,6 +20,7 @@ pub(crate) use scalp::{Scalp, ScalpFields, spaced};
 use structures::BraidRow;
 
 use crate::appearance::{HairPattern, HairStyle};
+use crate::facial_hair::smooth;
 use crate::math::{
     Vec3, add, cross, dot, length, lerp, lerp3, normalize_or, scale, smoothstep, sub, wide,
 };
@@ -634,7 +635,9 @@ impl<'a> Stylist<'a> {
         // Finer, shorter hairs soften the hairline.
         let hairline = 1.0 - smoothstep(0.5, 6.0 * groom.hairline_softness, self.above(root));
         let baby = hairline > 0.35 && baby_draw < groom.baby * hairline;
-        let flyaway = !baby && flyaway_draw < groom.flyaway;
+        // Strays rooted next to the face would hang across it.
+        let by_face = self.style.varied && self.above(root) < 14.0;
+        let flyaway = !baby && !by_face && flyaway_draw < groom.flyaway;
         let hang = if baby || flyaway { 0.0 } else { groom.hang };
         let mut wanted =
             self.length(root) / 1000.0 * (1.0 + (length_draw - 0.5) * 2.0 * groom.jitter);
@@ -647,6 +650,8 @@ impl<'a> Stylist<'a> {
         // A few strands cross the parting, so it is never a ruled line.
         let parted = self.part_weight(root.position[1], root.position[2]) > 0.25;
         let crossed = parted
+            // Near the forehead they would fall across the face.
+            && !(self.style.varied && self.above(root) < 40.0)
             && self.part_distance(root.position) < 0.0025
             && hash_unit(self.seed, slot as u32, self.salt ^ 0x2c1b_3c6d) < 0.18;
         let side = self.side(root.position) * if crossed { -1.0 } else { 1.0 };
@@ -654,6 +659,10 @@ impl<'a> Stylist<'a> {
         if baby && self.style.varied {
             // Wisps that escape the comb.
             wanted = wanted.min(lerp(0.006, 0.024, baby_length));
+        }
+        if flyaway && self.style.varied {
+            // Long strays would cross the face.
+            wanted *= 0.6;
         }
 
         let near = root.guides.map(|(guide, weight)| {
@@ -699,7 +708,13 @@ impl<'a> Stylist<'a> {
             .collect();
         let leader = (0..blended).find(|&k| !parted || near[k].0.side == side);
         let clump = leader.map_or(0.0, |_| {
-            groom.clump * (0.7 + 0.6 * clump_draw) * if baby { 0.2 } else { 1.0 }
+            let clump = groom.clump * (0.7 + 0.6 * clump_draw) * if baby { 0.2 } else { 1.0 };
+            // Single hairs next to the face stay with their lock.
+            if by_face && !baby && groom.hang > 0.0 && groom.curl.is_none() {
+                clump.max(0.75)
+            } else {
+                clump
+            }
         });
 
         let mut points = vec![origin];
@@ -764,7 +779,7 @@ impl<'a> Stylist<'a> {
 
         // The strand's own deviation: frizz, curl, wave and layer.
         let kind_scale = if flyaway {
-            5.0
+            if self.style.varied { 2.8 } else { 5.0 }
         } else if baby {
             if self.style.varied { 2.2 } else { 0.6 }
         } else {
@@ -845,6 +860,9 @@ impl<'a> Stylist<'a> {
                 (1.0 - smoothstep(0.27, 0.3, point[1])).max(smoothstep(0.012, 0.025, height));
             boost[p] = (hang * off_scalp * smoothstep(0.015, 0.035, s)) as f32;
             points[p] = point;
+        }
+        if self.style.varied && groom.curl.is_none() && (baby || flyaway || hang > 0.0) {
+            smooth(&mut points);
         }
         let width_scale = if baby {
             0.55

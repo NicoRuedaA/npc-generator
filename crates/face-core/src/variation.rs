@@ -61,6 +61,8 @@ traits! {
     Fullness "fullness" 50
     /// How much the two halves of the face differ.
     Asymmetry "asymmetry" 0
+    /// Average to striking proportions of the eyes, nose, mouth and head.
+    Distinctiveness "distinctiveness" 0
 }
 
 impl Trait {
@@ -68,6 +70,8 @@ impl Trait {
 }
 
 const COUNT: usize = Trait::ALL.len();
+/// Traits of the first `SF3` codes; later ones are neutral in them.
+const FIRST_COUNT: usize = 21;
 
 /// Levels of all [`Trait`]s of one face.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -115,6 +119,7 @@ impl Variation {
                 Trait::Sagging | Trait::Wrinkles => bell,
                 Trait::Fullness => 0.45 + (bell - 0.5) * 1.3,
                 Trait::Asymmetry => 0.15 + bell * 0.7,
+                Trait::Distinctiveness => 0.35 + bell * 0.6,
             };
             variation = variation.with(item, (level * f64::from(Trait::MAX)).round() as u8);
         }
@@ -148,11 +153,13 @@ impl Variation {
     }
 
     pub(crate) fn decode(text: &str) -> Option<Self> {
-        if text.len() != COUNT * 2 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let count = text.len() / 2;
+        let complete = text.len().is_multiple_of(2) && (FIRST_COUNT..=COUNT).contains(&count);
+        if !complete || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
         }
-        let mut levels = [0; COUNT];
-        for (index, level) in levels.iter_mut().enumerate() {
+        let Self(mut levels) = Self::NEUTRAL;
+        for (index, level) in levels.iter_mut().take(count).enumerate() {
             *level = u8::from_str_radix(&text[index * 2..][..2], 16).ok()?;
             if *level > Trait::MAX {
                 return None;

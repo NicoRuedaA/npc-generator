@@ -130,6 +130,21 @@ def masks(place):
     return holes, beard * (1 - lips), lips
 
 
+def steady(place):
+    """1 where the scan keeps its proportions, 0 where the layout stretches it."""
+    rows, columns = (np.gradient(gaussian_filter(axis, 6)) for axis in place[::-1])
+    a, b, c, d = rows[0], rows[1], columns[0], columns[1]
+    total, area = a * a + b * b + c * c + d * d, np.abs(a * d - b * c)
+    spread = np.sqrt(np.maximum(total * total - 4 * area * area, 0))
+    stretch = np.sqrt((total + spread) / np.maximum(total - spread, 1e-12))
+    return gaussian_filter(1 - np.clip((stretch - 1.5) / 0.9, 0, 1), 12)
+
+
+def soft_limit(value, limit):
+    """Tame single marks (scars, specks, deep lines) that belong to that person."""
+    return limit * np.tanh(value / limit)
+
+
 def local(image, sigma, hole):
     """Difference with the surroundings, ignoring the holes."""
     weight = 1 - hole
@@ -148,7 +163,8 @@ def main(folder):
     place, own = warp(RELIEF_SIZE)
     holes, beard, _ = masks(place)
     height = sample(load("Infinite-Level_02_Disp_NoSmoothUV-4096.jpg", "L"), place)
-    relief = local(height, 9, holes) * (1 - holes) * (1 - 0.45 * beard)
+    relief = local(height, 9, holes) * (1 - holes) * (1 - 0.8 * beard)
+    relief = soft_limit(relief, 2.6) * steady(place)
     Image.fromarray(encode(relief, RELIEF_RANGE)).save(OUTPUT / "skin-relief.png", optimize=True)
 
     place, _ = warp(TONE_SIZE)
@@ -157,12 +173,15 @@ def main(folder):
     linear = np.where(color <= 0.04045, color / 12.92, ((color + 0.055) / 1.055) ** 2.4)
     red, green, blue = (np.log(np.maximum(sample(linear[..., k], place), 0.004)) for k in range(3))
     personal = np.maximum(holes, np.maximum(beard, lips))
-    keep = 1 - personal
+    keep = (1 - personal) * steady(place)
     bright = local(0.3 * red + 0.6 * green + 0.1 * blue, 45, personal) * keep
     ruddy = local(red - green, 60, personal) * keep
     shine = local(sample(load("Map-SPEC.jpg", "L"), place) / 255, 24, personal) * keep
     # Moles are placed by the generator, not by the scan.
-    bright = np.maximum(bright, -0.22)
+    bright = soft_limit(bright, 0.2)
+    ruddy = soft_limit(ruddy, 0.22)
+    # The photograph is compressed in blocks.
+    bright, ruddy, shine = (gaussian_filter(layer, 1.6) for layer in (bright, ruddy, shine))
     tone = np.stack([encode(bright, TONE_RANGE), encode(ruddy, TONE_RANGE), encode(shine, SHINE_RANGE)], -1)
     Image.fromarray(tone).save(OUTPUT / "skin-tone.png", optimize=True)
 

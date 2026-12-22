@@ -1,6 +1,6 @@
 use super::{
     BrowSpot, CLEARANCE, FacialHair, KIND_FINE, KIND_STRAY, KIND_TERMINAL, Skin, Walker, draws,
-    walker::resample,
+    walker::{resample, smooth},
 };
 use crate::appearance::BrowStyle;
 use crate::math::{Vec3, add, cross, dot, length, lerp, orthogonal, scale, smoothstep};
@@ -88,9 +88,9 @@ pub(super) fn groom(style: &BrowStyle) -> Groom {
     let mut groom = GROOMS[style.index];
     if style.varied {
         // More, finer and less regular hairs over a soft shade.
-        groom.fill = (groom.fill * 1.25).min(1.0);
-        groom.width *= 0.84;
-        groom.edge_jitter += 0.3;
+        groom.fill = 1.0;
+        groom.width *= 0.7;
+        groom.edge_jitter += 0.5;
         groom.fine += 0.14;
         groom.underlay = 0.3;
         groom.tail_length *= 0.88;
@@ -289,6 +289,9 @@ impl FacialHair {
                 points.push(add(root, scale(normal, CLEARANCE * 2.0)));
             }
             resample(&mut points, SEGMENTS + 1);
+            if style.varied {
+                smooth(&mut points);
+            }
             let (kind, width_scale) = match (fine, stray) {
                 (true, _) => (KIND_FINE, 0.6),
                 (_, true) => (KIND_STRAY, 0.8),

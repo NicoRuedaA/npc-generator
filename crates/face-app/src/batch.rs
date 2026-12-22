@@ -35,7 +35,8 @@ pub fn random_profile(random: &mut Randomizer) -> Profile {
         Presentation::Neutral,
     ];
     let seed = random.next_u32();
-    let age = 17 + random.below(22) as u8;
+    // Mostly young players, some veterans and coaches.
+    let age = 17 + (random.next_f64().powf(1.7) * 42.0) as u8;
     Profile::new(seed, age, presentations[random.below(3) as usize])
 }
 

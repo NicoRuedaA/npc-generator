@@ -1,6 +1,6 @@
 //! Colors and styles derived from a [`Profile`].
 
-use crate::math::{Vec3, lerp, luminance, round_to, srgb_to_linear};
+use crate::math::{Vec3, lerp, luminance, round_to, smoothstep, srgb_to_linear};
 use crate::random::{Randomizer, hash_seed};
 use crate::{Feature, Presentation, Profile, Rgb, Trait, Variation};
 
@@ -259,6 +259,8 @@ pub(crate) struct BeardStyle {
     pub patchiness: f64,
     /// Places the bare patches.
     pub seed: u32,
+    /// Groomed like a real beard, not as in the original project.
+    pub varied: bool,
 }
 
 /// Hair pigment; aging replaces a fraction of the strands with grey ones.
@@ -342,9 +344,18 @@ impl Appearance {
             Some(_) => 0.32,
             None => 0.38,
         };
+        // The pigment of dark skin also colors its lips.
+        const BROWN_LIP: Vec3 = [0.93, 0.8, 0.86];
+        let brown = match variation {
+            Some(_) => 1.0 - smoothstep(0.28, 0.62, luminance(skin)),
+            None => 0.0,
+        };
         Self {
             skin,
-            lip: [0, 1, 2].map(|k| skin[k] + (LIP[k] - skin[k]) * lip),
+            lip: [0, 1, 2].map(|k| {
+                let rosy = skin[k] + (LIP[k] - skin[k]) * lip;
+                lerp(rosy, skin[k] * BROWN_LIP[k], brown)
+            }),
             iris: iris_color(profile),
             hair: pigment(1.0, 34.0, 30.0, 0.75),
             beard: pigment(0.86, 30.0, 32.0, 0.8),
@@ -363,6 +374,7 @@ impl Appearance {
                 patchiness: variation
                     .map_or(0.0, |variation| variation.amount(Trait::BeardPatchiness)),
                 seed,
+                varied: variation.is_some(),
             },
             brow_style,
             freckles: get(Feature::Freckles) == 1,

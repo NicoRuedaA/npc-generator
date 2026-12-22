@@ -2,7 +2,8 @@ use std::f64::consts::TAU;
 
 use super::{
     BeardSpot, CLEARANCE, FacialHair, Follicle, KIND_FINE, KIND_STRAY, KIND_TERMINAL, Skin, draws,
-    turn, walker::resample,
+    turn,
+    walker::{resample, smooth},
 };
 use crate::appearance::BeardStyle;
 use crate::math::{
@@ -242,6 +243,16 @@ pub(super) fn groom(style: &BeardStyle) -> Option<Groom> {
     groom.height *= style.length_scale.sqrt();
     groom.patchiness = style.patchiness;
     groom.patches = style.seed;
+    if style.varied {
+        // More, finer hairs that thin out towards an uneven edge.
+        groom.fill = (groom.fill * 1.55).min(1.0);
+        groom.width *= 0.78;
+        groom.edge_jitter *= 1.7;
+        groom.fine += 0.14;
+        if !groom.stubble {
+            groom.segments += 2;
+        }
+    }
     Some(groom)
 }
 
@@ -646,6 +657,9 @@ impl FacialHair {
                 }
             }
             resample(&mut points, groom.segments + 1);
+            if style.varied {
+                smooth(&mut points);
+            }
             let (kind, width_scale) = match (fine, stray) {
                 (true, _) => (KIND_FINE, 0.55),
                 (_, true) => (KIND_STRAY, 0.75),

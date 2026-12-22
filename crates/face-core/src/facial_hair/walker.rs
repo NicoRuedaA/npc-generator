@@ -231,3 +231,15 @@ pub(super) fn resample(points: &mut Vec<Vec3>, target: usize) {
         .collect();
     *points = resampled;
 }
+
+/// Take the kinks out of a hair; its ends stay in place.
+pub(crate) fn smooth(points: &mut [Vec3]) {
+    for _ in 0..2 {
+        let mut before = points[0];
+        for p in 1..points.len().saturating_sub(1) {
+            let here = points[p];
+            points[p] = blend([before, here, points[p + 1]], [0.25, 0.5, 0.25]);
+            before = here;
+        }
+    }
+}
