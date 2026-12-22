@@ -2,6 +2,8 @@
 
 Player faces from short codes: a Bevy 0.20 plugin, an editor, and a command that makes portraits in bulk. Ported from the JavaScript `face-generator` project.
 
+![Portraits of 28 generated players](docs/faces.jpg)
+
 ## The program
 
 ```sh
@@ -9,6 +11,12 @@ cargo run -p face-app                       # editor and gallery
 cargo run -p face-app -- batch --count 1000 --size 256 --output portraits
 cargo run -p face-app -- batch --codes codes.txt
 ```
+
+The editor changes every trait, and the gallery offers new faces to start from:
+
+![Editor with a face and its traits](docs/editor.jpg)
+
+![Gallery of random faces](docs/gallery.jpg)
 
 ## In a game
 
