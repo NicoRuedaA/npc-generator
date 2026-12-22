@@ -26,7 +26,7 @@ The editor changes every trait, and the gallery offers new faces to start from:
 
 ## Codes and traits
 
-New faces have an `SF3` code. On top of the catalog (head, nose, hairstyle, ...) it stores 21 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length and untidiness of the hair, patchiness of the beard, sagging, fullness, asymmetry, and more (`Trait::ALL`).
+New faces have an `SF3` code. On top of the catalog (head, nose, hairstyle, ...) it stores 22 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length and untidiness of the hair, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
 
 `SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names.
 
