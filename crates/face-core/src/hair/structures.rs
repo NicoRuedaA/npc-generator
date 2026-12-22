@@ -31,10 +31,10 @@ impl BraidRow {
             .map(|row| {
                 let random = |k: u32| hash_unit(seed, row as u32, salt ^ k);
                 let place = (row as f64 + 0.5) / braids.rows as f64 - 0.5;
-                let lambda = place * 1.55 + (random(1) - 0.5) * 0.05;
+                let lambda = place * braids.spread + (random(1) - 0.5) * 0.05;
                 Self {
                     lambda,
-                    front: 1.05 - 0.3 * lambda.abs() + (random(2) - 0.5) * 0.06,
+                    front: braids.start - 0.3 * lambda.abs() + (random(2) - 0.5) * 0.06,
                     back: -2.15 + 0.35 * lambda.abs(),
                     tail: braids.tail_mm / 1000.0 * (0.8 + 0.4 * random(3)),
                     period: braids.period_mm / 1000.0 * (0.9 + 0.2 * random(4)),

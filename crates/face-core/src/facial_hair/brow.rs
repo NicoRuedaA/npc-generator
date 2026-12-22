@@ -13,6 +13,7 @@ const ANGLE_JITTER: f64 = 6.0;
 const LIFT: [f64; 2] = [6.0, 16.0];
 const HEAD_LENGTH: f64 = 4.2;
 
+#[derive(Clone, Copy)]
 pub(super) struct Groom {
     /// Fraction of the follicles that carry hair in the core.
     fill: f64,
@@ -83,8 +84,18 @@ static GROOMS: [Groom; 8] = [
     },
 ];
 
-pub(super) fn groom(style: &BrowStyle) -> &'static Groom {
-    &GROOMS[style.index]
+pub(super) fn groom(style: &BrowStyle) -> Groom {
+    let mut groom = GROOMS[style.index];
+    if style.varied {
+        // More, finer and less regular hairs over a soft shade.
+        groom.fill = (groom.fill * 1.25).min(1.0);
+        groom.width *= 0.84;
+        groom.edge_jitter += 0.3;
+        groom.fine += 0.14;
+        groom.underlay = 0.3;
+        groom.tail_length *= 0.88;
+    }
+    groom
 }
 
 /// Root tint of the skin under the eyebrows.
@@ -225,7 +236,8 @@ impl FacialHair {
                     + 0.4 * smoothstep(0.7, 1.2, edge)
                     + 0.2 * (1.0 - smoothstep(0.02, 0.14, t));
             let stray = !fine && stray_draw < 0.02;
-            let jitter = ((angle - 0.5) * 2.0 * ANGLE_JITTER + (noise - 0.5) * 10.0).to_radians()
+            let spread = if style.varied { 9.0 } else { ANGLE_JITTER };
+            let jitter = ((angle - 0.5) * 2.0 * spread + (noise - 0.5) * 10.0).to_radians()
                 * if stray { 3.5 } else { 1.0 };
             let (head, tail) = ends(style, t, 0.2);
             let length_mm = lerp(

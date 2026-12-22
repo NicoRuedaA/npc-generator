@@ -71,6 +71,12 @@ void main() {
   float body = kind < 0.5 || kind > 2.5 ? uStrandOpacity.x : uStrandOpacity.y;
   // Scalp strands fade over their last ~8 mm (uHairFibre.w), wisps over 20%.
   float alpha = clamp(mix(vStrand.w, 1.0, body) * (kind > 2.5 ? 1.0 : 1.0 - smoothstep(kind < 0.5 ? uHairFibre.w : 0.8, 1.0, t)), 0.0, 1.0);
+  if (uStrandDither > 0.0) {
+    // Coverage always fills the same samples first, so equal thin strands on
+    // top of each other stay a see-through haze. Uneven coverage closes it.
+    float draw = fract(interleavedNoise(floor(gl_FragCoord.xy)) + random * 17.13);
+    alpha = clamp(alpha + (draw - 0.5) * uStrandDither, 0.0, 1.0);
+  }
   vec3 viewDirection = normalize(-vViewPosition);
   vec3 tangent = normalize(vTangent);
   // Pigment: each render strand is a lock of several hairs, so its grey share

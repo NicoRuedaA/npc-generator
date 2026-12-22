@@ -5,6 +5,7 @@ use std::f64::consts::{PI, TAU};
 use crate::math::{Vec3, add, cross, length, normalize_or, scale, sub, wide};
 use crate::mesh::Mesh;
 use crate::model::{Model, smooth_normals};
+use crate::{Presentation, Profile, Trait};
 
 const BUN_RADIUS: f64 = 0.03;
 
@@ -15,6 +16,47 @@ pub struct Bust {
     /// Height (m) at depth `collar_z`; the plane slopes down towards the front.
     pub collar_height: f64,
     pub collar_z: f64,
+}
+
+/// Shape of the shoulders.
+struct Build {
+    half_width: f64,
+    half_depth: f64,
+    /// Exponent of the outline seen from above: 2 is an ellipse.
+    squareness: f64,
+    /// Fall from the neck to the end of the shoulders (m).
+    shoulder_drop: f64,
+    /// Extra fall per ring: rounds the edges off.
+    slope: [f64; 11],
+}
+
+impl Build {
+    fn of(profile: &Profile) -> Self {
+        let Some(variation) = profile.variation() else {
+            return Self {
+                half_width: 0.215,
+                half_depth: 0.115,
+                squareness: 3.2,
+                shoulder_drop: 0.020,
+                slope: [0.0; 11],
+            };
+        };
+        let full = f64::from(variation.get(Trait::Fullness)) / f64::from(Trait::MAX) - 0.5;
+        let half_width = match profile.presentation() {
+            Presentation::Masculine => 0.222,
+            Presentation::Feminine => 0.188,
+            Presentation::Neutral => 0.205,
+        };
+        Self {
+            half_width: half_width + 0.02 * full,
+            half_depth: 0.112 + 0.03 * full,
+            squareness: 2.45,
+            shoulder_drop: 0.030,
+            slope: [
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.002, 0.005, 0.011, 0.019, 0.022, 0.0,
+            ],
+        }
+    }
 }
 
 /// Vertices per jersey ring.
@@ -28,7 +70,13 @@ impl Bust {
         y + COLLAR_SLOPE * (z - self.collar_z) - self.collar_height
     }
 
-    pub(crate) fn fit(neck: &[usize], positions: &[Vec3], skin: &[[u32; 3]]) -> Self {
+    pub(crate) fn fit(
+        neck: &[usize],
+        positions: &[Vec3],
+        skin: &[[u32; 3]],
+        profile: &Profile,
+    ) -> Self {
+        let build = Build::of(profile);
         let count = neck.len() as f64;
         let average = |axis: usize| neck.iter().map(|&v| positions[v][axis]).sum::<f64>() / count;
         let (cx, cz) = (average(0), average(2));
@@ -91,17 +139,16 @@ impl Bust {
             [1.0, 0.065, 0.0, 0.84],
             [1.0, 0.22, 0.0, 1.0],
         ];
-        const HALF_WIDTH: f64 = 0.215;
-        const HALF_DEPTH: f64 = 0.115;
-        let round = |value: f64| value.signum() * value.abs().powf(2.0 / 3.2);
+        let round = |value: f64| value.signum() * value.abs().powf(2.0 / build.squareness);
         let mut points = Vec::with_capacity(RINGS.len() * BUST_SEGMENTS);
         for (row, [blend, drop, offset, v]) in RINGS.into_iter().enumerate() {
+            let drop = drop + build.slope[row];
             for (index, &[x, y, z]) in neckline.iter().enumerate() {
                 let (sin, cos) = (x - cx).atan2(z - cz).sin_cos();
-                let shoulder_x = cx + HALF_WIDTH * round(sin);
-                let shoulder_z = cz - 0.012 + HALF_DEPTH * round(cos);
+                let shoulder_x = cx + build.half_width * round(sin);
+                let shoulder_z = cz - 0.012 + build.half_depth * round(cos);
                 let lateral = sin.abs().powf(1.6);
-                let shoulder_y = bust.collar_height - 0.026 - 0.020 * lateral;
+                let shoulder_y = bust.collar_height - 0.026 - build.shoulder_drop * lateral;
                 let hang = if row == RINGS.len() - 1 {
                     1.0
                 } else {

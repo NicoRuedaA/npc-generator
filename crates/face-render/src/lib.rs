@@ -25,6 +25,7 @@ mod occlusion;
 mod pipelines;
 mod portrait;
 mod readback;
+mod scan;
 mod shaders;
 mod uniforms;
 

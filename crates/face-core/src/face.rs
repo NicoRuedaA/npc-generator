@@ -11,7 +11,7 @@ use crate::math::{Vec3, dot, length, normalize_or, scale, sub, wide};
 use crate::mesh::{Detail, Mesh, StrandMesh};
 use crate::model::{Model, smooth_normals};
 use crate::outfit::{BUST_SEGMENTS, Bun, Bust, Glasses};
-use crate::{Expression, Profile};
+use crate::{Expression, Gaze, Profile};
 
 /// Neighbors averaged per vertex when smoothing ambient occlusion.
 pub const NEIGHBORS: usize = 8;
@@ -289,17 +289,25 @@ impl FaceGenerator {
         &self.topology
     }
 
-    /// The face of a player with its default expression.
+    /// The face of a player with its default expression and gaze.
     pub fn generate(&self, profile: &Profile, detail: Detail) -> Face {
-        self.generate_with(profile, Expression::of(profile), detail)
+        self.generate_with(profile, Expression::of(profile), Gaze::of(profile), detail)
     }
 
-    pub fn generate_with(&self, profile: &Profile, expression: Expression, detail: Detail) -> Face {
+    pub fn generate_with(
+        &self,
+        profile: &Profile,
+        expression: Expression,
+        gaze: Gaze,
+        detail: Detail,
+    ) -> Face {
         let appearance = Appearance::of(profile);
         let sources = &self.model.head.sources;
-        let points: Vec<Vec3> = self
-            .model
-            .positions(profile, expression)
+        let mut points = self.model.positions(profile, expression);
+        if gaze != Gaze::Ahead {
+            self.eyes.turn(&mut points, gaze.angles());
+        }
+        let points: Vec<Vec3> = points
             .into_iter()
             .map(|point| wide(crate::math::narrow(point)))
             .collect();
@@ -314,7 +322,7 @@ impl FaceGenerator {
 
         let (envelope_positions, envelope_normals) =
             self.envelope(&appearance, &points, &positions, &normals);
-        let bust = Bust::fit(&self.neck, &points, &self.skin);
+        let bust = Bust::fit(&self.neck, &points, &self.skin, profile);
         let skin = Skin {
             positions: &positions,
             normals: &normals,

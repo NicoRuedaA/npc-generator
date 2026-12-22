@@ -54,6 +54,22 @@ float hairThreshold(float front) {
 }
 float hairCoverage(float scalp, float front) {
   float threshold = hairThreshold(front);
+  if (uSkinDetail2.z > 0.5) {
+    // The strands draw the hairline; the painted roots only fill in behind
+    // it, in uneven streaks along the comb.
+    vec3 p = vTemplate;
+    float forehead = smoothstep(0.02, 0.06, p.z) * smoothstep(0.30, 0.33, p.y);
+    float side = (abs(p.x) - 0.045) / 0.017, middle = p.x / 0.012;
+    float shape = (uHairlineShape.x * exp(-side * side) - uHairlineShape.y * exp(-middle * middle)) * forehead;
+    float above = scalp - threshold - shape;
+    float facing = smoothstep(0.55, 0.85, front);
+    float upward = noise3(p * vec3(1700.0, 130.0, 130.0)), backward = noise3(p * vec3(400.0, 1700.0, 130.0));
+    float streak = mix(backward, upward, facing) - 0.5;
+    float wander = noise3(p * 95.0) - 0.5;
+    above += streak * 9.0 + wander * 6.0;
+    float shaved = 1.0 - uHairStyle.z * (1.0 - smoothstep(0.15, 0.85, front)) * (1.0 - smoothstep(0.0, 45.0, scalp - threshold));
+    return smoothstep(-1.0, min(6.0 * uHairlineSoftness, 17.0), above) * shaved;
+  }
   float jitter = (noise3(vObject * 380.0) - 0.5) * 2.4 + (noise3(vObject * 1500.0) - 0.5) * 0.8;
   float fade = 1.0 - uHairStyle.z * (1.0 - smoothstep(0.15, 0.85, front)) * (1.0 - smoothstep(0.0, 45.0, scalp - threshold));
   return smoothstep(threshold - 2.2 * uHairlineSoftness, threshold + 1.6 * uHairlineSoftness, scalp + jitter) * fade;
@@ -300,7 +316,7 @@ vec4 skinRegionMasks() {
   float cheekApples = max(gaussian3(t, uRegionAnchors[3] + cheekOffset * vec3(-1.0, 1.0, 1.0), vec3(0.021, 0.019, 0.05)),
                           gaussian3(t, uRegionAnchors[4] + cheekOffset, vec3(0.021, 0.019, 0.05)));
   float cheeks = cheekApples * smoothstep(0.05, 0.6, vD.z) * lipFree;
-  float redness = clamp(0.62 * nose + 0.58 * cheeks + 0.75 * vB.z + 0.3 * perioral, 0.0, 1.0);
+  float redness = clamp(0.62 * nose + 0.58 * cheeks + mix(0.75, 0.3, uSkinDetail2.z) * vB.z + 0.3 * perioral, 0.0, 1.0);
   vec3 lidOffset = vec3(0.0, -0.0088, 0.0015);
   float underEye = max(gaussian3(t, uRegionAnchors[3] + lidOffset + vec3(0.003, 0.0, 0.0), vec3(0.015, 0.0075, 0.012)),
                        gaussian3(t, uRegionAnchors[4] + lidOffset - vec3(0.003, 0.0, 0.0), vec3(0.015, 0.0075, 0.012)));
@@ -332,6 +348,14 @@ float skinRelief(vec3 p, float footprint, float pores, float lip) {
   // Vertical lines on the lips.
   float lines = noise3(p * vec3(1100.0, 160.0, 200.0)) * 0.00028 * (1.0 - smoothstep(0.0004, 0.0011, footprint));
   return mix(soft * (0.5 + pores) + middle * (0.35 + pores) - pits * pores, lines, lip);
+}
+// Place in the scanned skin, and how much of it there is (xy, weight).
+const vec3 SCAN_REGION = vec3(0.25, 0.33, 0.5);
+vec3 scanPlace() {
+  vec2 uv = (vUv - SCAN_REGION.xy) / SCAN_REGION.z;
+  vec2 edge = smoothstep(vec2(0.0), vec2(0.12), uv) * (1.0 - smoothstep(vec2(0.88), vec2(1.0), uv));
+  uv.x = uSkinScan.x < 0.0 ? 1.0 - uv.x : uv.x;
+  return vec3(uv, edge.x * edge.y);
 }
 // Scattered round spots: at most one per cell of a grid, sliced by the skin.
 float skinSpots(vec3 p, float cell, float chance, vec2 radii, float softness, float footprint) {
@@ -555,9 +579,20 @@ void main() {
       float oily = clamp(0.45 + 0.9 * regions.z + 0.5 * regions.w, 0.0, 1.5) * uSkinDetail.x;
       float lip = smoothstep(0.3, 0.8, vA.x);
       vec3 along = dFdx(p), down = dFdy(p);
+      vec3 scan = scanPlace();
+      vec2 scanX = dFdx(vUv) / SCAN_REGION.z * vec2(uSkinScan.x, 1.0), scanY = dFdy(vUv) / SCAN_REGION.z * vec2(uSkinScan.x, 1.0);
+      scan.z *= open + vA.x * (1.0 - vA.y);
       float base = skinRelief(p, footprint, oily, lip);
       float dx = skinRelief(p + along, footprint, oily, lip) - base;
       float dy = skinRelief(p + down, footprint, oily, lip) - base;
+      // The scan replaces most of the made-up relief where there is one.
+      dx *= 1.0 - 0.7 * scan.z;
+      dy *= 1.0 - 0.7 * scan.z;
+      float scanBase = textureGrad(uSkinRelief, scan.xy, scanX, scanY).r;
+      float relief = uSkinScan.y * scan.z * mix(1.0, 0.7, lip);
+      dx += (textureGrad(uSkinRelief, scan.xy + scanX, scanX, scanY).r - scanBase) * relief;
+      dy += (textureGrad(uSkinRelief, scan.xy + scanY, scanX, scanY).r - scanBase) * relief;
+      vec3 tone = (textureGrad(uSkinTone, scan.xy, scanX, scanY).rgb - 128.0 / 255.0) * 2.0 * scan.z;
       vec3 slope = sign(determinant) * (dx * r1 + dy * r2);
       float smooth_ = 1.0 - clamp(vEyeMask.y + vB.w, 0.0, 1.0);
       normal = safeNormalize(abs(determinant) * normal - slope * smooth_, normal);
@@ -569,6 +604,11 @@ void main() {
       float middle = noise3(p * 95.0 + 5.0) - 0.5;
       albedo *= 1.0 + vec3(0.05, -0.03, -0.05) * broad * open;
       albedo *= 1.0 + 0.13 * middle * open;
+      // Brightness, redness and shine of the scanned skin.
+      albedo *= exp((vec3(0.35) * tone.r + vec3(0.12, -0.16, -0.12) * tone.g) * uSkinScan.z);
+      // Pores collect shade and pigment.
+      albedo *= 1.0 + vec3(0.7, 1.0, 1.0) * clamp((scanBase - 128.0 / 255.0) * 2.0, -0.6, 0.3) * 0.16 * scan.z * uSkinScan.z;
+      roughness -= tone.b * 0.22 * uSkinScan.w;
       // Uneven pigment and dark pores up close.
       float speckle = (noise3(p * 760.0 + 2.0) - 0.5) * (1.0 - smoothstep(0.0006, 0.0016, footprint));
       albedo *= 1.0 + vec3(0.1, 0.13, 0.13) * speckle * open;
@@ -742,6 +782,13 @@ void main() {
   } else if (uComponent == 2) {
     albedo = mix(vec3(0.72, 0.36, 0.36), vec3(0.90, 0.87, 0.78), vA.z);
     roughness = mix(0.5, 0.3, vA.z);
+    if (uSkinDetail2.z > 0.5) {
+      // Ivory enamel, darker towards the gums, the back and the lower row.
+      float back = smoothstep(0.012, 0.027, abs(vTemplate.x));
+      float lower = smoothstep(0.0, 0.003, uRegionAnchors[5].y - 0.001 - vTemplate.y);
+      vec3 enamel = vec3(0.74, 0.64, 0.49) * (0.9 + 0.2 * noise3(vTemplate * 420.0));
+      albedo = mix(vec3(0.42, 0.16, 0.15), enamel, vA.z) * mix(1.0, 0.5, back) * mix(1.0, 0.4, lower);
+    }
     wrap = 0.2;
   } else if (uComponent == 3) {
     albedo = vec3(0.66, 0.30, 0.29);
@@ -835,6 +882,20 @@ void main() {
     albedo = mix(uKitPrimary, uKitSecondary, collarBand);
     float rib = 0.92 + 0.08 * cos(vUv.x * 804.248);
     albedo *= mix(1.0, rib, collarBand);
+    if (uSkinDetail2.z > 0.5) {
+      // Folds: soft creases that fall from the shoulders and the collar.
+      vec3 cloth = vec3(vObject.x * 26.0, vObject.y * 9.0 + abs(vObject.x) * 16.0, vObject.z * 24.0) + uSkinMottleOffset;
+      float loose = smoothstep(0.13, 0.4, vUv.y);
+      float fold = abs(noise3(cloth) - 0.5) * 1.6 + 0.6 * abs(noise3(cloth * 2.1 + 7.0) - 0.5);
+      float height = fold * 0.0065 * loose;
+      vec3 px = dFdx(vViewPosition), py = dFdy(vViewPosition);
+      vec3 rx = cross(py, normal), ry = cross(normal, px);
+      float area = dot(px, rx);
+      vec3 slope = sign(area) * (dFdx(height) * rx + dFdy(height) * ry);
+      normal = safeNormalize(abs(area) * normal - slope, normal);
+      geometricNormal = normal;
+      albedo *= mix(1.0, 0.86 + 0.28 * min(fold, 0.6), loose);
+    }
     float weave = noise3(vObject * 2600.0) * 0.6 + noise3(vObject * 600.0) * 0.4;
     albedo *= (0.88 + 0.14 * weave) * mix(1.0, 0.72, smoothstep(0.6, 1.0, vUv.y));
     roughness = 0.78;
@@ -872,7 +933,7 @@ void main() {
     diffuseLight = uKeyColor * skinDiffuse(nlKeyGeometric, nlKey, curvature) * skinShadow(shadow) * microShadow
       + uRimColor * skinDiffuse(dot(geometricNormal, uRimDirection), dot(normal, uRimDirection), curvature) * rimVisibility;
     // Thin ears transmit the rim light from behind as a red glow.
-    diffuseLight += uRimColor * vec3(1.0, 0.3, 0.16) * (0.35 * vB.z * clamp(-dot(geometricNormal, uRimDirection) + 0.2, 0.0, 1.0)) * bakedOcclusion;
+    diffuseLight += uRimColor * vec3(1.0, 0.3, 0.16) * (mix(0.35, 0.2, uSkinDetail2.z) * vB.z * clamp(-dot(geometricNormal, uRimDirection) + 0.2, 0.0, 1.0)) * bakedOcclusion;
   } else {
     diffuseLight = uKeyColor * clamp((nlKey + wrap) / (1.0 + wrap), 0.0, 1.0) * shadow
       + uRimColor * clamp((dot(normal, uRimDirection) + wrap) / (1.0 + wrap), 0.0, 1.0) * rimVisibility;

@@ -6,7 +6,7 @@ mod files;
 
 use std::process::ExitCode;
 
-use bevy_face::{Camera, Lighting};
+use bevy_face::{Camera, Expression, Gaze, Lighting};
 
 const HELP: &str = "\
 Usage:
@@ -19,6 +19,8 @@ Batch options:
   --codes <file>     make the faces of a file with one code per line instead
   --size <pixels>    side of the pictures (512)
   --lighting <place> studio, passport, stadium, daylight, overcast or sunset (studio)
+  --expression <e>   neutral, alert, soft, focused, smile, angry, sad or tired (varied)
+  --gaze <direction> ahead, left, right, up or down (mostly ahead)
   --turn <degrees>   turn around the head; 0 is the front (22)
   --zoom <factor>    0.6 to 1.4 (1)
   --lens <factor>    0.5 is a close wide lens, 2 a telephoto lens (1)
@@ -33,6 +35,8 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
         codes: None,
         lighting: Lighting::default(),
         camera: Camera::default(),
+        expression: None,
+        gaze: None,
     };
     for pair in arguments.chunks(2) {
         let [name, value] = pair else {
@@ -54,6 +58,14 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
             "--size" => options.size = number()?,
             "--codes" => options.codes = Some(value.into()),
             "--lighting" => options.lighting = value.parse()?,
+            "--expression" => {
+                let found = Expression::ALL.into_iter().find(|e| e.key() == value);
+                options.expression = Some(found.ok_or(format!("unknown expression {value}"))?);
+            }
+            "--gaze" => {
+                let found = Gaze::ALL.into_iter().find(|gaze| gaze.key() == value);
+                options.gaze = Some(found.ok_or(format!("unknown gaze {value}"))?);
+            }
             "--turn" => options.camera.yaw = decimal()?.to_radians(),
             "--zoom" => options.camera.distance = 1.0 / decimal()?,
             "--lens" => options.camera.lens = decimal()?,

@@ -27,7 +27,9 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use face_core::{Detail, Face, FaceGenerator};
 use face_render::{FaceModel, Readback, Renderer, View};
 
-pub use face_core::{self, Expression, Feature, Kit, Presentation, Profile, Rgb, Trait, Variation};
+pub use face_core::{
+    self, Expression, Feature, Gaze, Kit, Presentation, Profile, Rgb, Trait, Variation,
+};
 pub use face_render::{self, Camera, Lighting};
 
 /// Faces generated at the same time.
@@ -49,6 +51,7 @@ impl Plugin for FacePlugin {
 pub struct Portrait {
     pub profile: Profile,
     pub expression: Expression,
+    pub gaze: Gaze,
     pub camera: Camera,
     pub lighting: Lighting,
     /// Pixels.
@@ -62,6 +65,7 @@ impl Portrait {
         Self {
             profile,
             expression: Expression::of(&profile),
+            gaze: Gaze::of(&profile),
             camera: Camera::default(),
             lighting: Lighting::default(),
             width: 512,
@@ -93,6 +97,11 @@ impl Portrait {
         Self { expression, ..self }
     }
 
+    #[must_use]
+    pub fn looking(self, gaze: Gaze) -> Self {
+        Self { gaze, ..self }
+    }
+
     fn shape(&self) -> Shape {
         // Small pictures never draw the fine hairs.
         let small = self.width.max(self.height) <= 320;
@@ -100,6 +109,7 @@ impl Portrait {
         Shape {
             profile: self.profile,
             expression: self.expression,
+            gaze: self.gaze,
             detail,
         }
     }
@@ -110,6 +120,7 @@ impl Portrait {
 struct Shape {
     profile: Profile,
     expression: Expression,
+    gaze: Gaze,
     detail: Detail,
 }
 
@@ -252,6 +263,7 @@ impl Job {
         let portrait = Portrait {
             profile: shape.profile,
             expression: shape.expression,
+            gaze: shape.gaze,
             ..self.wanted
         };
         let view = View {
@@ -329,7 +341,7 @@ fn advance(
         if !loaded && job.generation.is_none() && generating < PARALLEL {
             let generator = generator.clone();
             let task = AsyncComputeTaskPool::get().spawn(async move {
-                generator.generate_with(&shape.profile, shape.expression, shape.detail)
+                generator.generate_with(&shape.profile, shape.expression, shape.gaze, shape.detail)
             });
             job.generation = Some((shape, task));
             generating += 1;

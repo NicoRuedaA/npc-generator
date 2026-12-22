@@ -33,6 +33,10 @@ pub enum Parting {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Braids {
     pub rows: usize,
+    /// Angle that the rows span across the head, and where the middle ones
+    /// start above the forehead.
+    pub spread: f64,
+    pub start: f64,
     pub period_mm: f64,
     pub half_width_mm: f64,
     pub fibers: usize,
@@ -89,6 +93,8 @@ pub(super) struct Groom {
     /// Extra strand width where hair hangs free of the scalp.
     pub hang: f64,
     pub hairline_softness: f64,
+    /// Height on the average head (m) where hanging hair ends.
+    pub hem: Option<f64>,
     pub braids: Option<Braids>,
     pub bun: Option<BunWrap>,
 }
@@ -114,6 +120,36 @@ impl Groom {
             }
             if length_scale > 1.0 {
                 groom.segments = (groom.segments as f64 * length_scale).round() as usize;
+            }
+        }
+        if varied {
+            // Nobody's hair starts at a line.
+            // Hair combed along it, away from a parting, must not cross the forehead.
+            groom.hairline_softness *= match groom.part {
+                Parting::None => 2.2,
+                _ => 1.2,
+            };
+            groom.baby += 0.2;
+            if matches!(groom.comb, Comb::Bun | Comb::Quiff) {
+                // Hair combed back leaves the hairline in full view.
+                groom.count = groom.count * 8 / 5;
+                groom.length[3] *= 0.75;
+                groom.length[4] *= 0.6;
+            }
+            if let Some(braids) = &mut groom.braids {
+                braids.rows = 14;
+                braids.spread = 2.17;
+                braids.start = 0.97;
+            }
+            if groom.hang > 0.0 && groom.curl.is_none() {
+                // Hanging hair closes in front of the neck and the collar.
+                groom.count = groom.count * 7 / 5;
+                groom.hang *= 1.12;
+                let [_, _, side, _, nape] = groom.length;
+                if side > nape {
+                    const SIDE_ROOTS: f64 = 0.33;
+                    groom.hem = Some(SIDE_ROOTS - side / 1000.0);
+                }
             }
         }
         if mess > 0.0 {
@@ -157,6 +193,7 @@ const BASE: Groom = Groom {
     tangent: true,
     hang: 0.0,
     hairline_softness: 1.0,
+    hem: None,
     braids: None,
     bun: None,
 };
@@ -361,6 +398,8 @@ pub(super) static GROOMS: [Groom; 16] = [
         baby: 0.25,
         braids: Some(Braids {
             rows: 10,
+            spread: 1.55,
+            start: 1.05,
             period_mm: 9.0,
             half_width_mm: 4.2,
             fibers: 8,

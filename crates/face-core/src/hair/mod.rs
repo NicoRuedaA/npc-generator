@@ -27,7 +27,7 @@ use crate::mesh::{
     Detail, REDUCED_FRACTION, StrandBuilder, StrandLook, StrandMesh, Taper, surface_point,
 };
 use crate::outfit::{Bun, Bust};
-use crate::random::{RandomStream, hash_unit};
+use crate::random::{RandomStream, hash_unit, value_noise};
 
 const KIND_SCALP: u8 = 0;
 const KIND_FLYAWAY: u8 = 1;
@@ -43,6 +43,20 @@ fn threshold(style: &HairStyle, front_weight: f64, back_weight: f64) -> f64 {
 }
 
 impl HairStyle {
+    /// Personal shape of the hairline: millimeters that it moves back at a
+    /// place of the average head. The shader paints the scalp the same way.
+    fn hairline_shape(&self, [x, y, z]: Vec3) -> f64 {
+        let forehead = smoothstep(0.02, 0.06, z) * smoothstep(0.30, 0.33, y);
+        let temple = (-((x.abs() - 0.045) / 0.017).powi(2)).exp();
+        let middle = (-(x / 0.012).powi(2)).exp();
+        (self.recession * temple - self.peak * middle) * forehead
+    }
+
+    /// Strength of [`Self::hairline_shape`] at the temples and in the middle.
+    pub fn hairline_personality(&self) -> [f64; 2] {
+        [self.recession, self.peak]
+    }
+
     fn threshold_at(&self, front: f64) -> f64 {
         threshold(
             self,
@@ -104,7 +118,7 @@ impl HairStyle {
 
     /// Softness of the painted hairline (1 is the default).
     pub fn hairline_softness(&self) -> f64 {
-        GROOMS[self.index].hairline_softness
+        Groom::of(self).hairline_softness
     }
 
     /// Root density painted on the scalp under the strands.
@@ -315,7 +329,9 @@ impl<'a> Stylist<'a> {
     /// Height (mm) of a root above the hairline of this style.
     fn above(&self, root: &Root) -> f64 {
         let region = &root.region;
-        root.scalp - threshold(self.style, region.hairline_front, region.hairline_back)
+        root.scalp
+            - threshold(self.style, region.hairline_front, region.hairline_back)
+            - self.style.hairline_shape(root.position)
     }
 
     /// Length (mm) of the cut at a root.
@@ -326,6 +342,10 @@ impl<'a> Stylist<'a> {
         length = lerp(length, nape, region.nape);
         length = lerp(length, top, region.top);
         length = lerp(length, fringe, region.fringe);
+        if let Some(hem) = self.groom.hem {
+            let lowest = root.position[1] - hem;
+            length = length.min((lowest * 1000.0).max(side * 0.3));
+        }
         let low = 1.0 - smoothstep(0.0, 40.0, self.above(root));
         length
             * lerp(
@@ -340,7 +360,11 @@ impl<'a> Stylist<'a> {
         let groom = self.groom;
         let [x, y, z] = root.position;
         let above = self.above(root);
-        let edge = above + (root.noise - 0.5) * 3.2;
+        let mut edge = above + (root.noise - 0.5) * 3.2;
+        if self.style.varied {
+            let wander = value_noise(root.position.map(|value| value * 95.0), self.seed);
+            edge += (wander - 0.5) * 6.0;
+        }
         let soft = groom.hairline_softness;
         if edge <= -2.5 * soft {
             return 0.0;
@@ -497,6 +521,17 @@ impl<'a> Stylist<'a> {
             let follow =
                 groom.follow * smoothstep(0.0, 0.006, s) * if falling { 0.35 } else { 1.0 };
             heading = lerp3(heading, flow, follow);
+            if falling && groom.hem.is_some() {
+                // Hair behind the ears spreads to the front, so that the sides
+                // and the back hang as one curtain.
+                let (x, z) = (point[0] - NECK_AXIS[0], point[2] - NECK_AXIS[1]);
+                let azimuth = atan2(x, z);
+                let behind = smoothstep(1.55, 1.95, azimuth.abs())
+                    * (1.0 - smoothstep(2.3, 2.9, azimuth.abs()));
+                let forward = [-z * azimuth.signum(), 0.0, x * azimuth.signum()];
+                let forward = normalize_or(forward, [0.0; 3]);
+                heading = sub(heading, scale(forward, 0.3 * behind));
+            }
             heading[1] -= groom.gravity
                 * if falling {
                     0.55
@@ -616,6 +651,11 @@ impl<'a> Stylist<'a> {
             && hash_unit(self.seed, slot as u32, self.salt ^ 0x2c1b_3c6d) < 0.18;
         let side = self.side(root.position) * if crossed { -1.0 } else { 1.0 };
 
+        if baby && self.style.varied {
+            // Wisps that escape the comb.
+            wanted = wanted.min(lerp(0.006, 0.024, baby_length));
+        }
+
         let near = root.guides.map(|(guide, weight)| {
             let guide = guides[guide]
                 .as_ref()
@@ -726,7 +766,7 @@ impl<'a> Stylist<'a> {
         let kind_scale = if flyaway {
             5.0
         } else if baby {
-            0.6
+            if self.style.varied { 2.2 } else { 0.6 }
         } else {
             1.0
         };

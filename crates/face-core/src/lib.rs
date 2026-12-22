@@ -5,6 +5,7 @@
 mod aging;
 mod appearance;
 mod code;
+mod expression;
 mod eyes;
 mod face;
 mod facial_hair;
@@ -20,6 +21,7 @@ mod variation;
 
 pub use appearance::{Appearance, HairPattern, HairStyle, Pigment, SkinDetail, SkinRegions};
 pub use code::{CodeError, STYLE};
+pub use expression::{Expression, Gaze};
 pub use eyes::{CONTACT_SAMPLES, EyeRig, Eyes, IrisDetail, Sphere};
 pub use face::{
     FIELD_COUNT, Face, FaceGenerator, HeadParts, HeadTopology, NEIGHBORS, Underlay, bust_neighbors,
@@ -28,7 +30,7 @@ pub use feature::Feature;
 pub use hair::{HEAD_CENTER, Part, Parting};
 pub use math::srgb_to_linear;
 pub use mesh::{Detail, Mesh, REDUCED_FRACTION, StrandMesh, StrandVertex};
-pub use model::{Expression, Identity};
+pub use model::Identity;
 pub use outfit::{BUST_SEGMENTS, Bust, Glasses};
 pub use profile::{Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb};
 pub use random::{Randomizer, hash_seed};

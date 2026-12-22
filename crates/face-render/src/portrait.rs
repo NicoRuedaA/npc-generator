@@ -14,6 +14,7 @@ use crate::model::{FaceData, Loader, StrandDetail, index_buffer, neighbor_buffer
 use crate::occlusion::{color_pass, depth_attachment, shadow_pass};
 use crate::pipelines::{DEPTH_FORMAT, DISTANCE_FORMAT, Pipelines, SAMPLES, SCENE_FORMAT};
 use crate::readback::Readback;
+use crate::scan::SkinScan;
 use crate::shaders::{Program, Programs};
 use crate::uniforms::{Arena, Uniforms};
 
@@ -127,6 +128,7 @@ pub struct Renderer {
     pub(crate) head_neighbors: wgpu::Buffer,
     pub(crate) occlusion_depths: wgpu::Texture,
     skin_table: TextureView,
+    skin_scan: SkinScan,
     /// Diffuse surroundings of every [`Lighting`].
     diffuse: [[f64; 27]; Lighting::ALL.len()],
     targets: Option<Targets>,
@@ -186,6 +188,10 @@ impl Renderer {
                 label: Some("face sampler"),
                 mag_filter: filter,
                 min_filter: filter,
+                mipmap_filter: match filter {
+                    wgpu::FilterMode::Linear => wgpu::MipmapFilterMode::Linear,
+                    wgpu::FilterMode::Nearest => wgpu::MipmapFilterMode::Nearest,
+                },
                 compare,
                 ..Default::default()
             })
@@ -221,6 +227,7 @@ impl Renderer {
             head_neighbors: neighbor_buffer(device, &topology.neighbors),
             occlusion_depths: Self::occlusion_depths(device),
             skin_table: skin.create_view(&Default::default()),
+            skin_scan: SkinScan::new(device, queue),
             diffuse: all_harmonics(),
             targets: None,
             topology: topology.clone(),
@@ -437,6 +444,8 @@ impl Renderer {
             view_of(&key_view),
             view_of(&rim_view),
             view_of(&self.skin_table),
+            view_of(&self.skin_scan.relief),
+            view_of(&self.skin_scan.tone),
         ];
         let programs = &self.programs;
         let [mesh_bindings, hair_bindings, paper_bindings] =

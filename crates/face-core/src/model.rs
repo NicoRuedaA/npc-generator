@@ -2,16 +2,18 @@
 //!
 //! The data derives from Google's GNM Head v3.0 (Apache-2.0, see `data/LICENSE-GNM.txt`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::math::{Vec3, narrow, normalize, smoothstep, wide};
 use crate::random::{Randomizer, hash_seed};
-use crate::{Feature, Profile};
+use crate::{Expression, Feature, Presentation, Profile};
 
 const METADATA: &str = include_str!("../data/gnm-player-generator.json");
 const PAYLOAD: &[u8] = include_bytes!("../data/gnm-player-generator.bin");
+/// More expressions of the same model; see `tools/build_expressions.py`.
+const EXPRESSIONS: &[u8] = include_bytes!("../data/gnm-expressions.bin");
 const HEAD: &[u8] = include_bytes!("../data/gnm-official-head-render.glb");
 
 /// Standard deviation of the noise around each label's target.
@@ -86,28 +88,34 @@ fn label_targets(feature: Feature, value: u32) -> Targets {
     table.get(value as usize).copied().unwrap_or(&[])
 }
 
-/// Facial expression. `None` in the generator means "chosen by the seed".
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Expression {
-    Neutral,
-    Alert,
-    Soft,
-    Focused,
-}
-
-impl Expression {
-    /// The expression a player shows by default.
-    pub fn of(profile: &Profile) -> Self {
-        [Self::Neutral, Self::Alert, Self::Soft, Self::Focused][profile.seed() as usize % 4]
-    }
-
-    fn preset(self) -> Option<(&'static str, f64)> {
-        match self {
-            Self::Neutral => None,
-            Self::Alert => Some(("surprise", 0.35)),
-            Self::Soft => Some(("happy", 0.24)),
-            Self::Focused => Some(("squint", 0.42)),
-        }
+/// Typical differences between the faces of men and women, as z-scores.
+fn presentation_targets(presentation: Presentation) -> Targets {
+    match presentation {
+        Presentation::Masculine => &[
+            ("jawWidth", 0.55),
+            ("chinWidth", 0.6),
+            ("faceHeight", 0.3),
+            ("eyeDepth", 0.8),
+            ("browHeight", -0.6),
+            ("noseWidth", 0.25),
+            ("noseProjection", 0.2),
+            ("eyeOpening", -0.3),
+        ],
+        Presentation::Feminine => &[
+            ("faceWidth", -0.35),
+            ("jawWidth", -0.85),
+            ("chinWidth", -0.9),
+            ("faceHeight", -0.45),
+            ("eyeDepth", -0.9),
+            ("browHeight", 0.7),
+            ("lipThickness", 0.7),
+            ("noseWidth", -0.6),
+            ("noseProjection", -0.35),
+            ("noseLength", -0.4),
+            ("eyeOpening", 0.6),
+            ("earHeight", -0.5),
+        ],
+        Presentation::Neutral => &[],
     }
 }
 
@@ -299,18 +307,28 @@ impl Model {
             template[source as usize] = head.positions[vertex];
         }
         let anchor = |name: &str| number(&metadata["fieldAnchors"][name]) / 1000.0;
+        let mut scales: Vec<f64> = words(
+            &PAYLOAD[scale_offset..scale_offset + vector_count * 4],
+            |bytes| f32::from_le_bytes(bytes).into(),
+        );
+        let mut vectors = words(
+            &PAYLOAD[vector_offset..vector_offset + vector_bytes],
+            i16::from_le_bytes,
+        );
+        let mut presets = keyed("expressionPresets", &|_, item| index(&item["vectorIndex"]));
+        let more = EXPRESSIONS[4..].chunks_exact(4 + vertex_count * 6);
+        for (name, chunk) in ["smile", "cornersDown", "snarl"].into_iter().zip(more) {
+            presets.insert(name.to_owned(), scales.len());
+            let (scale, values) = chunk.split_at(4);
+            scales.push(f32::from_le_bytes(scale.try_into().expect("four bytes")).into());
+            vectors.extend(words(values, i16::from_le_bytes));
+        }
         Self {
             vertex_count,
             prior_count,
             head_count: index(&metadata["dimensions"]["headIdentityCount"]),
-            scales: words(
-                &PAYLOAD[scale_offset..scale_offset + vector_count * 4],
-                |bytes| f32::from_le_bytes(bytes).into(),
-            ),
-            vectors: words(
-                &PAYLOAD[vector_offset..vector_offset + vector_bytes],
-                i16::from_le_bytes,
-            ),
+            scales,
+            vectors,
             field_data: PAYLOAD[field_offset..].to_vec(),
             fields: list(&metadata["fields"])
                 .iter()
@@ -328,7 +346,7 @@ impl Model {
                 .map(|value| f64::from(number(value) as f32))
                 .collect(),
             features: keyed("features", &|row, _| row),
-            presets: keyed("expressionPresets", &|_, item| index(&item["vectorIndex"])),
+            presets,
             landmarks: list(&metadata["landmarks"]["definitions"])
                 .iter()
                 .map(|row| [0, 1, 2].map(|k| (index(&row[k * 2]), number(&row[k * 2 + 1]))))
@@ -432,10 +450,18 @@ impl Model {
         let build = |local: Option<Feature>| {
             let mut targets: Vec<Target> = Vec::new();
             let global = [Feature::Head, Feature::Jaw, Feature::FaceProportion];
-            for trait_ in global.into_iter().chain(local) {
+            let labels = global.into_iter().chain(local).map(|trait_| {
                 let value = profile.get(trait_);
                 let source = format!("{}:{value}", trait_.key());
-                for &(feature, z) in label_targets(trait_, value) {
+                (source, label_targets(trait_, value))
+            });
+            let presentation = profile.variation().map(|_| {
+                let presentation = profile.presentation();
+                let source = format!("presentation:{presentation:?}");
+                (source, presentation_targets(presentation))
+            });
+            for (source, targets_) in labels.chain(presentation) {
+                for &(feature, z) in targets_ {
                     if let Some(target) = targets.iter_mut().find(|t| t.feature == feature) {
                         target.value = (target.value + z).clamp(-TARGET_LIMIT, TARGET_LIMIT);
                         target.sources = format!("{},{source}", target.sources);
@@ -511,15 +537,81 @@ impl Model {
                 }
             }
         }
-        if let Some((preset, weight)) = expression.preset() {
+        for &(preset, weight) in expression.presets() {
             self.add_vector(&mut positions, self.presets[preset], weight);
         }
         if profile.variation().is_some() {
             let template: Vec<Vec3> = self.template.iter().map(|&p| wide(p)).collect();
             let landmarks = self.landmarks(&template);
             crate::aging::reshape(profile, &template, &landmarks, &mut positions);
+            crate::aging::move_brows(expression.brows(), &landmarks, &template, &mut positions);
+            crate::aging::drop_lids(expression.lids(), &landmarks, &template, &mut positions);
+            if expression == Expression::Smile {
+                self.hide_lower_teeth(&mut positions);
+            }
+            if !expression.opens_mouth() {
+                self.close_mouth(&template, &landmarks, &mut positions);
+            }
         }
         positions
+    }
+}
+
+impl Model {
+    /// A smile shows the upper teeth; the lower ones stay behind the lip.
+    fn hide_lower_teeth(&self, positions: &mut [Vec3]) {
+        let parts = self.head.parts.iter();
+        let lower: HashSet<u32> = parts
+            .filter(|part| part.name == "lower_teeth_and_gums")
+            .flat_map(|part| &part.indices)
+            .map(|&vertex| self.head.sources[vertex as usize])
+            .collect();
+        for vertex in lower {
+            let position = &mut positions[vertex as usize];
+            position[1] -= 0.0055;
+            position[2] -= 0.003;
+        }
+    }
+
+    /// Bring the lips together where the shape of the face leaves them apart.
+    fn close_mouth(&self, template: &[Vec3], landmarks: &[Vec3], positions: &mut [Vec3]) {
+        // Closed lips press on the teeth, which would show through them.
+        for (vertex, position) in positions.iter_mut().enumerate() {
+            position[2] -= 0.0035 * self.field("teeth", vertex);
+        }
+        // Pairs of points on the inner edges of the lips, from side to side.
+        const PAIRS: [[usize; 2]; 3] = [[61, 67], [62, 66], [63, 65]];
+        const REST: f64 = 0.000_45;
+        let knots: [Vec3; 5] = [[48, 48], [61, 67], [62, 66], [63, 65], [54, 54]].map(|[a, b]| {
+            let (a, b) = (landmarks[a], landmarks[b]);
+            crate::math::lerp3(a, b, 0.5)
+        });
+        // The lips move less than the push where it already fades.
+        for _ in 0..4 {
+            let lips = self.landmarks(positions);
+            let gaps = PAIRS.map(|[a, b]| lips[a][1] - lips[b][1] - REST);
+            if gaps.iter().all(|gap| gap.abs() < 0.000_05) {
+                break;
+            }
+            let open = [0.0, gaps[0], gaps[1], gaps[2], 0.0];
+            for (position, &[x, y, z]) in positions.iter_mut().zip(template) {
+                let Some(next) = knots.iter().position(|knot| x < knot[0]).filter(|&k| k > 0)
+                else {
+                    continue;
+                };
+                let (left, right) = (knots[next - 1], knots[next]);
+                let t = (x - left[0]) / (right[0] - left[0]);
+                let open = open[next - 1] + (open[next] - open[next - 1]) * t;
+                let deep = smoothstep(-0.05, -0.02, z - landmarks[62][2]);
+                let height = y - (left[1] + (right[1] - left[1]) * t);
+                let push = if height > 0.0 {
+                    -0.35 * (1.0 - smoothstep(0.003, 0.014, height))
+                } else {
+                    0.65 * (1.0 - smoothstep(0.006, 0.026, -height))
+                };
+                position[1] += open * push * deep;
+            }
+        }
     }
 }
 

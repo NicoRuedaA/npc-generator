@@ -10,9 +10,9 @@ publish.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 face-core = { path = "../face-core" }
 glam = "0.33"
+png = "0.18"
 pollster = "0.4"
 wgpu = { version = "30", default-features = false, features = ["glsl", "std", "vulkan", "wgsl"] }
 
 [dev-dependencies]
-png = "0.18"
 serde_json = "1"

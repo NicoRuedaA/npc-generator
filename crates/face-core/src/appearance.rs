@@ -43,7 +43,15 @@ fn skin_tone(profile: &Profile) -> Vec3 {
     let position = f64::from(tone) + variation.offset(Trait::SkinShade) * 0.5;
     let golden = variation.offset(Trait::SkinUndertone);
     let tint = [-0.008, 0.006, -0.032].map(|channel| channel * golden);
-    shaded(ramp(&SKIN_TONES, position.max(-0.15)), 1.0, tint)
+    let tone = ramp(&SKIN_TONES, position.max(0.1));
+    // Blood shows through fair skin: without it a face looks like a mask.
+    let fair = (1.0 - position / 2.5).clamp(0.0, 1.0);
+    let rosy = [0.0, -0.035, -0.045].map(|channel| channel * fair);
+    shaded(
+        tone,
+        1.0 - 0.03 * fair,
+        [0, 1, 2].map(|k| tint[k] + rosy[k]),
+    )
 }
 
 fn iris_color(profile: &Profile) -> Vec3 {
@@ -111,6 +119,10 @@ pub struct HairStyle {
     pub(crate) volume_scale: f64,
     /// Untidiness, 0..1.
     pub(crate) mess: f64,
+    /// How far (mm) the hairline goes back at the temples, and how far its
+    /// middle comes forward.
+    pub(crate) recession: f64,
+    pub(crate) peak: f64,
     /// Styled by continuous traits, not as in the original project.
     pub(crate) varied: bool,
 }
@@ -150,11 +162,22 @@ impl HairStyle {
             length_scale: 1.0,
             volume_scale: 1.0,
             mess: 0.0,
+            recession: 0.0,
+            peak: 0.0,
             varied: false,
         }
     }
 
-    fn vary(&mut self, variation: &Variation) {
+    fn vary(&mut self, profile: &Profile, variation: &Variation) {
+        let mut random = Randomizer::new(hash_seed(&format!("{}:hairline", profile.seed())));
+        let (recession, older) = match profile.presentation() {
+            Presentation::Masculine => (7.0, 9.0),
+            Presentation::Feminine => (3.0, 1.0),
+            Presentation::Neutral => (5.0, 4.0),
+        };
+        let age = ((f64::from(profile.age()) - 22.0) / 25.0).clamp(0.0, 1.0);
+        self.recession = (recession + older * age) * (0.5 + random.next_f64());
+        self.peak = 5.0 * random.next_f64().powi(2);
         self.length_scale = 1.6f64.powf(variation.offset(Trait::HairLength));
         self.volume_scale = 1.5f64.powf(variation.offset(Trait::HairVolume));
         self.varied = true;
@@ -175,6 +198,8 @@ pub(crate) struct BrowStyle {
     pub density: f64,
     pub offset: f64,
     pub angular: bool,
+    /// Groomed like a real brow, not as in the original project.
+    pub varied: bool,
 }
 
 impl BrowStyle {
@@ -200,7 +225,27 @@ impl BrowStyle {
             density,
             offset,
             angular,
+            varied: false,
         }
+    }
+
+    /// No two pairs of eyebrows are the same.
+    fn vary(&mut self, profile: &Profile) {
+        let mut random = Randomizer::new(hash_seed(&format!("{}:brows", profile.seed())));
+        let mut around = |spread: f64| (random.next_f64() + random.next_f64() - 1.0) * spread;
+        let sex = match profile.presentation() {
+            Presentation::Masculine => 1.0,
+            Presentation::Feminine => -1.0,
+            Presentation::Neutral => 0.0,
+        };
+        self.varied = true;
+        self.thickness *= 1.12 + 0.12 * sex + around(0.3);
+        self.arch = (self.arch * 0.8 - 0.2 * sex + around(1.1)).max(0.0);
+        self.peak += 0.03 + around(0.09);
+        self.length *= 1.0 + around(0.09);
+        self.density = (self.density * (0.95 + around(0.25))).min(1.0);
+        self.offset = self.offset * 0.7 + around(1.2);
+        self.angular = false;
     }
 }
 
@@ -282,18 +327,33 @@ impl Appearance {
             let recession = if seed.is_multiple_of(3) { 9.0 } else { 3.0 };
             style.hairline += ((age - 30.0) / 30.0).clamp(0.0, 1.0) * recession;
             if let Some(variation) = variation {
-                style.vary(variation);
+                style.vary(profile, variation);
             }
             style
         });
         const LIP: Vec3 = [0.62, 0.30, 0.30];
+        let mut brow_style = BrowStyle::catalog(get(Feature::Brows));
+        if variation.is_some() {
+            brow_style.vary(profile);
+        }
+        let feminine = profile.presentation() == Presentation::Feminine;
+        let lip = match variation {
+            Some(_) if feminine => 0.48,
+            Some(_) => 0.32,
+            None => 0.38,
+        };
         Self {
             skin,
-            lip: [0, 1, 2].map(|k| skin[k] + (LIP[k] - skin[k]) * 0.38),
+            lip: [0, 1, 2].map(|k| skin[k] + (LIP[k] - skin[k]) * lip),
             iris: iris_color(profile),
             hair: pigment(1.0, 34.0, 30.0, 0.75),
             beard: pigment(0.86, 30.0, 32.0, 0.8),
-            brow: pigment(0.68, 46.0, 30.0, 0.5),
+            brow: pigment(
+                if variation.is_some() { 0.95 } else { 0.68 },
+                46.0,
+                30.0,
+                0.5,
+            ),
             hair_style,
             beard_style: BeardStyle {
                 index: get(Feature::Beard),
@@ -304,7 +364,7 @@ impl Appearance {
                     .map_or(0.0, |variation| variation.amount(Trait::BeardPatchiness)),
                 seed,
             },
-            brow_style: BrowStyle::catalog(get(Feature::Brows)),
+            brow_style,
             freckles: get(Feature::Freckles) == 1,
             scar: get(Feature::Scar) == 1,
             glasses: get(Feature::Glasses) == 1,

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use bevy_face::face_core::{Detail, FaceGenerator, Randomizer};
 use bevy_face::face_render::{Camera, Renderer, View, headless};
-use bevy_face::{Lighting, Presentation, Profile};
+use bevy_face::{Expression, Gaze, Lighting, Presentation, Profile};
 
 use crate::files::{file_name, parse_codes, save_png};
 
@@ -22,6 +22,9 @@ pub struct Options {
     pub codes: Option<PathBuf>,
     pub lighting: Lighting,
     pub camera: Camera,
+    /// The usual ones of each face without these.
+    pub expression: Option<Expression>,
+    pub gaze: Option<Gaze>,
 }
 
 /// A random face with a random age and presentation.
@@ -89,7 +92,10 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 let sender = sender;
                 while let Some(profile) = profiles.get(next.fetch_add(1, Ordering::Relaxed)) {
                     // Drawing stopped after an error.
-                    if sender.send(generator.generate(profile, detail)).is_err() {
+                    let expression = options.expression.unwrap_or(Expression::of(profile));
+                    let gaze = options.gaze.unwrap_or(Gaze::of(profile));
+                    let face = generator.generate_with(profile, expression, gaze, detail);
+                    if sender.send(face).is_err() {
                         break;
                     }
                 }

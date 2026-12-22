@@ -7,7 +7,7 @@ use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiTextureHandle, egui};
 use bevy_face::face_core::{MAX_AGE, MIN_AGE, Randomizer};
 use bevy_face::{
-    Camera as Viewpoint, Expression, FacePlugin, Feature, Kit, Lighting, Portrait, Portraits,
+    Camera as Viewpoint, Expression, FacePlugin, Feature, Gaze, Kit, Lighting, Portrait, Portraits,
     Presentation, Profile, Rgb, Trait,
 };
 
@@ -23,13 +23,6 @@ const PRESENTATIONS: [(Presentation, &str); 3] = [
     (Presentation::Feminine, "Feminine"),
     (Presentation::Neutral, "Neutral"),
 ];
-const EXPRESSIONS: [(Expression, &str); 4] = [
-    (Expression::Neutral, "Neutral"),
-    (Expression::Alert, "Alert"),
-    (Expression::Soft, "Soft"),
-    (Expression::Focused, "Focused"),
-];
-
 pub fn run() {
     let window = Window {
         title: "Face generator".into(),
@@ -107,6 +100,7 @@ impl Editor {
     /// Show another face; the camera stays.
     fn open(&mut self, profile: Profile) {
         self.portrait.expression = Expression::of(&profile);
+        self.portrait.gaze = Gaze::of(&profile);
         self.edit(profile);
         self.page = Page::Editor;
     }
@@ -396,13 +390,17 @@ fn controls(
             ui.end_row();
         }
         profile = profile.with_kit(Kit { primary, secondary });
-        let names = EXPRESSIONS.map(|(_, name)| name.to_owned());
-        let expression = editor.portrait.expression;
-        let current = EXPRESSIONS
-            .iter()
-            .position(|(value, _)| *value == expression);
+        let names = Expression::ALL.map(|value| title(value.key()));
+        let shown = editor.portrait.expression;
+        let current = Expression::ALL.iter().position(|value| *value == shown);
         if let Some(index) = choice(ui, "Expression", &names, current.unwrap_or(0), true) {
-            editor.portrait.expression = EXPRESSIONS[index].0;
+            editor.portrait.expression = Expression::ALL[index];
+        }
+        let names = Gaze::ALL.map(|value| title(value.key()));
+        let shown = editor.portrait.gaze;
+        let current = Gaze::ALL.iter().position(|value| *value == shown);
+        if let Some(index) = choice(ui, "Gaze", &names, current.unwrap_or(0), true) {
+            editor.portrait.gaze = Gaze::ALL[index];
         }
     });
     ui.separator();

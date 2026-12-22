@@ -1,11 +1,12 @@
-//! Shape changes on top of the head model: age, fullness and asymmetry.
+//! Shape changes on top of the head model: age, fullness, asymmetry, and what
+//! sets the faces of men and women apart beyond its measurements.
 //!
 //! Every change is a soft push of a region of the average head, so all faces
 //! share the same places.
 
 use crate::math::{Vec3, add, lerp, lerp3, scale, smoothstep, sub};
 use crate::random::{Randomizer, hash_seed};
-use crate::{Profile, Trait};
+use crate::{Presentation, Profile, Trait};
 
 const MM: f64 = 0.001;
 
@@ -196,6 +197,78 @@ impl Asymmetry {
     }
 }
 
+/// Brow ridge, lips, jaw angle and neck; `amount` is 1 for men, -1 for women.
+fn presentation(side: &Side, point: Vec3, amount: f64) -> Vec3 {
+    let mut moved = [0.0; 3];
+    let mut pull = |mask: f64, push: Vec3| moved = add(moved, scale(side.push(push), mask));
+    let ridge = side.place(side.brow, [-6.0, 1.0, 0.0]);
+    let clear = smoothstep(0.0, 11.0 * MM, point[1] - side.upper_lid[1])
+        * smoothstep(-6.0 * MM, 8.0 * MM, side.sign * point[0]);
+    let ridge = bump(point, ridge, millimeters([20.0, 7.5, 24.0])) * clear;
+    pull(ridge, [0.0, -0.5 * amount, 1.5 * amount]);
+    let angle = side.place(side.jaw_edge, [0.0, 4.0, -8.0]);
+    let angle = bump(point, angle, millimeters([18.0, 17.0, 24.0]));
+    pull(angle, [2.4 * amount, -1.4 * amount, 0.0]);
+    // Softer, higher cheeks.
+    let cheek = side.place(side.lower_lid, [9.0, -19.0, 0.0]);
+    let cheek = bump(point, cheek, millimeters([15.0, 12.0, 26.0]));
+    pull(cheek, [0.4 * -amount, 0.3 * -amount, 1.3 * -amount]);
+    moved
+}
+
+/// Lower the upper lids over the eyeballs (mm).
+pub(crate) fn drop_lids(drop: f64, landmarks: &[Vec3], template: &[Vec3], positions: &mut [Vec3]) {
+    if drop == 0.0 {
+        return;
+    }
+    let sides = [true, false].map(|left| Side::new(landmarks, left));
+    for (position, &point) in positions.iter_mut().zip(template) {
+        for side in &sides {
+            // The edge moves most; the lower lid and the eyeball stay.
+            let height = point[1] - side.upper_lid[1];
+            let edge = smoothstep(-3.5 * MM, -0.5 * MM, height)
+                * (1.0 - smoothstep(1.0 * MM, 12.0 * MM, height));
+            let across = (-((point[0] - side.upper_lid[0]) / (11.0 * MM)).powi(2)).exp();
+            let front = smoothstep(-9.0 * MM, -3.0 * MM, point[2] - side.upper_lid[2]);
+            let amount = edge * across * front;
+            *position = add(
+                *position,
+                millimeters([0.0, -drop * amount, 0.45 * drop * amount]),
+            );
+        }
+    }
+}
+
+/// Raise the inner and outer halves of the brows (mm); the lids stay.
+pub(crate) fn move_brows(
+    [inner, outer]: [f64; 2],
+    landmarks: &[Vec3],
+    template: &[Vec3],
+    positions: &mut [Vec3],
+) {
+    if inner == 0.0 && outer == 0.0 {
+        return;
+    }
+    let sides = [true, false].map(|left| Side::new(landmarks, left));
+    let ends = [[22, 25], [21, 18]];
+    for (position, &point) in positions.iter_mut().zip(template) {
+        let mut rise = 0.0;
+        let mut pinch = 0.0;
+        for (side, [near, far]) in sides.iter().zip(ends) {
+            let clear = smoothstep(-2.0 * MM, 15.0 * MM, point[1] - side.upper_lid[1]);
+            let near = bump(point, landmarks[near], millimeters([11.0, 10.0, 24.0])) * clear;
+            let far = bump(point, landmarks[far], millimeters([13.0, 10.0, 24.0])) * clear;
+            // Between the brows both sides overlap; the skin must not fold.
+            let half = smoothstep(-6.0 * MM, 6.0 * MM, side.sign * point[0]);
+            let near = near * half;
+            rise += inner * near + outer * far;
+            // Lowered brows also draw together.
+            pinch += side.sign * 0.35 * inner.min(0.0) * near;
+        }
+        *position = add(*position, millimeters([pinch, rise, 0.0]));
+    }
+}
+
 /// Move the vertices of a head to the age and build of the player.
 pub(crate) fn reshape(
     profile: &Profile,
@@ -211,6 +284,13 @@ pub(crate) fn reshape(
     let bags = sag * 0.8 + variation.amount(Trait::DarkCircles) * 0.35;
     let full = variation.offset(Trait::Fullness);
     let under_chin = 0.55 * sag + full.max(0.0);
+    let sex = match profile.presentation() {
+        Presentation::Masculine => 1.0,
+        Presentation::Feminine => -1.0,
+        Presentation::Neutral => 0.0,
+    };
+    let neck_width = 1.0 + 0.055 * sex + 0.05 * full.max(0.0);
+    let neck_z = landmarks[0][2] - 0.004;
     let uneven = Asymmetry::of(profile.seed(), variation.amount(Trait::Asymmetry));
 
     let sides = [false, true].map(|left| Side::new(landmarks, left));
@@ -224,7 +304,7 @@ pub(crate) fn reshape(
             if own > 0.0 {
                 let push = add(
                     add(side.age(point, sag, bags), side.fullness(point, full)),
-                    uneven.side(side, point),
+                    add(uneven.side(side, point), presentation(side, point, sex)),
                 );
                 moved = add(moved, scale(push, own));
             }
@@ -239,5 +319,9 @@ pub(crate) fn reshape(
         let chin = bump(point, chin, millimeters([24.0, 20.0, 34.0]));
         moved = add(moved, scale([uneven.chin, 0.0, 0.0], chin));
         *position = add(*position, millimeters(moved));
+        let neck = 1.0 - smoothstep(0.135, 0.195, point[1]);
+        let width = lerp(1.0, neck_width, neck);
+        position[0] *= width;
+        position[2] = neck_z + (position[2] - neck_z) * width;
     }
 }

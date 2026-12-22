@@ -156,6 +156,8 @@ impl Lid {
 
 struct Eye {
     side: f64,
+    /// Every vertex of the eyeball.
+    ball: Vec<usize>,
     sclera: Vec<usize>,
     pupil: Vec<usize>,
     iris: Vec<usize>,
@@ -324,6 +326,7 @@ impl EyeTopology {
         };
         Eye {
             side,
+            ball: ball.interior.union(&ball.cornea).copied().collect(),
             iris: ring(&ball.interior, f64::NEG_INFINITY, 20.0),
             limbus: ring(&ball.interior, 20.0, 23.5),
             dome: ring(&ball.cornea, f64::NEG_INFINITY, 16.0),
@@ -339,6 +342,27 @@ impl EyeTopology {
                 .filter(|&v| !socket(v) && distance(v) < 0.026)
                 .filter(|v| depth.get(v).is_none_or(|&depth| depth <= 0))
                 .collect(),
+        }
+    }
+
+    /// Turn both eyeballs to the side and up (degrees).
+    pub fn turn(&self, positions: &mut [Vec3], [side, up]: [f64; 2]) {
+        let (yaw, pitch) = (side.to_radians(), up.to_radians());
+        for eye in &self.eyes {
+            let center = Sphere::fit(positions, &eye.sclera).center;
+            for &vertex in &eye.ball {
+                let [x, y, z] = sub(positions[vertex], center);
+                let (y, z) = (
+                    y * pitch.cos() + z * pitch.sin(),
+                    z * pitch.cos() - y * pitch.sin(),
+                );
+                let turned = [
+                    x * yaw.cos() + z * yaw.sin(),
+                    y,
+                    z * yaw.cos() - x * yaw.sin(),
+                ];
+                positions[vertex] = add(center, turned);
+            }
         }
     }
 

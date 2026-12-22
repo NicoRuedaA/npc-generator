@@ -1,7 +1,8 @@
 //! Faces with continuous traits, and their codes.
 
 use face_core::{
-    CodeError, Detail, FaceGenerator, Feature, Presentation, Profile, Trait, Variation,
+    CodeError, Detail, Expression, FaceGenerator, Feature, Gaze, Presentation, Profile, Trait,
+    Variation,
 };
 
 const PRESENTATIONS: [Presentation; 3] = [
@@ -71,14 +72,18 @@ fn neutral_traits_leave_the_classic_shape_and_colors() {
     let generator = FaceGenerator::new();
     let classic = Profile::classic(11, 24, Presentation::Neutral);
     let neutral = classic.with_trait(Trait::Moles, 0);
-    let [a, b] = [classic, neutral].map(|profile| generator.generate(&profile, Detail::Reduced));
+    // New faces close their lips, except in expressions that part them.
+    let [a, b] = [classic, neutral].map(|profile| {
+        generator.generate_with(&profile, Expression::Alert, Gaze::Ahead, Detail::Reduced)
+    });
     assert_eq!(a.positions, b.positions);
-    for (a, b) in [
-        (a.appearance.skin, b.appearance.skin),
-        (a.appearance.iris, b.appearance.iris),
-        (a.appearance.hair.base, b.appearance.hair.base),
+    // Fair skin is rosier in new faces.
+    for (a, b, tolerance) in [
+        (a.appearance.skin, b.appearance.skin, 0.05),
+        (a.appearance.iris, b.appearance.iris, 1e-9),
+        (a.appearance.hair.base, b.appearance.hair.base, 1e-9),
     ] {
-        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9));
+        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < tolerance));
     }
 }
 
@@ -107,5 +112,68 @@ fn extreme_traits_give_sound_geometry() {
                     .all(|vertex| vertex.position.iter().all(|x| x.is_finite()))
             );
         }
+    }
+}
+
+#[test]
+fn expressions_and_gazes_change_the_face_and_stay_finite() {
+    let generator = FaceGenerator::new();
+    for seed in 0..4 {
+        let profile = Profile::new(seed, 30, PRESENTATIONS[seed as usize % 3]);
+        let face = |expression, gaze| {
+            let face = generator.generate_with(&profile, expression, gaze, Detail::Reduced);
+            assert!(face.positions.iter().flatten().all(|v| v.is_finite()));
+            face.positions
+        };
+        let still = face(Expression::Neutral, Gaze::Ahead);
+        for expression in Expression::ALL.into_iter().skip(1) {
+            assert!(face(expression, Gaze::Ahead) != still, "{expression:?}");
+        }
+        for gaze in Gaze::ALL.into_iter().skip(1) {
+            assert!(face(Expression::Neutral, gaze) != still, "{gaze:?}");
+        }
+    }
+}
+
+#[test]
+fn default_expressions_are_varied_and_classic_ones_unchanged() {
+    let mut seen = std::collections::HashSet::new();
+    let mut aside = 0;
+    for seed in 0..1000 {
+        let profile = Profile::new(seed, 25, Presentation::Neutral);
+        seen.insert(Expression::of(&profile));
+        aside += usize::from(Gaze::of(&profile) != Gaze::Ahead);
+        let classic = Profile::classic(seed, 25, Presentation::Neutral);
+        assert_eq!(Expression::of(&classic), Expression::ALL[seed as usize % 4]);
+        assert_eq!(Gaze::of(&classic), Gaze::Ahead);
+    }
+    assert_eq!(seen.len(), Expression::ALL.len());
+    assert!((80..220).contains(&aside), "{aside}");
+}
+
+#[test]
+fn presentation_shapes_new_faces() {
+    let generator = FaceGenerator::new();
+    let positions = |profile: Profile| {
+        generator
+            .generate_with(&profile, Expression::Neutral, Gaze::Ahead, Detail::Reduced)
+            .positions
+    };
+    let new = |presentation| positions(Profile::new(5, 25, presentation));
+    assert!(new(Presentation::Masculine) != new(Presentation::Feminine));
+}
+
+#[test]
+fn every_hairstyle_grows_in_every_expression() {
+    let generator = FaceGenerator::new();
+    for style in 0..16 {
+        let profile = Profile::new(40 + style, 45, PRESENTATIONS[style as usize % 3])
+            .with(Feature::HairVisible, 1)
+            .with(Feature::Hair, style);
+        let expression = Expression::ALL[style as usize % Expression::ALL.len()];
+        let face = generator.generate_with(&profile, expression, Gaze::Ahead, Detail::Reduced);
+        assert!(face.hair.vertices.len() > 1000, "style {style}");
+        let finite = |point: &[f32; 3]| point.iter().all(|x| x.is_finite());
+        assert!(face.hair.vertices.iter().all(|v| finite(&v.position)));
     }
 }

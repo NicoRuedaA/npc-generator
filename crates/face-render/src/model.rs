@@ -182,6 +182,8 @@ struct StrandStyle {
     opacity: [f64; 2],
     min_pixels: f64,
     block: u32,
+    /// Close the edges of dense hair; classic faces keep their haze.
+    dither: f64,
 }
 
 /// Static inputs shared by every face.
@@ -219,6 +221,7 @@ impl Loader<'_> {
             (mesh.strand_count > 0).then(|| self.strands(mesh, pigment, style))
         };
         let rigs = &face.eyes.rigs;
+        let varied = face.profile.variation().is_some();
         FaceData {
             head: vertex_buffer(device, &self.head(face)),
             envelope: appearance
@@ -239,6 +242,7 @@ impl Loader<'_> {
                     opacity: [0.9, 0.35],
                     min_pixels: 0.6,
                     block: blocks.envelope,
+                    dither: 0.0,
                 },
             ),
             beard: strands(
@@ -249,6 +253,7 @@ impl Loader<'_> {
                     opacity: [0.66, 0.3],
                     min_pixels: 0.5,
                     block: 0,
+                    dither: if varied { 1.0 } else { 0.0 },
                 },
             ),
             brows: strands(
@@ -256,9 +261,10 @@ impl Loader<'_> {
                 &appearance.brow,
                 StrandStyle {
                     tip_lightening: 0.12,
-                    opacity: [0.7, 0.3],
+                    opacity: if varied { [0.5, 0.25] } else { [0.7, 0.3] },
                     min_pixels: 0.55,
                     block: 0,
+                    dither: if varied { 0.35 } else { 0.0 },
                 },
             ),
             look: self.look(face),
@@ -306,6 +312,7 @@ impl Loader<'_> {
                 &[tips, pigment.grey_fraction, mesh.roughness, mesh.tip_fade],
             )
             .set("uHairCenter", &face_core::HEAD_CENTER)
+            .set("uStrandDither", &[style.dither])
             .set("uStrandOpacity", &style.opacity)
             .set("uStrandMinPixels", &[style.min_pixels])
             .set_int("uAoBase", &[style.block as i32]);
@@ -361,6 +368,19 @@ impl Loader<'_> {
                 &detail.map_or([0.0; 4], |d| [d.age_spots, d.dark_circles, 1.0, 0.0]),
             )
             .set(
+                "uSkinScan",
+                &detail.map_or([1.0, 0.0, 0.0, 0.0], |d| {
+                    let side = if face.profile.seed().is_multiple_of(2) {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let young = 1.0 - (f64::from(face.profile.age()) - 16.0) / 30.0;
+                    let relief = 0.7 + 0.8 * d.pores - 0.25 * young.clamp(0.0, 1.0);
+                    [side, relief * 0.001, 0.75, 1.0]
+                }),
+            )
+            .set(
                 "uFlags",
                 &[
                     flag(appearance.freckles),
@@ -384,6 +404,7 @@ impl Loader<'_> {
             );
 
         let (mut region, mut volume, mut softness, mut tint) = ([0.0; 4], [0.0; 4], 1.0, 0.0);
+        let mut shape = [0.0; 2];
         if let Some(style) = &appearance.hair_style {
             let pattern = match style.pattern {
                 HairPattern::Plain | HairPattern::CenterPart => 0.0,
@@ -394,6 +415,7 @@ impl Loader<'_> {
             };
             region = [style.hairline, style.back, style.fade, style.thickness];
             volume = [style.top, style.texture, pattern, 1.0];
+            shape = style.hairline_personality();
             softness = style.hairline_softness();
             tint = style.scalp_tint();
         }
@@ -407,6 +429,7 @@ impl Loader<'_> {
         });
         look.set("uHairStyle", &region)
             .set("uHairStyle2", &volume)
+            .set("uHairlineShape", &shape)
             .set("uHairlineSoftness", &[softness])
             .set("uHairPart", &[part[0], part[1], part[2], tint]);
 
