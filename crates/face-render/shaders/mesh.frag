@@ -540,12 +540,16 @@ vec3 irisStroma(float u, float angle, float pixelAngle) {
   // Darker limbal ring, softened so it never reads as an outline.
   stroma = mix(stroma, base * 0.32, smoothstep(0.7, 1.0, u + 0.08 * (bundles - 0.5)) * uIrisDetail2.x * 0.8);
   if (uSkinDetail2.z > 0.5) {
-    // Bright threads over a dark ground, and a broad dark rim.
-    float threads = smoothstep(0.42, 0.72, coarse * 0.6 + fine * 0.4);
-    stroma *= mix(0.5, 1.85, threads * 0.5 + smoothstep(0.3, 0.7, bundles) * 0.5);
-    stroma = mix(stroma, fibreColor * 1.25, collarette * 0.4);
-    stroma = mix(vec3(dot(stroma, vec3(0.2126, 0.7152, 0.0722))), stroma, 0.72) * 0.88;
-    stroma *= mix(1.0, 0.3, smoothstep(0.72, 1.0, u + 0.1 * (bundles - 0.5)));
+    // A photographed iris in the color of this one: brightness and warmth
+    // relative to its mean.
+    float level = clamp(log2(max(pixelAngle * 85.0, 1.0)), 0.0, 4.0);
+    float margin = 0.5 * exp2(ceil(level)) / 128.0;
+    vec2 at = vec2(angle / 6.2831853 + uIrisOffset.x / 64.0, (uIrisDetail2.w + clamp(u, margin, 1.0 - margin)) / 4.0);
+    vec2 pattern = (textureLod(uIrises, at, level).rg - 128.0 / 255.0) * 3.2;
+    stroma = mix(vec3(luma), base, 0.6) * 0.82 * exp(clamp(pattern.x, -1.5, 0.9) * 0.65);
+    // Less blue and more amber next to the pupil, on some more than on others.
+    stroma *= exp(vec3(0.5, 0.05, -0.5) * max(pattern.y, -0.1) * mix(0.25, 0.8, uIrisDetail2.y));
+    stroma *= mix(1.0, 0.4, smoothstep(0.76, 1.0, u));
   }
   return mix(stroma, vec3(0.04, 0.026, 0.017), (1.0 - smoothstep(0.0, 0.07, u)) * 0.85);
 }

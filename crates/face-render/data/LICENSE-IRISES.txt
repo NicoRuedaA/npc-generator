@@ -1,0 +1,17 @@
+irises.png derives from four photographs of Wikimedia Commons:
+
+- "Eye I" by Thomas Tolkien, CC BY 2.0
+  https://commons.wikimedia.org/wiki/File:Eye_I.jpg
+- "Структура на око" by Iskra22, CC BY 4.0
+  https://commons.wikimedia.org/wiki/File:Структура_на_око.jpg
+- "Green iris" by Lizapopova143, CC BY 4.0
+  https://commons.wikimedia.org/wiki/File:Green_iris.jpg
+- "Iris" by Cristian Ibarra Santillan, CC BY 2.0
+  https://commons.wikimedia.org/wiki/File:Iris_(49597764638).jpg
+
+https://creativecommons.org/licenses/by/2.0/
+https://creativecommons.org/licenses/by/4.0/
+
+Changes: the ring between pupil and white, unrolled, without its color, light
+and reflections, as a difference from its average; hidden parts are filled
+with other parts of the same iris; see tools/build_irises.py.

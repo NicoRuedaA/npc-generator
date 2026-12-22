@@ -19,7 +19,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uLidContact[16]; // lid/eyeball contact polar angle (rad), 32 azimuths per eye
   vec3 uInnerCanthi[2];
   vec4 uIrisDetail; // pupil fraction, collarette, fibre contrast, crypts
-  vec4 uIrisDetail2; // limbal ring, central tint, scleral vessels, unused
+  vec4 uIrisDetail2; // limbal ring, central tint, scleral vessels, row of the photographed pattern
   vec2 uIrisOffset; // seed-stable pattern offset
   vec3 uLashRoot;
   vec3 uLashTip;

@@ -9,6 +9,8 @@ const RELIEF: &[u8] = include_bytes!("../data/skin-relief.png");
 const TONE: &[u8] = include_bytes!("../data/skin-tone.png");
 /// From MakeHuman (CC0); see `tools/build_skin_ages.py`.
 const AGES: &[u8] = include_bytes!("../data/skin-ages.png");
+/// From photographs (CC BY); see `data/LICENSE-IRISES.txt`.
+const IRISES: &[u8] = include_bytes!("../data/irises.png");
 
 /// Height (one channel) and tone (brightness, redness, shine) of the skin.
 pub struct SkinScan {
@@ -16,6 +18,8 @@ pub struct SkinScan {
     pub tone: TextureView,
     /// Relative color of the face by tone, sex and age.
     pub ages: TextureView,
+    /// Patterns of four irises.
+    pub irises: TextureView,
 }
 
 struct Pixels {
@@ -132,6 +136,11 @@ impl SkinScan {
             ages: Pixels::decode(AGES)
                 .opaque()
                 .upload(device, queue, TextureFormat::Rgba8Unorm),
+            irises: Pixels::decode(IRISES).opaque().upload(
+                device,
+                queue,
+                TextureFormat::Rgba8Unorm,
+            ),
         }
     }
 }

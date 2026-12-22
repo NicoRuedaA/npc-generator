@@ -617,12 +617,27 @@ impl Loader<'_> {
         )
         .set(
             "uIrisDetail2",
-            &[iris.limbal_ring, iris.central_tint, iris.vessels, 0.0],
+            &[
+                iris.limbal_ring,
+                iris.central_tint,
+                iris.vessels,
+                iris_pattern(iris.offset[1], linear(face.appearance.iris)),
+            ],
         )
         .set("uIrisOffset", &iris.offset)
         .set("uLashRoot", &linear(eyes.lash_root))
         .set("uLashTip", &linear(eyes.lash_tip));
         look
+    }
+}
+
+/// Which photographed iris (row of `irises.png`) suits a color: the first
+/// three are light, the last two have the deep openings of dark ones.
+fn iris_pattern(draw: f64, color: [f64; 3]) -> f64 {
+    if luminance(color) > 0.1 {
+        draw % 3.0
+    } else {
+        2.0 + draw % 2.0
     }
 }
 
