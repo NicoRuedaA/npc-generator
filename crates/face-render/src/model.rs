@@ -493,6 +493,10 @@ impl Loader<'_> {
                 }),
             )
             .set(
+                "uSkinMicroAge",
+                &crate::scan::micro_layers(f64::from(face.profile.age())),
+            )
+            .set(
                 "uSkinScan",
                 &detail.map_or([1.0, 0.0, 0.0, 0.0], |d| {
                     let side = if face.profile.seed().is_multiple_of(2) {
@@ -511,7 +515,8 @@ impl Loader<'_> {
                     flag(appearance.freckles),
                     flag(appearance.scar),
                     appearance.age_shading,
-                    0.0,
+                    // How deep the middle of the upper lip dips.
+                    0.25 + 0.5 * f64::from(face.profile.seed() / 2 % 101) / 100.0,
                 ],
             )
             .set(

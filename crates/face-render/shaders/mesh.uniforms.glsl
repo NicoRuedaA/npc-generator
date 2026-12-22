@@ -45,6 +45,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uSkinAge; // picture for light and for dark skin, age (0 to 2), strength
   vec4 uFrame; // color of the glasses, metal
   vec4 uLidCrease; // height (m), depth, inner height, hood
+  vec4 uSkinMicroAge; // two layers of the finest relief, share of the second, gain
   vec4 uSkinScan; // side (1 or -1: mirrored), relief, tone, shine
   vec3 uRegionAnchors[8]; // template space: nose tip, alae R/L, lower lids R/L, mouth, chin, brow center
   vec2 uCollarPlane;
@@ -65,5 +66,5 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec3 uBrowRoot; // brow root colour (linear)
   vec4 uFacialUnderlay; // beard root tint, stubble follicle darkening, brow root tint, unused
   vec2 uTake; // rounding of the coverage (-1: one take), shift of the noise
-  vec4 uFlags; // freckles, scar, ageShading, unused
+  vec4 uFlags; // freckles, scar, ageShading, dip of the upper lip
 };

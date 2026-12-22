@@ -1,7 +1,7 @@
-skin-micro.png derives from four pictures made with an image generator, not
+skin-micro.png derives from twelve pictures made with an image generator, not
 from photographs or scans: Google Gemini, "nano banana 3", enlarged with
 Real-ESRGAN (realesr-general-x4v3, BSD-3-Clause). They show the forehead, the
-cheek, the nose and the lips of a fictional adult of about 40 years.
+cheek, the nose and the lips of fictional adults of about 20, 40 and 70 years.
 
 The terms of the generator say that Google does not claim ownership of the
 content it generates: https://ai.google.dev/gemini-api/terms

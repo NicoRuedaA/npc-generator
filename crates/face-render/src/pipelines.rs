@@ -285,6 +285,11 @@ impl Pipelines {
         };
         let flat = TextureViewDimension::D2;
         let smooth = texture(TextureSampleType::Float { filterable: true }, flat, false);
+        let layered = texture(
+            TextureSampleType::Float { filterable: true },
+            TextureViewDimension::D2Array,
+            false,
+        );
         let plain = texture(TextureSampleType::Float { filterable: false }, flat, false);
         let shadow = texture(TextureSampleType::Depth, flat, false);
         let nearest = BindingType::Sampler(SamplerBindingType::NonFiltering);
@@ -303,7 +308,7 @@ impl Pipelines {
                 true,
                 &[
                     nearest, linear, compare, plain, shadow, plain, shadow, smooth, smooth, smooth,
-                    smooth, linear, smooth, smooth, smooth, linear,
+                    smooth, linear, smooth, smooth, layered, linear,
                 ],
             ),
             shadow: bindings(device, "face shadows", true, &[]),

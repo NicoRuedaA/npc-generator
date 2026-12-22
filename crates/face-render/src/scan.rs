@@ -3,7 +3,7 @@
 //! Derived from "Infinite, 3D Head Scan" by Lee Perry-Smith (CC BY 3.0); see
 //! `data/LICENSE-SCAN.txt` and `tools/build_skin_scan.py`.
 
-use wgpu::{TextureFormat, TextureUsages, TextureView};
+use wgpu::{TextureFormat, TextureUsages, TextureView, TextureViewDimension};
 
 const RELIEF: &[u8] = include_bytes!("../data/skin-relief.png");
 const TONE: &[u8] = include_bytes!("../data/skin-tone.png");
@@ -11,6 +11,7 @@ const TONE: &[u8] = include_bytes!("../data/skin-tone.png");
 const AGES: &[u8] = include_bytes!("../data/skin-ages.png");
 /// From generated pictures; see `data/LICENSE-MICRO.txt`.
 const MICRO: &[u8] = include_bytes!("../data/skin-micro.png");
+const MICRO_AGES: [f64; 3] = [20.0, 40.0, 70.0];
 /// From photographs (CC BY); see `data/LICENSE-IRISES.txt`.
 const IRISES: &[u8] = include_bytes!("../data/irises.png");
 
@@ -20,10 +21,24 @@ pub struct SkinScan {
     pub tone: TextureView,
     /// Relative color of the face by tone, sex and age.
     pub ages: TextureView,
-    /// Pores of forehead, cheek and nose, and lines of the lips.
+    /// Pores of forehead, cheek and nose, and lines of the lips, a layer for
+    /// each of [`MICRO_AGES`].
     pub micro: TextureView,
     /// Patterns of four irises.
     pub irises: TextureView,
+}
+
+/// The two layers of `micro` next to an age, the share of the second and the
+/// gain that keeps a mixture as deep as its parts.
+pub fn micro_layers(age: f64) -> [f64; 4] {
+    let [young, middle, old] = MICRO_AGES;
+    let (first, from, to) = if age < middle {
+        (0.0, young, middle)
+    } else {
+        (1.0, middle, old)
+    };
+    let share = ((age - from) / (to - from)).clamp(0.0, 1.0);
+    [first, first + 1.0, share, 1.0 / share.hypot(1.0 - share)]
 }
 
 struct Pixels {
@@ -54,6 +69,17 @@ impl Pixels {
             data: data.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
             ..self
         }
+    }
+
+    /// Squares below each other.
+    fn layers(self) -> Vec<Self> {
+        self.data
+            .chunks_exact(self.side * self.side * self.channels)
+            .map(|data| Self {
+                data: data.to_vec(),
+                ..self
+            })
+            .collect()
     }
 
     /// Half the size, for skin seen from further away.
@@ -87,13 +113,25 @@ impl Pixels {
         queue: &wgpu::Queue,
         format: TextureFormat,
     ) -> TextureView {
-        let levels = self.side.ilog2() + 1;
+        Self::upload_layers(vec![self], device, queue, format, TextureViewDimension::D2)
+    }
+
+    /// All `layers` have the same size.
+    fn upload_layers(
+        layers: Vec<Self>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: TextureFormat,
+        dimension: TextureViewDimension,
+    ) -> TextureView {
+        let side = layers[0].side as u32;
+        let levels = side.ilog2() + 1;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("face skin scan"),
             size: wgpu::Extent3d {
-                width: self.side as u32,
-                height: self.side as u32,
-                depth_or_array_layers: 1,
+                width: side,
+                height: side,
+                depth_or_array_layers: layers.len() as u32,
             },
             mip_level_count: levels,
             sample_count: 1,
@@ -102,31 +140,40 @@ impl Pixels {
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let mut pixels = self;
-        for level in 0..levels {
-            let side = pixels.side as u32;
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    mip_level: level,
-                    ..texture.as_image_copy()
-                },
-                &pixels.data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(side * pixels.channels as u32),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: side,
-                    height: side,
-                    depth_or_array_layers: 1,
-                },
-            );
-            if side > 1 {
-                pixels = pixels.halved();
+        for (layer, mut pixels) in layers.into_iter().enumerate() {
+            for level in 0..levels {
+                let side = pixels.side as u32;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        mip_level: level,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer as u32,
+                        },
+                        ..texture.as_image_copy()
+                    },
+                    &pixels.data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(side * pixels.channels as u32),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width: side,
+                        height: side,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                if side > 1 {
+                    pixels = pixels.halved();
+                }
             }
         }
-        texture.create_view(&Default::default())
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(dimension),
+            ..Default::default()
+        })
     }
 }
 
@@ -140,7 +187,13 @@ impl SkinScan {
             ages: Pixels::decode(AGES)
                 .opaque()
                 .upload(device, queue, TextureFormat::Rgba8Unorm),
-            micro: Pixels::decode(MICRO).upload(device, queue, TextureFormat::Rgba8Unorm),
+            micro: Pixels::upload_layers(
+                Pixels::decode(MICRO).layers(),
+                device,
+                queue,
+                TextureFormat::Rgba8Unorm,
+                TextureViewDimension::D2Array,
+            ),
             irises: Pixels::decode(IRISES).opaque().upload(
                 device,
                 queue,

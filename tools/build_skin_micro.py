@@ -7,7 +7,8 @@ crates/face-render/data/LICENSE-MICRO.txt: the relief is an estimate from
 brightness (pores and creases are darker), not a measurement. Needs numpy,
 scipy and Pillow.
 
-Writes skin-micro.png, 128 is the mean height:
+Writes skin-micro.png, one square below the other for the ages 20, 40 and 70;
+128 is the mean height:
 - red, green, blue: forehead, cheek and nose, 4 cm wide, repeating
 - alpha: lips, LIPS_WIDTH by LIPS_HEIGHT mm around the middle of the mouth
 """
@@ -17,18 +18,26 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import gaussian_filter, zoom
+from scipy.ndimage import gaussian_filter, map_coordinates, zoom
 
 OUTPUT = Path(__file__).resolve().parents[1] / "crates/face-render/data/skin-micro.png"
 SIZE = 512
-WIDTH = 40.0  # mm
 # Must match `lipPlace` in mesh.frag.
 LIPS_WIDTH, LIPS_HEIGHT = 56.0, 28.0
-RANGE = 3.0  # standard deviations
+RANGE = 4.5  # standard deviations at the age of 40; must match `microLevel`
+# Width of a picture in mm; the nose is closer.
+WIDTHS = {"forehead": 40.0, "cheek": 40.0, "nose": 20.0}
+# Files of each age, and where the mouth is: its width and its middle as shares
+# of the picture.
+AGES = [
+    ("20yo_{}.png", "03_nose", 0.84, (0.5, 0.503)),
+    ("*40yo_{}.png", "03_nose_side", 0.79, (0.497, 0.498)),
+    ("70yo_{}.png", "03_nose", 0.83, (0.5, 0.505)),
+]
 
 
-def load(folder, part):
-    (path,) = folder.glob(f"*_{part}.png")
+def load(folder, pattern, part):
+    (path,) = folder.glob(pattern.format(part))
     # The pictures are enlarged from 1024 pixels; there is no more in them.
     image = Image.open(path).convert("RGB").resize((1024, 1024), Image.LANCZOS)
     linear = (np.asarray(image, float) / 255.0) ** 2.2
@@ -43,8 +52,9 @@ def relief(brightness, pixel, broadest):
     height = gaussian_filter(height, 0.04 / pixel)
     # As deep everywhere, so that repeating it does not show.
     deviation = np.sqrt(gaussian_filter(height**2, 2.5 * broadest / pixel))
+    level = np.median(deviation)
     height /= deviation + 0.35 * deviation.mean()
-    return (height - height.mean()) / height.std()
+    return (height - height.mean()) / height.std(), level
 
 
 def repeat(height, size):
@@ -60,44 +70,70 @@ def repeat(height, size):
     return height
 
 
-def patch(folder, part, corner, side, copies=1):
-    brightness = load(folder, part)
+# Long creases that would show again and again: a box (left, top, right,
+# bottom) and how far to the right the skin that covers it is.
+COVERED = {
+    "70yo_02_cheek": [(0.14, 0.66, 0.38, 1.0, 0.42)],
+    "70yo_01_forehead": [(0.32, 0.72, 0.42, 1.0, -0.22), (0.54, 0.72, 0.66, 1.0, 0.2)],
+}
+
+
+def cover(height, boxes):
+    side = height.shape[0]
+    axis = (np.arange(side) + 0.5) / side
+    for left, top, right, bottom, shift in boxes:
+        across = np.clip(np.minimum(axis - left, right - axis) / 0.03, 0.0, 1.0)
+        down = np.clip((axis - top) / 0.03, 0.0, 1.0) * (axis < bottom)
+        weight = down[:, None] * across[None, :]
+        height = height * (1.0 - weight) + np.roll(height, -int(shift * side), axis=1) * weight
+    return height
+
+
+def patch(folder, pattern, part, width):
+    brightness = load(folder, pattern, part)
     pixels = brightness.shape[0]
-    x, y = (int(value * pixels) for value in corner)
-    length = int(side * pixels)
-    height = relief(brightness[y : y + length, x : x + length], WIDTH / pixels, 0.9)
+    height, level = relief(brightness, width / pixels, 0.9)
+    height = cover(height, COVERED.get(pattern.format(part).removesuffix(".png"), []))
+    copies = round(40.0 / width)
     size = SIZE // copies
-    height = zoom(height, size * 1.15 / length, order=1)
-    return np.tile(repeat(height, size), (copies, copies))
+    height = zoom(height, size * 1.15 / pixels, order=1)
+    return np.tile(repeat(height, size), (copies, copies)), level
 
 
-def lips(folder):
-    brightness = load(folder, "lips")
-    # The mouth is from corner to corner 51 mm wide, 0.79 of the picture.
-    scale = 0.79 * brightness.shape[0] / 51.0
-    height = relief(brightness, 1.0 / scale, 1.1)
-    center = (0.497 * brightness.shape[0], 0.498 * brightness.shape[0])
+def lips(folder, pattern, mouth, center):
+    brightness = load(folder, pattern, "04_lips")
+    pixels = brightness.shape[0]
+    # The mouth of the head is 51 mm wide from corner to corner.
+    scale = mouth * pixels / 51.0
+    height, level = relief(brightness, 1.0 / scale, 1.1)
     across = (np.arange(SIZE) + 0.5) / SIZE - 0.5
-    x = center[0] + across * LIPS_WIDTH * scale
-    y = center[1] + across * LIPS_HEIGHT * scale
-    from scipy.ndimage import map_coordinates
-
+    x = center[0] * pixels + across * LIPS_WIDTH * scale
+    y = center[1] * pixels + across * LIPS_HEIGHT * scale
     height = map_coordinates(height, np.meshgrid(y, x, indexing="ij"), order=1, mode="nearest")
     # The line between the lips is drawn by the shader.
     seam = np.abs(across * LIPS_HEIGHT)
-    return height * np.clip((seam - 0.8) / 1.2, 0.0, 1.0)[:, None]
+    return height * np.clip((seam - 0.8) / 1.2, 0.0, 1.0)[:, None], level
 
 
 def main():
     folder = Path(sys.argv[1])
-    channels = [
-        patch(folder, "forehead", (0.0, 0.0), 1.0),
-        patch(folder, "cheek", (0.0, 0.0), 1.0),
-        patch(folder, "nose", (0.03, 0.02), 0.47, copies=2),
-        lips(folder),
+    ages = [
+        [
+            patch(folder, pattern, "01_forehead", WIDTHS["forehead"]),
+            patch(folder, pattern, "02_cheek", WIDTHS["cheek"]),
+            patch(folder, pattern, nose, WIDTHS["nose"]),
+            lips(folder, pattern, mouth, center),
+        ]
+        for pattern, nose, mouth, center in AGES
     ]
-    image = np.stack([np.clip(np.round(128.0 + height / RANGE * 127.0), 0, 255) for height in channels], -1)
-    Image.fromarray(image.astype(np.uint8)).save(OUTPUT, optimize=True)
+    rows = []
+    for zones in ages:
+        # How deep each age is next to the age of 40, as far as shade tells.
+        strengths = [np.clip(zone[1] / middle[1], 0.6, 1.5) for zone, middle in zip(zones, ages[1])]
+        print("relief next to the age of 40:", np.round([z[1] / m[1] for z, m in zip(zones, ages[1])], 2))
+        heights = np.stack([zone[0] * strength for zone, strength in zip(zones, strengths)], -1)
+        rows.append(np.clip(np.round(128.0 + heights / RANGE * 127.0), 0, 255).astype(np.uint8))
+    Image.fromarray(np.concatenate(rows)).save(OUTPUT, optimize=True)
 
 
 main()

@@ -376,9 +376,11 @@ vec3 scanPlace() {
 }
 // Fine relief of the skin, -1..1: shares of forehead, cheek and nose, 4 cm a tile.
 const vec2 MICRO_TILES = vec2(13.3, 12.2);
-float microRelief(vec2 at, vec2 dx, vec2 dy, vec3 shares) {
-  return dot(textureGrad(uSkinMicro, at, dx, dy).rgb - 128.0 / 255.0, shares) * 2.0;
+vec4 microLevel(vec2 at, vec2 dx, vec2 dy) {
+  vec4 level = mix(textureGrad(uSkinMicro, vec3(at, uSkinMicroAge.x), dx, dy), textureGrad(uSkinMicro, vec3(at, uSkinMicroAge.y), dx, dy), uSkinMicroAge.z);
+  return (level - 128.0 / 255.0) * 3.0 * uSkinMicroAge.w;
 }
+float microRelief(vec2 at, vec2 dx, vec2 dy, vec3 shares) { return dot(microLevel(at, dx, dy).rgb, shares); }
 // Place in the relief of the lips; must match `tools/build_skin_micro.py`.
 vec2 lipPlace(vec3 p) { return vec2(p.x / 0.056, (0.2322 - p.y) / 0.028) + 0.5; }
 // Relative color of a face in the 18 pictures of `tSkinAges`, 5 in a row.
@@ -426,6 +428,12 @@ float nostrilMask() {
   float along = dot(d.xz, LONG);
   float across = dot(d.xz, vec2(LONG.y, -LONG.x));
   return 1.0 - smoothstep(0.55, 1.2, length(vec3(along / 0.0072, across / 0.0036, d.y / 0.0052)));
+}
+// The border of the upper lip dips in the middle between two peaks.
+float lipBow() {
+  float across = abs(vTemplate.x);
+  float dip = exp(-pow(across / 0.0036, 2.0)), peak = exp(-pow((across - 0.0068) / 0.0036, 2.0));
+  return uFlags.w * (0.2 * peak - 0.32 * dip) * smoothstep(0.2345, 0.2375, vTemplate.y) * smoothstep(0.02, 0.2, vA.x);
 }
 // Shade where the lips meet, 0..1 (template space).
 float lipSeam() {
@@ -731,9 +739,9 @@ void main() {
       if (vA.x > 0.01) {
         vec2 at = lipPlace(vTemplate), atX = lipPlace(vTemplate + dFdx(vTemplate)) - at, atY = lipPlace(vTemplate + dFdy(vTemplate)) - at;
         float share = lip * (1.0 - vA.y);
-        lipLine = (textureGrad(uSkinMicro, at, atX, atY).a - 128.0 / 255.0) * 2.0 * share;
-        dx += ((textureGrad(uSkinMicro, at + atX, atX, atY).a - 128.0 / 255.0) * 2.0 * share - lipLine) * 0.0007;
-        dy += ((textureGrad(uSkinMicro, at + atY, atX, atY).a - 128.0 / 255.0) * 2.0 * share - lipLine) * 0.0007;
+        lipLine = microLevel(at, atX, atY).a * share;
+        dx += (microLevel(at + atX, atX, atY).a * share - lipLine) * 0.0007;
+        dy += (microLevel(at + atY, atX, atY).a * share - lipLine) * 0.0007;
       }
       lipCreases = clamp(lipLine, -0.9, 0.4);
       vec3 tone = (textureGrad(uSkinTone, scan.xy, scanX, scanY).rgb - 128.0 / 255.0) * 2.0 * scan.z;
@@ -769,7 +777,7 @@ void main() {
       albedo *= mix(vec3(1.0), ageTone(scan.xy, scanX, scanY), scanned);
       // Pores collect shade and pigment.
       albedo *= 1.0 + vec3(0.7, 1.0, 1.0) * clamp((scanBase - 128.0 / 255.0) * 2.0, -0.6, 0.3) * 0.3 * scan.z * uSkinScan.z;
-      albedo *= 1.0 + vec3(0.16, 0.24, 0.26) * clamp(micro, -0.9, 0.3);
+      albedo *= 1.0 + vec3(0.16, 0.24, 0.26) * mix(1.0, 0.4, uSkinMicroAge.x * uSkinMicroAge.z) * clamp(micro, -0.9, 0.3);
       roughness -= tone.b * 0.22 * uSkinScan.w;
       // Uneven pigment and dark pores up close.
       float speckle = (noise3(p * 760.0 + 2.0) - 0.5) * (1.0 - smoothstep(0.0006, 0.0016, footprint));
@@ -839,7 +847,7 @@ void main() {
     albedo = mix(albedo, albedo * 0.42 + uLashRoot * 0.3, clamp(vEyeMask.x, 0.0, 1.0) * 0.6);
     // Real lips end in a line, not in a blur.
     float vermilion = smoothstep(0.15, 0.85, vA.x);
-    if (uSkinDetail2.z > 0.5) vermilion = smoothstep(0.26, 0.66, vA.x + 0.04 * (noise3(vTemplate * 900.0) - 0.5));
+    if (uSkinDetail2.z > 0.5) vermilion = smoothstep(0.26, 0.66, vA.x + 0.04 * (noise3(vTemplate * 900.0) - 0.5) + lipBow());
     albedo = mix(albedo, uLip, vermilion);
     roughness = mix(roughness, 0.44, vA.x);
     albedo = mix(albedo, vec3(0.28, 0.07, 0.07), vA.y);
