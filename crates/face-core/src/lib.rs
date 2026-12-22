@@ -1,0 +1,32 @@
+//! Deterministic player face generation, independent of any engine or renderer.
+//!
+//! Ported from the JavaScript `face-generator` project (GPL-2.0-only).
+
+mod appearance;
+mod code;
+mod eyes;
+mod face;
+mod facial_hair;
+mod feature;
+mod hair;
+mod math;
+mod mesh;
+mod model;
+mod outfit;
+mod profile;
+mod random;
+
+pub use appearance::{Appearance, HairPattern, HairStyle, Pigment, SkinRegions};
+pub use code::{CodeError, STYLE};
+pub use eyes::{CONTACT_SAMPLES, EyeRig, Eyes, IrisDetail, Sphere};
+pub use face::{
+    FIELD_COUNT, Face, FaceGenerator, HeadParts, HeadTopology, NEIGHBORS, Underlay, bust_neighbors,
+};
+pub use feature::Feature;
+pub use hair::{HEAD_CENTER, Part, Parting};
+pub use math::srgb_to_linear;
+pub use mesh::{Detail, Mesh, REDUCED_FRACTION, StrandMesh, StrandVertex};
+pub use model::{Expression, Identity};
+pub use outfit::{BUST_SEGMENTS, Bust, Glasses};
+pub use profile::{Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb};
+pub use random::{Randomizer, hash_seed};

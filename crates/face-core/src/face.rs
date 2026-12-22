@@ -1,0 +1,570 @@
+//! Assembles every visible part of a player.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use crate::appearance::{Appearance, SkinRegions};
+use crate::eyes::{EyeTopology, EyeballVertices, Eyes};
+use crate::facial_hair::{FacialFields, FacialHair, Skin, beard_underlay, brow_underlay};
+use crate::hair::{self, Part, Scalp, ScalpFields};
+use crate::math::{Vec3, dot, length, normalize_or, scale, sub, wide};
+use crate::mesh::{Detail, Mesh, StrandMesh};
+use crate::model::{Model, smooth_normals};
+use crate::outfit::{BUST_SEGMENTS, Bun, Bust, Glasses};
+use crate::{Expression, Profile};
+
+/// Neighbors averaged per vertex when smoothing ambient occlusion.
+pub const NEIGHBORS: usize = 8;
+/// Appearance fields stored per head vertex.
+pub const FIELD_COUNT: usize = 20;
+
+/// Index ranges of the head parts.
+#[derive(Clone, Debug)]
+pub struct HeadParts {
+    pub skin: Range<u32>,
+    pub eyes: Range<u32>,
+    pub teeth: Range<u32>,
+    pub tongue: Range<u32>,
+    pub cornea: Range<u32>,
+    /// Scalp triangles of the solid hair envelope.
+    pub envelope: Range<u32>,
+}
+
+/// Everything about the head mesh that is the same for every player.
+#[derive(Clone, Debug)]
+pub struct HeadTopology {
+    pub vertex_count: usize,
+    pub uvs: Vec<[f32; 2]>,
+    /// Vertices of the average head.
+    pub template: Vec<[f32; 3]>,
+    /// Encoded appearance fields; see [`Self::field_ranges`].
+    pub fields: Vec<[u8; FIELD_COUNT]>,
+    /// Decoded value of 0 and 255 per field.
+    pub field_ranges: [(f64, f64); FIELD_COUNT],
+    /// Lash-line darkening and wet lid margin.
+    pub eye_masks: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    pub parts: HeadParts,
+    /// Vertices joined by an edge, seams included; -1 where there are fewer.
+    pub neighbors: Vec<[i32; NEIGHBORS]>,
+    /// Nose tip, alae, lower lids, mouth, chin and brow centers of the average head.
+    pub region_anchors: [[f64; 3]; 8],
+}
+
+/// Roots of the hair painted on the skin.
+#[derive(Clone, Copy, Debug)]
+pub struct Underlay {
+    pub beard_tint: f64,
+    pub beard_follicles: f64,
+    pub brow_tint: f64,
+}
+
+/// Geometry and colors of one player, ready to draw.
+#[derive(Clone, Debug)]
+pub struct Face {
+    pub profile: Profile,
+    pub expression: Expression,
+    pub appearance: Appearance,
+    pub skin_regions: SkinRegions,
+    pub landmarks: Vec<[f64; 3]>,
+    /// Head vertices, in [`HeadTopology`] order.
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    /// Crease depth (0..1) and curvature (1/mm).
+    pub surface: Vec<[f32; 2]>,
+    /// Beard and eyebrow root density.
+    pub facial_density: Vec<[f32; 2]>,
+    pub underlay: Underlay,
+    /// Solid hair envelope: head vertices pushed out to the hair surface.
+    pub envelope_positions: Vec<[f32; 3]>,
+    pub envelope_normals: Vec<[f32; 3]>,
+    pub hair: StrandMesh,
+    pub part: Option<Part>,
+    pub beard: StrandMesh,
+    pub brows: StrandMesh,
+    pub bust: Bust,
+    pub bun: Option<Mesh>,
+    pub glasses: Option<Glasses>,
+    pub eyes: Eyes,
+}
+
+/// Generates faces. Building one takes a moment, so share it.
+pub struct FaceGenerator {
+    model: Model,
+    topology: HeadTopology,
+    /// Triangles over model vertices: the whole head and its skin.
+    all: Vec<[u32; 3]>,
+    skin: Vec<[u32; 3]>,
+    is_skin: Vec<bool>,
+    scalp_height: Vec<f32>,
+    scalp_front: Vec<f32>,
+    neck: Vec<usize>,
+    bun_anchor: usize,
+    /// First render vertex of each model vertex.
+    representative: Vec<u32>,
+    eyes: EyeTopology,
+    scalp: Scalp,
+    facial_hair: FacialHair,
+}
+
+impl Default for FaceGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn triangles(indices: &[u32]) -> &[[u32; 3]] {
+    indices.as_chunks::<3>().0
+}
+
+impl FaceGenerator {
+    pub fn new() -> Self {
+        let model = Model::load();
+        let head = &model.head;
+        let count = head.positions.len();
+        let sources = &head.sources;
+        let part = |name: &str| {
+            let part = head.parts.iter().find(|part| part.name == name);
+            triangles(&part.expect("head part").indices)
+        };
+        let decode = |name: &str| -> Vec<f32> {
+            sources
+                .iter()
+                .map(|&source| model.field(name, source as usize) as f32)
+                .collect()
+        };
+        let to_sources = |list: &[[u32; 3]]| -> Vec<[u32; 3]> {
+            list.iter()
+                .map(|t| t.map(|vertex| sources[vertex as usize]))
+                .collect()
+        };
+        let [scalp_height, scalp_front] = ["scalpHeight", "scalpFront"].map(decode);
+        let [ear, eye_socket, mouth_sock, lip] =
+            ["ear", "eyeSocket", "mouthSock", "lip"].map(decode);
+        let glass = decode("cornea");
+
+        let skin = part("skin");
+        let (cornea, eyeballs): (Vec<[u32; 3]>, Vec<_>) = ["left_eye", "right_eye"]
+            .into_iter()
+            .flat_map(part)
+            .partition(|triangle| triangle.iter().all(|&vertex| glass[vertex as usize] >= 0.5));
+        let envelope = skin.iter().copied().filter(|triangle| {
+            triangle.iter().map(|&vertex| vertex as usize).all(|v| {
+                scalp_height[v] > -62.0
+                    && ear[v] < 0.5
+                    && eye_socket[v] < 0.5
+                    && mouth_sock[v] < 0.5
+            })
+        });
+        let mut indices: Vec<[u32; 3]> = Vec::new();
+        let mut range = |list: Vec<[u32; 3]>| {
+            let start = indices.len() as u32 * 3;
+            indices.extend(list);
+            start..indices.len() as u32 * 3
+        };
+        let parts = HeadParts {
+            skin: range(skin.to_vec()),
+            eyes: range(eyeballs),
+            teeth: range([part("upper_teeth_and_gums"), part("lower_teeth_and_gums")].concat()),
+            tongue: range(part("tongue").to_vec()),
+            cornea: range(cornea.clone()),
+            envelope: range(envelope.collect()),
+        };
+
+        let mut representative = vec![0u32; model.vertex_count];
+        for (vertex, &source) in sources.iter().enumerate().rev() {
+            representative[source as usize] = vertex as u32;
+        }
+        let all: Vec<[u32; 3]> = head
+            .parts
+            .iter()
+            .flat_map(|part| to_sources(triangles(&part.indices)))
+            .collect();
+        let source_skin = to_sources(skin);
+        let mut is_skin = vec![false; count];
+        for &vertex in skin.as_flattened() {
+            is_skin[vertex as usize] = true;
+        }
+        let template: Vec<Vec3> = model.template.iter().map(|&point| wide(point)).collect();
+        let landmarks = model.landmarks(&template);
+        let average = |list: &[usize]| {
+            let sum = |axis: usize| list.iter().map(|&k| landmarks[k][axis]).sum::<f64>();
+            [0, 1, 2].map(|axis| sum(axis) / list.len() as f64)
+        };
+        let region_anchors: [&[usize]; 8] = [
+            &[30],
+            &[31],
+            &[35],
+            &[40, 41],
+            &[46, 47],
+            &[48, 54],
+            &[8],
+            &[21, 22],
+        ];
+
+        let balls = ["right_eye", "left_eye"].map(|name| {
+            let (mut interior, mut cornea) = (BTreeSet::new(), BTreeSet::new());
+            for &vertex in part(name).as_flattened() {
+                let vertex = vertex as usize;
+                let set = if glass[vertex] >= 0.5 {
+                    &mut cornea
+                } else {
+                    &mut interior
+                };
+                set.insert(sources[vertex] as usize);
+            }
+            EyeballVertices { interior, cornea }
+        });
+        let eyes = EyeTopology::build(&model, &source_skin, balls);
+        let eye_masks = eyes.surface_masks(&model);
+        let scalp = Scalp::build(
+            &head.positions,
+            skin,
+            &cornea,
+            &ScalpFields {
+                scalp: &scalp_height,
+                front: &scalp_front,
+                ear: &ear,
+                eye_socket: &eye_socket,
+                mouth_sock: &mouth_sock,
+                lip: &lip,
+            },
+            model.anchors.forehead_top,
+            model.anchors.ear_top,
+        );
+        let fields = FacialFields {
+            brow_t: decode("browT"),
+            brow_d: decode("browD"),
+            beard_upper: decode("beardUpper"),
+            beard_lower: decode("beardLower"),
+            mouth_dx: decode("mouthDX"),
+            mouth_dy: decode("mouthDY"),
+            scalp_front: scalp_front.clone(),
+            lip,
+            mouth_sock,
+            ear,
+            eye_socket,
+        };
+        let facial_hair = FacialHair::build(&head.positions, sources, skin, fields, &landmarks);
+        let topology = HeadTopology {
+            vertex_count: count,
+            uvs: head.uvs.clone(),
+            template: head.positions.clone(),
+            fields: sources
+                .iter()
+                .map(|&source| {
+                    std::array::from_fn(|k| {
+                        model.field_data[k * model.vertex_count + source as usize]
+                    })
+                })
+                .collect(),
+            field_ranges: std::array::from_fn(|k| (model.fields[k].min, model.fields[k].max)),
+            eye_masks: sources
+                .iter()
+                .map(|&source| eye_masks[source as usize])
+                .collect(),
+            indices: indices.into_flattened(),
+            parts,
+            neighbors: neighbors(&all, sources, &representative),
+            region_anchors: region_anchors.map(average),
+        };
+        Self {
+            neck: neck_loop(&source_skin, &template),
+            bun_anchor: bun_anchor(&model, &source_skin, &template),
+            topology,
+            all,
+            skin: source_skin,
+            is_skin,
+            scalp_height,
+            scalp_front,
+            representative,
+            eyes,
+            scalp,
+            facial_hair,
+            model,
+        }
+    }
+
+    pub fn topology(&self) -> &HeadTopology {
+        &self.topology
+    }
+
+    /// The face of a player with its default expression.
+    pub fn generate(&self, profile: &Profile, detail: Detail) -> Face {
+        self.generate_with(profile, Expression::of(profile), detail)
+    }
+
+    pub fn generate_with(&self, profile: &Profile, expression: Expression, detail: Detail) -> Face {
+        let appearance = Appearance::of(profile);
+        let sources = &self.model.head.sources;
+        let points: Vec<Vec3> = self
+            .model
+            .positions(profile, expression)
+            .into_iter()
+            .map(|point| wide(crate::math::narrow(point)))
+            .collect();
+        let point_normals = smooth_normals(&points, &self.all);
+        let terms = surface_terms(&points, &point_normals, &self.all);
+        let landmarks = self.model.landmarks(&points);
+        let positions: Vec<[f32; 3]> = sources
+            .iter()
+            .map(|&s| crate::math::narrow(points[s as usize]))
+            .collect();
+        let normals: Vec<[f32; 3]> = sources.iter().map(|&s| point_normals[s as usize]).collect();
+
+        let (envelope_positions, envelope_normals) =
+            self.envelope(&appearance, &points, &positions, &normals);
+        let bust = Bust::fit(&self.neck, &points, &self.skin);
+        let skin = Skin {
+            positions: &positions,
+            normals: &normals,
+            seed: profile.seed(),
+            detail,
+        };
+        let brows = self.facial_hair.brows(&appearance.brow_style, &skin);
+        let beard = self.facial_hair.beard(appearance.beard_style, &skin, &bust);
+        let bun = appearance
+            .hair_style
+            .filter(|style| style.has_bun())
+            .map(|_| {
+                let normal = wide(point_normals[self.bun_anchor]);
+                let normal = normalize_or(normal, normal);
+                Bun::seat(
+                    points[self.bun_anchor],
+                    normal,
+                    self.representative[self.bun_anchor],
+                )
+            });
+        let head = hair::Head {
+            positions: &positions,
+            normals: &normals,
+            bust: &bust,
+            bun,
+            brow_top: landmarks[17..27]
+                .iter()
+                .map(|p| p[1])
+                .fold(f64::NEG_INFINITY, f64::max),
+        };
+        let (hair, part) = match &appearance.hair_style {
+            Some(style) => {
+                let (hair, part) = hair::grow(&self.scalp, style, &head, profile.seed(), detail);
+                (hair, Some(part))
+            }
+            None => (StrandMesh::default(), None),
+        };
+        let [beard_tint, beard_follicles] = beard_underlay(appearance.beard_style);
+        Face {
+            expression,
+            skin_regions: SkinRegions::of(profile),
+            surface: sources
+                .iter()
+                .map(|&source| terms[source as usize])
+                .collect(),
+            facial_density: self.facial_hair.underlay(&appearance, positions.len()),
+            underlay: Underlay {
+                beard_tint,
+                beard_follicles,
+                brow_tint: brow_underlay(&appearance.brow_style),
+            },
+            glasses: appearance
+                .glasses
+                .then(|| Glasses::fit(&self.model, &points, &landmarks)),
+            eyes: Eyes::fit(
+                &self.eyes,
+                profile,
+                &points,
+                &point_normals,
+                &self.representative,
+            ),
+            profile: *profile,
+            bun: bun.map(|bun| bun.core()),
+            appearance,
+            landmarks,
+            positions,
+            normals,
+            envelope_positions,
+            envelope_normals,
+            hair,
+            part,
+            beard,
+            brows,
+            bust,
+        }
+    }
+
+    fn envelope(
+        &self,
+        appearance: &Appearance,
+        points: &[Vec3],
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+    ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+        let mut raised = positions.to_vec();
+        if let Some(style) = &appearance.hair_style {
+            for vertex in (0..raised.len()).filter(|&vertex| self.is_skin[vertex]) {
+                let thickness = style.envelope_mm(
+                    self.scalp_height[vertex].into(),
+                    self.scalp_front[vertex].into(),
+                    wide(positions[vertex]),
+                ) / 1000.0;
+                if thickness > 0.0 {
+                    for axis in 0..3 {
+                        let offset = f64::from(normals[vertex][axis]) * thickness;
+                        raised[vertex][axis] = (f64::from(raised[vertex][axis]) + offset) as f32;
+                    }
+                }
+            }
+        }
+        // Vertices duplicated along texture seams share one normal.
+        let sources = &self.model.head.sources;
+        let mut welded = points.to_vec();
+        for (&source, &point) in sources.iter().zip(&raised) {
+            welded[source as usize] = wide(point);
+        }
+        let welded = smooth_normals(&welded, &self.skin);
+        (
+            raised,
+            sources
+                .iter()
+                .map(|&source| welded[source as usize])
+                .collect(),
+        )
+    }
+}
+
+/// Ring neighbors of the jersey, for smoothing ambient occlusion.
+pub fn bust_neighbors(vertex_count: usize) -> Vec<[i32; NEIGHBORS]> {
+    let count = vertex_count as i32;
+    let segments = BUST_SEGMENTS as i32;
+    (0..count)
+        .map(|vertex| {
+            let (ring, segment) = (vertex - vertex % segments, vertex % segments);
+            let up = if vertex >= segments {
+                vertex - segments
+            } else {
+                -1
+            };
+            let down = if vertex + segments < count {
+                vertex + segments
+            } else {
+                -1
+            };
+            let next = ring + (segment + 1) % segments;
+            let previous = ring + (segment + segments - 1) % segments;
+            [next, previous, up, down, -1, -1, -1, -1]
+        })
+        .collect()
+}
+
+fn edges(triangles: &[[u32; 3]]) -> impl Iterator<Item = (usize, usize)> {
+    triangles
+        .iter()
+        .flat_map(|&[a, b, c]| [(a, b), (b, c), (c, a)].map(|(a, b)| (a as usize, b as usize)))
+}
+
+fn neighbors(
+    triangles: &[[u32; 3]],
+    sources: &[u32],
+    representative: &[u32],
+) -> Vec<[i32; NEIGHBORS]> {
+    let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); representative.len()];
+    for (a, b) in edges(triangles).filter(|(a, b)| a != b) {
+        for (from, to) in [(a, b), (b, a)] {
+            if !adjacent[from].contains(&to) {
+                adjacent[from].push(to);
+            }
+        }
+    }
+    sources
+        .iter()
+        .map(|&source| {
+            let around = &adjacent[source as usize];
+            std::array::from_fn(|slot| {
+                around
+                    .get(slot)
+                    .map_or(-1, |&other| representative[other] as i32)
+            })
+        })
+        .collect()
+}
+
+/// Ordered open edge of the skin around the neck, over model vertices.
+fn neck_loop(skin: &[[u32; 3]], template: &[Vec3]) -> Vec<usize> {
+    let mut uses: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+    for (a, b) in edges(skin) {
+        *uses.entry((a.min(b), a.max(b))).or_default() += 1;
+    }
+    let mut next: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for ((a, b), _) in uses.into_iter().filter(|&(_, count)| count == 1) {
+        next.entry(a).or_default().push(b);
+        next.entry(b).or_default().push(a);
+    }
+    let lowest = *next
+        .keys()
+        .min_by(|&&a, &&b| template[a][1].total_cmp(&template[b][1]))
+        .expect("the skin is open at the neck");
+    let mut path = vec![lowest];
+    let (mut previous, mut current) = (usize::MAX, lowest);
+    while let Some(&vertex) = next[&current].iter().find(|&&vertex| vertex != previous) {
+        if vertex == lowest || path.len() > next.len() {
+            break;
+        }
+        path.push(vertex);
+        (previous, current) = (current, vertex);
+    }
+    path
+}
+
+fn bun_anchor(model: &Model, skin: &[[u32; 3]], template: &[Vec3]) -> usize {
+    let target = [
+        0.0,
+        model.anchors.ear_top + 0.072,
+        model.anchors.ear_center_z - 0.062,
+    ];
+    let gap = |vertex: usize| length(sub(template[vertex], target));
+    skin.as_flattened()
+        .iter()
+        .map(|&vertex| vertex as usize)
+        .filter(|&v| template[v][0].abs() <= 0.006 && model.field("scalpHeight", v) > 0.0)
+        .min_by(|&a, &b| gap(a).total_cmp(&gap(b)))
+        .expect("the scalp covers the back of the head")
+}
+
+/// Crease depth (0..1) and smoothed curvature (1/mm) per model vertex.
+fn surface_terms(points: &[Vec3], normals: &[[f32; 3]], triangles: &[[u32; 3]]) -> Vec<[f32; 2]> {
+    let mut cavity = vec![0.0; points.len()];
+    let mut curvature = vec![0.0; points.len()];
+    let mut weights = vec![0.0f64; points.len()];
+    for (a, b) in edges(triangles) {
+        let edge = sub(points[b], points[a]);
+        let squared = dot(edge, edge);
+        if squared < 1e-18 {
+            continue;
+        }
+        let size = squared.sqrt();
+        for (vertex, edge) in [(a, edge), (b, scale(edge, -1.0))] {
+            let along = dot(edge, wide(normals[vertex]));
+            cavity[vertex] += along / size;
+            curvature[vertex] -= 2.0 * along / squared;
+            weights[vertex] += 1.0;
+        }
+    }
+    for (value, weight) in curvature.iter_mut().zip(&weights) {
+        *value /= weight.max(1.0);
+    }
+    let mut smooth = curvature.clone();
+    let mut around = vec![1.0; points.len()];
+    for (a, b) in edges(triangles).filter(|(a, b)| a != b) {
+        for (to, from) in [(a, b), (b, a)] {
+            smooth[to] += curvature[from];
+            around[to] += 1.0;
+        }
+    }
+    (0..points.len())
+        .map(|vertex| {
+            let crease = (cavity[vertex] / weights[vertex].max(1.0) - 0.015) * 3.0;
+            let bend = (smooth[vertex] / around[vertex]).abs() / 1000.0;
+            [crease.clamp(0.0, 1.0) as f32, bend.min(1.0) as f32]
+        })
+        .collect()
+}

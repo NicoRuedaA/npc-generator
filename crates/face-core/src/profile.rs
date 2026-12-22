@@ -1,0 +1,284 @@
+use crate::feature::{Domain, Feature};
+use crate::random::{Randomizer, hash_seed};
+
+pub const MIN_AGE: u8 = 16;
+pub const MAX_AGE: u8 = 60;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Presentation {
+    Masculine,
+    Feminine,
+    #[default]
+    Neutral,
+}
+
+impl Presentation {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Masculine => "masculine",
+            Self::Feminine => "feminine",
+            Self::Neutral => "neutral",
+        }
+    }
+}
+
+/// 8-bit sRGB color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rgb(pub u32);
+
+impl Rgb {
+    pub const fn channels(self) -> [u8; 3] {
+        [(self.0 >> 16) as u8, (self.0 >> 8) as u8, self.0 as u8]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Kit {
+    pub primary: Rgb,
+    pub secondary: Rgb,
+}
+
+const KITS: [(u32, u32); 8] = [
+    (0xb91c1c, 0xf8fafc),
+    (0x1d4ed8, 0xfacc15),
+    (0x166534, 0xf8fafc),
+    (0x7e22ce, 0xf8fafc),
+    (0x111827, 0xf97316),
+    (0xf8fafc, 0x111827),
+    (0x0f766e, 0xfacc15),
+    (0xbe123c, 0x0f172a),
+];
+
+/// Complete, always-canonical description of one player's face.
+///
+/// Every constructor and edit re-applies the compatibility rules, so equal
+/// faces always compare equal and produce the same code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Profile {
+    pub(crate) seed: u32,
+    pub(crate) identity: u32,
+    pub(crate) appearance: u32,
+    pub(crate) age: u8,
+    pub(crate) presentation: Presentation,
+    pub(crate) kit: Kit,
+}
+
+impl Profile {
+    /// Generate a face. Ages outside 16..=60 are clamped.
+    pub fn new(seed: u32, age: u8, presentation: Presentation) -> Self {
+        let age = age.clamp(MIN_AGE, MAX_AGE);
+        let kit = Randomizer::for_feature(seed, "profile", "kit").below(KITS.len() as u32);
+        let (primary, secondary) = KITS[kit as usize];
+        Self {
+            seed,
+            identity: random_identity(seed),
+            appearance: random_appearance(seed, age, presentation),
+            age,
+            presentation,
+            kit: Kit {
+                primary: Rgb(primary),
+                secondary: Rgb(secondary),
+            },
+        }
+        .canonical()
+    }
+
+    /// Generate a face from any text, such as a player's name.
+    pub fn from_text(seed: &str, age: u8, presentation: Presentation) -> Self {
+        Self::new(hash_seed(seed), age, presentation)
+    }
+
+    pub fn seed(&self) -> u32 {
+        self.seed
+    }
+
+    pub fn age(&self) -> u8 {
+        self.age
+    }
+
+    pub fn presentation(&self) -> Presentation {
+        self.presentation
+    }
+
+    pub fn kit(&self) -> Kit {
+        self.kit
+    }
+
+    /// Permanent traits, packed.
+    pub fn identity_bits(&self) -> u32 {
+        self.identity
+    }
+
+    /// Styling and marks, packed.
+    pub fn appearance_bits(&self) -> u32 {
+        self.appearance
+    }
+
+    pub fn get(&self, feature: Feature) -> u32 {
+        feature.read(match feature.spec().domain {
+            Domain::Identity => self.identity,
+            Domain::Appearance => self.appearance,
+        })
+    }
+
+    /// Stable logical asset id of the selected value.
+    pub fn asset(&self, feature: Feature) -> &'static str {
+        feature.assets()[self.get(feature) as usize]
+    }
+
+    /// Whether the feature has any effect on this face.
+    pub fn is_active(&self, feature: Feature) -> bool {
+        let hair = self.get(Feature::HairVisible) == 1;
+        match feature {
+            Feature::Hair => hair,
+            // A bald player's beard still needs a color.
+            Feature::HairColor => hair || self.get(Feature::Beard) != 0,
+            _ => true,
+        }
+    }
+
+    /// Select a value, clamped to the last valid one.
+    #[must_use]
+    pub fn with(mut self, feature: Feature, value: u32) -> Self {
+        self.write(feature, value);
+        self.canonical()
+    }
+
+    /// Step through a feature's values, wrapping at both ends.
+    #[must_use]
+    pub fn cycled(self, feature: Feature, delta: i32) -> Self {
+        let value = i64::from(self.get(feature)) + i64::from(delta);
+        self.with(feature, value.rem_euclid(i64::from(feature.count())) as u32)
+    }
+
+    /// Change age only; ages outside 16..=60 are clamped.
+    #[must_use]
+    pub fn with_age(mut self, age: u8) -> Self {
+        self.age = age;
+        self.canonical()
+    }
+
+    /// Change presentation and regenerate the styling to match.
+    #[must_use]
+    pub fn with_presentation(mut self, presentation: Presentation) -> Self {
+        self.presentation = presentation;
+        self.appearance = random_appearance(self.seed, self.age, presentation);
+        self.canonical()
+    }
+
+    #[must_use]
+    pub fn with_kit(mut self, kit: Kit) -> Self {
+        self.kit = kit;
+        self
+    }
+
+    fn write(&mut self, feature: Feature, value: u32) {
+        let word = match feature.spec().domain {
+            Domain::Identity => &mut self.identity,
+            Domain::Appearance => &mut self.appearance,
+        };
+        *word = feature.write(*word, value);
+    }
+
+    pub(crate) fn canonical(mut self) -> Self {
+        self.age = self.age.clamp(MIN_AGE, MAX_AGE);
+        for &feature in Feature::ALL {
+            let raw = self.get(feature);
+            if raw >= feature.count() {
+                self.write(feature, raw * feature.count() / (feature.mask() + 1));
+            }
+        }
+        if self.age < 18 {
+            self.write(Feature::Beard, self.get(Feature::Beard).min(2));
+        }
+        for feature in [Feature::Hair, Feature::HairColor] {
+            if !self.is_active(feature) {
+                self.write(feature, 0);
+            }
+        }
+        self
+    }
+}
+
+pub(crate) fn random_identity(seed: u32) -> u32 {
+    Feature::ALL
+        .iter()
+        .filter(|feature| feature.spec().domain == Domain::Identity)
+        .fold(0, |bits, &feature| {
+            let mut random = Randomizer::for_feature(seed, "identity", feature.key());
+            let mut value = random.below(feature.count());
+            if feature == Feature::Freckles {
+                // Second draw from the same stream: part of the frozen sequence.
+                value = random.chance(0.24).into();
+            }
+            feature.write(bits, value)
+        })
+}
+
+pub(crate) fn random_appearance(seed: u32, age: u8, presentation: Presentation) -> u32 {
+    use Presentation::{Feminine, Masculine, Neutral};
+
+    let age = age.clamp(MIN_AGE, MAX_AGE);
+    let stream = |feature: Feature| Randomizer::for_feature(seed, "appearance", feature.key());
+    let namespace = format!("appearance:{}", presentation.key());
+
+    let visible = stream(Feature::HairVisible).chance(if age > 42 { 0.78 } else { 0.96 });
+
+    let mut random = Randomizer::for_feature(seed, &namespace, Feature::Hair.key());
+    let mut hair = random.below(Feature::Hair.count());
+    if presentation == Feminine {
+        hair = random.weighted(&[
+            (0, 0.04),
+            (2, 0.07),
+            (3, 0.1),
+            (4, 0.08),
+            (6, 0.12),
+            (7, 0.2),
+            (8, 0.12),
+            (10, 0.13),
+            (11, 0.14),
+        ]);
+    }
+
+    let youth = age < 19;
+    let stage = if youth { "youth" } else { "adult" };
+    let beard_weights: &[(u32, f64)] = match presentation {
+        Feminine => &[(0, 0.995), (1, 0.005)],
+        Masculine if youth => &[(0, 0.88), (1, 0.1), (2, 0.02)],
+        Masculine => &[
+            (0, 0.34),
+            (1, 0.22),
+            (2, 0.15),
+            (3, 0.12),
+            (4, 0.1),
+            (5, 0.07),
+        ],
+        Neutral => &[
+            (0, 0.68),
+            (1, 0.14),
+            (2, 0.08),
+            (3, 0.05),
+            (4, 0.03),
+            (5, 0.02),
+        ],
+    };
+    let beard =
+        Randomizer::for_feature(seed, &format!("{namespace}:{stage}"), Feature::Beard.key())
+            .weighted(beard_weights);
+
+    let hair_color = stream(Feature::HairColor).below(Feature::HairColor.count());
+    let glasses_chance = 0.08 + f64::from(age.saturating_sub(25)) * 0.006;
+    let glasses = stream(Feature::Glasses).chance(glasses_chance);
+    let scar = stream(Feature::Scar).chance(0.07);
+
+    [
+        (Feature::HairVisible, visible.into()),
+        (Feature::Hair, if visible { hair } else { 0 }),
+        (Feature::Beard, beard),
+        (Feature::HairColor, hair_color),
+        (Feature::Glasses, glasses.into()),
+        (Feature::Scar, scar.into()),
+    ]
+    .into_iter()
+    .fold(0, |bits, (feature, value)| feature.write(bits, value))
+}

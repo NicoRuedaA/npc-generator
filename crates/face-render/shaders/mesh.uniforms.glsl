@@ -1,0 +1,60 @@
+// Uniforms of both stages; the renderer reads this layout to place values by name.
+layout(std140, set = 0, binding = 0) uniform Uniforms {
+  mat4 uProjection;
+  mat4 uView;
+  vec4 uFieldMin[5];
+  vec4 uFieldMax[5];
+  ivec2 uAo;
+  float uStrandRootFactor;
+  int uStrand;
+  vec3 uCameraPosition;
+  vec2 uViewport;
+  float uStrandMinPixels;
+  vec4 uEyeCenters[2]; // eyeball sphere centre, radius (m)
+  vec4 uEyeAxes[2]; // centre-to-pupil axis (w unused)
+  vec3 uIrisCenters[2]; // pupil centre on the iris plane
+  vec4 uIrisNormals[2]; // iris plane normal (out of the eye), limbus radius (m)
+  vec3 uEyeUps[2]; // azimuth reference, orthogonal to the axis
+  vec4 uCorneas[2]; // corneal dome centre, radius (m)
+  vec4 uLidContact[16]; // lid/eyeball contact polar angle (rad), 32 azimuths per eye
+  vec3 uInnerCanthi[2];
+  vec4 uIrisDetail; // pupil fraction, collarette, fibre contrast, crypts
+  vec4 uIrisDetail2; // limbal ring, central tint, scleral vessels, unused
+  vec2 uIrisOffset; // seed-stable pattern offset
+  vec3 uLashRoot;
+  vec3 uLashTip;
+  vec3 uKeyDirection;
+  vec3 uKeyColor;
+  vec3 uRimDirection;
+  vec3 uRimColor;
+  vec3 uShDiffuse[9]; // irradiance / pi, basis constants folded in
+  vec4 uEnvLobes[5]; // spherical Gaussian axis (view space), sharpness
+  vec3 uEnvLobeColors[5];
+  vec3 uEnvAmbient;
+  mat4 uKeyLightMatrix; // world -> key-light clip space (fixed light volume)
+  vec4 uShadowParams; // enabled, texel size (uv), light size (tan), volume diameter (m)
+  mat4 uRimLightMatrix; // world -> rim-light clip space
+  vec4 uRimShadowParams; // enabled, texel size (uv), unused, volume diameter (m)
+  float uSkinLutCurvature; // curvature (1/mm) at the last LUT row
+  vec4 uSkinRegions; // redness, periorbital, beard shadow, oiliness
+  float uSkinLightness;
+  vec3 uSkinMottleOffset; // per-seed offset of the template-space mottling
+  vec3 uRegionAnchors[8]; // template space: nose tip, alae R/L, lower lids R/L, mouth, chin, brow center
+  vec2 uCollarPlane;
+  vec3 uAgeAnchors[9];
+  int uComponent;
+  vec3 uSkin;
+  vec3 uLip;
+  vec3 uIris;
+  vec3 uHair;
+  vec3 uKitPrimary;
+  vec3 uKitSecondary;
+  vec4 uHairStyle; // hairline, back, fade, thickness
+  vec4 uHairStyle2; // top, texture, pattern(0 plain,1 curly,2 braids,3 bun), visible
+  vec4 uHairPart; // parting type (0 none, 1 side, 2 centre), x at z = 0 (m), dx/dz, painted root density
+  float uHairlineSoftness; // width scale of the painted hairline transition (1 = default)
+  vec3 uBeardRoot; // beard root colour (linear)
+  vec3 uBrowRoot; // brow root colour (linear)
+  vec4 uFacialUnderlay; // beard root tint, stubble follicle darkening, brow root tint, unused
+  vec4 uFlags; // freckles, scar, ageShading, unused
+};

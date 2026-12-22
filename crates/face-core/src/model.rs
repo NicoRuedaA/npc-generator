@@ -1,0 +1,634 @@
+//! The statistical head model: turns a [`Profile`] into head vertices.
+//!
+//! The data derives from Google's GNM Head v3.0 (Apache-2.0, see `data/LICENSE-GNM.txt`).
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::math::{Vec3, narrow, normalize, smoothstep, wide};
+use crate::random::{Randomizer, hash_seed};
+use crate::{Feature, Profile};
+
+const METADATA: &str = include_str!("../data/gnm-player-generator.json");
+const PAYLOAD: &[u8] = include_bytes!("../data/gnm-player-generator.bin");
+const HEAD: &[u8] = include_bytes!("../data/gnm-official-head-render.glb");
+
+/// Standard deviation of the noise around each label's target.
+const TARGET_TAU: f64 = 0.3;
+const TARGET_LIMIT: f64 = 2.0;
+const PRIOR_LIMIT: f64 = 3.0;
+
+type Targets = &'static [(&'static str, f64)];
+
+/// Target z-scores of measured features per label value.
+fn label_targets(feature: Feature, value: u32) -> Targets {
+    let table: &[Targets] = match feature {
+        Feature::Head => &[
+            &[],
+            &[("faceWidth", 1.3), ("jawWidth", 0.6)],
+            &[("faceHeight", 1.3), ("faceWidth", -0.5)],
+            &[("jawWidth", 1.3), ("chinWidth", 1.0)],
+            &[("faceWidth", 0.9), ("faceHeight", -0.9), ("chinWidth", 0.4)],
+            &[("jawWidth", -1.3), ("chinWidth", -1.1), ("faceWidth", 0.4)],
+        ],
+        Feature::Eyes => &[
+            &[("eyeWidth", 0.8), ("eyeOpening", -0.4)],
+            &[("eyeOpening", 1.4), ("eyeWidth", -0.3)],
+            &[("eyeDepth", 1.4)],
+            &[("eyeOpening", -1.4)],
+            &[("canthalTilt", 1.4)],
+            &[("canthalTilt", -1.4)],
+        ],
+        Feature::Nose => &[
+            &[],
+            &[("noseWidth", 1.4)],
+            &[("noseWidth", -1.4)],
+            &[("noseLength", -1.4)],
+            &[("noseLength", 1.4)],
+            &[("bridgeHeight", 1.3), ("noseProjection", 0.8)],
+            &[("noseWidth", 0.7), ("noseProjection", 0.3)],
+            &[("bridgeHeight", -1.4), ("noseProjection", -0.6)],
+        ],
+        Feature::Mouth => &[
+            &[],
+            &[("mouthWidth", 1.4)],
+            &[("mouthWidth", -1.4)],
+            &[("lipThickness", 1.4)],
+            &[("lipThickness", -1.4)],
+            &[("mouthCornerLift", 1.4)],
+            &[("mouthCornerLift", -1.4)],
+        ],
+        Feature::EarShape => &[
+            &[],
+            &[("earHeight", -1.4)],
+            &[("earHeight", 1.4)],
+            &[("earProjection", 1.6)],
+        ],
+        Feature::Jaw => &[
+            &[("jawWidth", -1.6)],
+            &[("jawWidth", -0.8)],
+            &[],
+            &[("jawWidth", 0.8)],
+            &[("jawWidth", 1.6)],
+            &[("chinWidth", 0.9), ("jawWidth", 0.4)],
+        ],
+        Feature::FaceProportion => &[
+            &[("faceHeight", -1.4)],
+            &[("faceHeight", -0.7)],
+            &[],
+            &[("faceHeight", 0.7)],
+            &[("faceHeight", 1.4)],
+            &[("foreheadHeight", 1.5)],
+        ],
+        _ => &[],
+    };
+    table.get(value as usize).copied().unwrap_or(&[])
+}
+
+/// Facial expression. `None` in the generator means "chosen by the seed".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Expression {
+    Neutral,
+    Alert,
+    Soft,
+    Focused,
+}
+
+impl Expression {
+    /// The expression a player shows by default.
+    pub fn of(profile: &Profile) -> Self {
+        [Self::Neutral, Self::Alert, Self::Soft, Self::Focused][profile.seed() as usize % 4]
+    }
+
+    fn preset(self) -> Option<(&'static str, f64)> {
+        match self {
+            Self::Neutral => None,
+            Self::Alert => Some(("surprise", 0.35)),
+            Self::Soft => Some(("happy", 0.24)),
+            Self::Focused => Some(("squint", 0.42)),
+        }
+    }
+}
+
+/// Conditioned coefficients of the head model.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub coefficients: Vec<f64>,
+    pub feature_weights: Vec<f64>,
+}
+
+struct Target {
+    feature: &'static str,
+    value: f64,
+    sources: String,
+}
+
+pub(crate) struct Part {
+    pub name: String,
+    /// Render-vertex triangles.
+    pub indices: Vec<u32>,
+}
+
+/// Head mesh as authored: render vertices split at texture seams.
+pub(crate) struct HeadMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    /// Model vertex of each render vertex.
+    pub sources: Vec<u32>,
+    pub parts: Vec<Part>,
+}
+
+pub(crate) struct Field {
+    offset: usize,
+    pub min: f64,
+    pub max: f64,
+}
+
+pub(crate) struct Anchors {
+    pub ear_center_z: f64,
+    pub ear_top: f64,
+    pub forehead_top: f64,
+}
+
+pub(crate) struct Model {
+    pub vertex_count: usize,
+    prior_count: usize,
+    head_count: usize,
+    scales: Vec<f64>,
+    vectors: Vec<i16>,
+    pub field_data: Vec<u8>,
+    pub fields: Vec<Field>,
+    field_index: HashMap<String, usize>,
+    gradients: Vec<f64>,
+    features: HashMap<String, usize>,
+    presets: HashMap<String, usize>,
+    landmarks: Vec<[(usize, f64); 3]>,
+    fixed: HashMap<String, usize>,
+    pub anchors: Anchors,
+    pub head: HeadMesh,
+    /// Average head, per model vertex.
+    pub template: Vec<[f32; 3]>,
+}
+
+fn number(value: &Value) -> f64 {
+    value.as_f64().expect("head metadata number")
+}
+
+fn index(value: &Value) -> usize {
+    value.as_u64().expect("head metadata index") as usize
+}
+
+fn list(value: &Value) -> &[Value] {
+    value.as_array().expect("head metadata list")
+}
+
+fn key(value: &Value) -> String {
+    value["key"].as_str().expect("head metadata key").to_owned()
+}
+
+fn words<const N: usize, T>(bytes: &[u8], read: impl Fn([u8; N]) -> T) -> Vec<T> {
+    bytes
+        .as_chunks::<N>()
+        .0
+        .iter()
+        .map(|chunk| read(*chunk))
+        .collect()
+}
+
+fn triples<T: Copy>(values: &[T]) -> Vec<[T; 3]> {
+    values.as_chunks::<3>().0.to_vec()
+}
+
+fn load_head() -> HeadMesh {
+    let word = |offset: usize| {
+        u32::from_le_bytes(HEAD[offset..offset + 4].try_into().expect("head header")) as usize
+    };
+    let json_length = word(12);
+    let json: Value = serde_json::from_slice(&HEAD[20..20 + json_length]).expect("head JSON");
+    let binary = &HEAD[20 + json_length + 8..];
+    let bytes = |accessor: &Value, item_size: usize| {
+        let accessor = &json["accessors"][index(accessor)];
+        let view = &json["bufferViews"][index(&accessor["bufferView"])];
+        let offset = view["byteOffset"].as_u64().unwrap_or(0) as usize
+            + accessor["byteOffset"].as_u64().unwrap_or(0) as usize;
+        (
+            &binary[offset..offset + index(&accessor["count"]) * item_size],
+            accessor.clone(),
+        )
+    };
+    let mut head = HeadMesh {
+        positions: Vec::new(),
+        uvs: Vec::new(),
+        sources: Vec::new(),
+        parts: Vec::new(),
+    };
+    for primitive in list(&json["meshes"][0]["primitives"]) {
+        let base = head.positions.len() as u32;
+        let positions = words(
+            bytes(&primitive["attributes"]["POSITION"], 12).0,
+            f32::from_le_bytes,
+        );
+        let uvs = words(
+            bytes(&primitive["attributes"]["TEXCOORD_0"], 8).0,
+            f32::from_le_bytes,
+        );
+        head.positions.extend(triples(&positions));
+        head.uvs.extend_from_slice(uvs.as_chunks::<2>().0);
+        let extras = &primitive["extras"];
+        head.sources.extend(words(
+            bytes(&extras["sourceVertexIndicesAccessor"], 4).0,
+            u32::from_le_bytes,
+        ));
+        const UNSIGNED_SHORT: u64 = 5123;
+        let component = &json["accessors"][index(&primitive["indices"])]["componentType"];
+        let indices: Vec<u32> = if component.as_u64() == Some(UNSIGNED_SHORT) {
+            words(bytes(&primitive["indices"], 2).0, |b| {
+                u16::from_le_bytes(b).into()
+            })
+        } else {
+            words(bytes(&primitive["indices"], 4).0, u32::from_le_bytes)
+        };
+        head.parts.push(Part {
+            name: extras["componentName"]
+                .as_str()
+                .expect("head part name")
+                .to_owned(),
+            indices: indices.into_iter().map(|vertex| vertex + base).collect(),
+        });
+    }
+    head
+}
+
+impl Model {
+    /// Parse the embedded data. It is fixed at build time, so malformed data is a packaging bug.
+    pub fn load() -> Self {
+        let metadata: Value = serde_json::from_str(METADATA).expect("head metadata");
+        assert_eq!(&PAYLOAD[..8], b"SFGNMPL1", "head payload format");
+        let header = words(&PAYLOAD[8..60], u32::from_le_bytes);
+        let [
+            _,
+            _,
+            vertex_count,
+            prior_count,
+            feature_count,
+            expression_count,
+            ..,
+        ] = header[..]
+            .iter()
+            .map(|&value| value as usize)
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("head payload header");
+        };
+        let (scale_offset, vector_offset) = (header[7] as usize, header[8] as usize);
+        let (vector_bytes, field_offset) = (header[9] as usize, header[10] as usize);
+        let vector_count = prior_count + feature_count + expression_count;
+
+        let keyed = |name: &str, position: &dyn Fn(usize, &Value) -> usize| {
+            list(&metadata[name])
+                .iter()
+                .enumerate()
+                .map(|(row, item)| (key(item), position(row, item)))
+                .collect::<HashMap<_, _>>()
+        };
+        let head = load_head();
+        let mut template = vec![[0.0; 3]; vertex_count];
+        // Reversed so the first render vertex of each model vertex wins.
+        for (vertex, &source) in head.sources.iter().enumerate().rev() {
+            template[source as usize] = head.positions[vertex];
+        }
+        let anchor = |name: &str| number(&metadata["fieldAnchors"][name]) / 1000.0;
+        Self {
+            vertex_count,
+            prior_count,
+            head_count: index(&metadata["dimensions"]["headIdentityCount"]),
+            scales: words(
+                &PAYLOAD[scale_offset..scale_offset + vector_count * 4],
+                |bytes| f32::from_le_bytes(bytes).into(),
+            ),
+            vectors: words(
+                &PAYLOAD[vector_offset..vector_offset + vector_bytes],
+                i16::from_le_bytes,
+            ),
+            field_data: PAYLOAD[field_offset..].to_vec(),
+            fields: list(&metadata["fields"])
+                .iter()
+                .enumerate()
+                .map(|(row, field)| Field {
+                    offset: row * vertex_count,
+                    min: number(&field["min"]),
+                    max: number(&field["max"]),
+                })
+                .collect(),
+            field_index: keyed("fields", &|row, _| row),
+            gradients: list(&metadata["features"])
+                .iter()
+                .flat_map(|feature| list(&feature["normalizedGradient"]))
+                .map(|value| f64::from(number(value) as f32))
+                .collect(),
+            features: keyed("features", &|row, _| row),
+            presets: keyed("expressionPresets", &|_, item| index(&item["vectorIndex"])),
+            landmarks: list(&metadata["landmarks"]["definitions"])
+                .iter()
+                .map(|row| [0, 1, 2].map(|k| (index(&row[k * 2]), number(&row[k * 2 + 1]))))
+                .collect(),
+            fixed: metadata["fixedVertices"]
+                .as_object()
+                .expect("fixed vertices")
+                .iter()
+                .map(|(name, vertex)| (name.clone(), index(vertex)))
+                .collect(),
+            anchors: Anchors {
+                ear_center_z: anchor("earCenterZmm"),
+                ear_top: anchor("earTopMm"),
+                forehead_top: anchor("foreheadTopMm"),
+            },
+            head,
+            template,
+        }
+    }
+
+    pub fn fixed_vertex(&self, name: &str) -> usize {
+        self.fixed[name]
+    }
+
+    /// Value of an appearance field at a model vertex.
+    pub fn field(&self, name: &str, vertex: usize) -> f64 {
+        let field = &self.fields[self.field_index[name]];
+        let raw = f64::from(self.field_data[field.offset + vertex]);
+        field.min + raw / 255.0 * (field.max - field.min)
+    }
+
+    /// The 68 standard facial landmarks, in meters.
+    pub fn landmarks(&self, positions: &[Vec3]) -> Vec<Vec3> {
+        self.landmarks
+            .iter()
+            .map(|corners| {
+                [0, 1, 2].map(|axis| {
+                    corners
+                        .iter()
+                        .map(|&(vertex, weight)| weight * positions[vertex][axis])
+                        .sum()
+                })
+            })
+            .collect()
+    }
+
+    fn gradient(&self, feature: usize) -> &[f64] {
+        &self.gradients[feature * self.head_count..][..self.head_count]
+    }
+
+    /// Stable random head conditioned on the label targets (Matheron's rule).
+    fn condition(&self, seed: u32, targets: &[Target]) -> Identity {
+        let mut random = Randomizer::new(hash_seed(&format!("gnm-player:base:{seed}")));
+        let mut coefficients: Vec<f64> = (0..self.prior_count)
+            .map(|_| normal(&mut random).clamp(-PRIOR_LIMIT, PRIOR_LIMIT))
+            .collect();
+        let prior = coefficients.clone();
+        coefficients.resize(self.head_count, 0.0);
+
+        let active: Vec<usize> = targets.iter().map(|t| self.features[t.feature]).collect();
+        let product = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let gram: Vec<Vec<f64>> = active
+            .iter()
+            .enumerate()
+            .map(|(row, &a)| {
+                let entry = |(column, &b): (usize, &usize)| {
+                    let noise = if row == column {
+                        TARGET_TAU * TARGET_TAU
+                    } else {
+                        0.0
+                    };
+                    product(self.gradient(a), self.gradient(b)) + noise
+                };
+                active.iter().enumerate().map(entry).collect()
+            })
+            .collect();
+        let rhs: Vec<f64> = targets
+            .iter()
+            .zip(&active)
+            .map(|(target, &a)| {
+                let text = format!("gnm-player:target:{}:{}", target.feature, target.sources);
+                let noise = normal(&mut Randomizer::new(hash_seed(&text)));
+                target.value + TARGET_TAU * noise - product(self.gradient(a), &prior)
+            })
+            .collect();
+        let mut feature_weights = vec![0.0; self.features.len()];
+        for (weight, &a) in solve(gram, rhs).into_iter().zip(&active) {
+            feature_weights[a] = weight;
+            for (coefficient, gradient) in coefficients.iter_mut().zip(self.gradient(a)) {
+                *coefficient += weight * gradient;
+            }
+        }
+        Identity {
+            coefficients,
+            feature_weights,
+        }
+    }
+
+    /// Broad head identity plus one conditioned variant per locally edited region.
+    fn identities(&self, profile: &Profile) -> (Identity, Vec<(Feature, Identity)>) {
+        let build = |local: Option<Feature>| {
+            let mut targets: Vec<Target> = Vec::new();
+            let global = [Feature::Head, Feature::Jaw, Feature::FaceProportion];
+            for trait_ in global.into_iter().chain(local) {
+                let value = profile.get(trait_);
+                let source = format!("{}:{value}", trait_.key());
+                for &(feature, z) in label_targets(trait_, value) {
+                    if let Some(target) = targets.iter_mut().find(|t| t.feature == feature) {
+                        target.value = (target.value + z).clamp(-TARGET_LIMIT, TARGET_LIMIT);
+                        target.sources = format!("{},{source}", target.sources);
+                    } else {
+                        let sources = source.clone();
+                        targets.push(Target {
+                            feature,
+                            value: z,
+                            sources,
+                        });
+                    }
+                }
+            }
+            self.condition(profile.seed(), &targets)
+        };
+        let local = [
+            Feature::Eyes,
+            Feature::Nose,
+            Feature::Mouth,
+            Feature::EarShape,
+        ]
+        .into_iter()
+        .filter(|&feature| !label_targets(feature, profile.get(feature)).is_empty())
+        .map(|feature| (feature, build(Some(feature))))
+        .collect();
+        (build(None), local)
+    }
+
+    #[cfg(test)]
+    pub fn identity(&self, profile: &Profile) -> Identity {
+        self.identities(profile).0
+    }
+
+    fn add_vector(&self, positions: &mut [Vec3], vector: usize, coefficient: f64) {
+        if coefficient == 0.0 {
+            return;
+        }
+        let factor = coefficient * self.scales[vector];
+        let size = self.vertex_count * 3;
+        let deltas = self.vectors[vector * size..][..size].as_chunks::<3>().0;
+        for (position, delta) in positions.iter_mut().zip(deltas) {
+            for axis in 0..3 {
+                position[axis] += factor * f64::from(delta[axis]);
+            }
+        }
+    }
+
+    fn reconstruct(&self, identity: &Identity) -> Vec<Vec3> {
+        let mut positions: Vec<Vec3> = self.template.iter().map(|&p| wide(p)).collect();
+        for k in 0..self.prior_count {
+            self.add_vector(&mut positions, k, identity.coefficients[k]);
+        }
+        for (feature, &weight) in identity.feature_weights.iter().enumerate() {
+            self.add_vector(&mut positions, self.prior_count + feature, weight);
+        }
+        positions
+    }
+
+    /// Head vertices in meters, per model vertex.
+    pub fn positions(&self, profile: &Profile, expression: Expression) -> Vec<Vec3> {
+        let (identity, local) = self.identities(profile);
+        let base = self.reconstruct(&identity);
+        let mut positions = base.clone();
+        for (feature, identity) in local {
+            let edited = self.reconstruct(&identity);
+            for vertex in 0..self.vertex_count {
+                let mask = local_mask(feature, wide(self.template[vertex]));
+                if mask != 0.0 {
+                    for axis in 0..3 {
+                        positions[vertex][axis] +=
+                            mask * (edited[vertex][axis] - base[vertex][axis]);
+                    }
+                }
+            }
+        }
+        if let Some((preset, weight)) = expression.preset() {
+            self.add_vector(&mut positions, self.presets[preset], weight);
+        }
+        positions
+    }
+}
+
+/// Region a local edit may move, on the average head: never the skull or the collar.
+fn local_mask(feature: Feature, [x, y, z]: Vec3) -> f64 {
+    let region = |offset: Vec3, size: Vec3| {
+        let fade = |k: usize| 1.0 - smoothstep(0.68, 1.0, (offset[k] / size[k]).abs());
+        fade(0) * fade(1) * fade(2)
+    };
+    match feature {
+        Feature::Eyes => region(
+            [x.abs() - 0.0311, y - 0.2995, z - 0.108],
+            [0.025, 0.021, 0.04],
+        ),
+        Feature::Nose => region([x, y - 0.280, z - 0.132], [0.034, 0.040, 0.04]),
+        Feature::Mouth => region([x, y - 0.231, z - 0.119], [0.041, 0.031, 0.046]),
+        Feature::EarShape => region(
+            [x.abs() - 0.084, y - 0.271, z - 0.018],
+            [0.026, 0.044, 0.038],
+        ),
+        _ => 0.0,
+    }
+}
+
+/// Approximately normal draw (sum of twelve uniforms).
+fn normal(random: &mut Randomizer) -> f64 {
+    (0..12).fold(0.0, |sum, _| sum + random.next_f64()) - 6.0
+}
+
+/// Solve a symmetric positive definite system by Cholesky decomposition.
+fn solve(matrix: Vec<Vec<f64>>, mut x: Vec<f64>) -> Vec<f64> {
+    let size = x.len();
+    let mut lower = vec![vec![0.0; size]; size];
+    for row in 0..size {
+        for column in 0..=row {
+            let known: f64 = (0..column).map(|k| lower[row][k] * lower[column][k]).sum();
+            let rest = matrix[row][column] - known;
+            lower[row][column] = if row == column {
+                rest.sqrt()
+            } else {
+                rest / lower[column][column]
+            };
+        }
+    }
+    for row in 0..size {
+        let known: f64 = (0..row).map(|k| lower[row][k] * x[k]).sum();
+        x[row] = (x[row] - known) / lower[row][row];
+    }
+    for row in (0..size).rev() {
+        let known: f64 = (row + 1..size).map(|k| lower[k][row] * x[k]).sum();
+        x[row] = (x[row] - known) / lower[row][row];
+    }
+    x
+}
+
+/// Area-weighted smooth vertex normals.
+pub(crate) fn smooth_normals(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<[f32; 3]> {
+    use crate::math::{add, cross, sub};
+    let mut normals = vec![[0f32; 3]; positions.len()];
+    for triangle in triangles {
+        let [a, b, c] = triangle.map(|vertex| positions[vertex as usize]);
+        let normal = cross(sub(b, a), sub(c, a));
+        for &vertex in triangle {
+            let sum = &mut normals[vertex as usize];
+            *sum = narrow(add(wide(*sum), normal));
+        }
+    }
+    normals
+        .into_iter()
+        .map(|normal| narrow(normalize(wide(normal))))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Largest accepted distance to the JavaScript original, in millimeters.
+    const TOLERANCE_MM: f64 = 0.001;
+
+    #[test]
+    fn heads_match_the_recorded_reference() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../reference/");
+        let text = std::fs::read_to_string(format!("{root}faces.json")).unwrap();
+        let faces: Value = serde_json::from_str(&text).unwrap();
+        let model = Model::load();
+        let mut worst = 0f64;
+        for face in list(&faces) {
+            let id = face["id"].as_str().unwrap();
+            let profile: Profile = face["code"].as_str().unwrap().parse().unwrap();
+            let identity = model.identity(&profile);
+            let expected = list(&face["coefficients"]).iter().map(number);
+            for (ours, theirs) in identity.coefficients.iter().zip(expected) {
+                assert!((ours - theirs).abs() < 1e-9, "{id}: {ours} is not {theirs}");
+            }
+            let positions = model.positions(&profile, Expression::of(&profile));
+            let recorded = std::fs::read(format!("{root}geometry/{id}.f32")).unwrap();
+            let recorded = triples(&words(&recorded, f32::from_le_bytes));
+            assert_eq!(recorded.len(), positions.len());
+            for (ours, theirs) in positions.iter().zip(&recorded) {
+                for axis in 0..3 {
+                    worst = worst.max((ours[axis] - f64::from(theirs[axis])).abs() * 1000.0);
+                }
+            }
+            let landmarks = model.landmarks(&positions);
+            let expected: Vec<f64> = list(&face["landmarks"]).iter().map(number).collect();
+            for (ours, theirs) in landmarks.as_flattened().iter().zip(expected) {
+                assert!(
+                    (ours - theirs).abs() < 1e-5,
+                    "{id}: landmark {ours} is not {theirs}"
+                );
+            }
+        }
+        println!("50 heads, worst distance {worst} mm");
+        assert!(worst < TOLERANCE_MM, "worst distance {worst} mm");
+    }
+}

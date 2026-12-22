@@ -1,0 +1,578 @@
+use std::f64::consts::TAU;
+
+use super::{
+    BeardSpot, CLEARANCE, FacialHair, Follicle, KIND_FINE, KIND_STRAY, KIND_TERMINAL, Skin, draws,
+    turn, walker::resample,
+};
+use crate::math::{
+    Vec3, add, cross, dot, lerp, lerp3, normalize_or, orthogonal, scale, smoothstep, sub, wide,
+};
+use crate::mesh::{StrandBuilder, StrandLook, StrandMesh, Taper, surface_point};
+use crate::outfit::Bust;
+use crate::random::hash_seed;
+
+/// Beards stay this far above the collar (m).
+const COLLAR_MARGIN: f64 = 0.005;
+
+pub(super) struct Groom {
+    /// Straight stubs instead of combed hair.
+    stubble: bool,
+    /// Catalog density.
+    density: f64,
+    /// Fraction of the follicles that carry hair in the core.
+    fill: f64,
+    segments: usize,
+    /// Millimeters on the cheeks, jaw, chin, moustache and neck.
+    length: [f64; 5],
+    jitter: f64,
+    angle_jitter: f64,
+    lift: [f64; 2],
+    /// Lying height of the beard volume (mm).
+    height: f64,
+    /// Root half-width (mm).
+    width: f64,
+    taper: f64,
+    clump: f64,
+    clump_power: f64,
+    frizz: f64,
+    /// Amplitude and wavelength (mm).
+    wave: Option<[f64; 2]>,
+    full: bool,
+    goatee: bool,
+    /// Raises the cheek line and lowers the neckline (mm).
+    reach: f64,
+    edge_jitter: f64,
+    stray: f64,
+    fine: f64,
+    /// Root tint and stubble darkening of the skin under the hair.
+    underlay: f64,
+    follicles: f64,
+    tip_fade: f64,
+    roughness: f64,
+    cheek_volume: f64,
+}
+
+const FOLLOW: f64 = 0.35;
+const LIP_STOP: [f64; 2] = [0.3, 0.6];
+
+const BASE: Groom = Groom {
+    stubble: false,
+    density: 1.0,
+    fill: 0.4,
+    segments: 5,
+    length: [5.0, 6.0, 7.0, 7.0, 4.5],
+    jitter: 0.3,
+    angle_jitter: 14.0,
+    lift: [24.0, 38.0],
+    height: 1.8,
+    width: 0.05,
+    taper: 0.55,
+    clump: 0.25,
+    clump_power: 1.4,
+    frizz: 0.3,
+    wave: None,
+    full: true,
+    goatee: true,
+    reach: 0.0,
+    edge_jitter: 2.6,
+    stray: 0.012,
+    fine: 0.06,
+    underlay: 0.36,
+    follicles: 0.25,
+    tip_fade: 0.74,
+    roughness: 0.22,
+    cheek_volume: 0.6,
+};
+
+/// Grooms of the [`crate::Feature::Beard`] values after "none".
+static GROOMS: [Groom; 5] = [
+    // Three-day stubble
+    Groom {
+        stubble: true,
+        density: 0.32,
+        fill: 0.52,
+        segments: 2,
+        length: [0.95, 1.05, 1.2, 1.15, 0.85],
+        jitter: 0.35,
+        angle_jitter: 18.0,
+        lift: [38.0, 68.0],
+        height: 0.0,
+        width: 0.045,
+        taper: 0.22,
+        clump: 0.0,
+        frizz: 0.0,
+        fine: 0.1,
+        stray: 0.0,
+        underlay: 0.26,
+        follicles: 0.72,
+        tip_fade: 0.999,
+        ..BASE
+    },
+    // Short boxed beard
+    Groom {
+        density: 0.72,
+        fill: 0.3,
+        segments: 3,
+        length: [4.2, 5.2, 6.6, 6.8, 4.0],
+        angle_jitter: 9.0,
+        lift: [20.0, 34.0],
+        height: 1.7,
+        width: 0.054,
+        clump: 0.3,
+        reach: 2.0,
+        underlay: 0.42,
+        follicles: 0.35,
+        ..BASE
+    },
+    // Full beard
+    Groom {
+        density: 0.95,
+        fill: 0.25,
+        length: [15.0, 23.0, 32.0, 11.0, 13.0],
+        jitter: 0.24,
+        lift: [26.0, 42.0],
+        height: 8.5,
+        cheek_volume: 0.38,
+        width: 0.068,
+        taper: 0.6,
+        clump: 0.5,
+        clump_power: 1.2,
+        frizz: 1.1,
+        wave: Some([0.8, 11.0]),
+        reach: 7.0,
+        edge_jitter: 3.4,
+        stray: 0.015,
+        underlay: 0.5,
+        tip_fade: 0.84,
+        roughness: 0.25,
+        ..BASE
+    },
+    // Goatee and moustache
+    Groom {
+        density: 0.9,
+        full: false,
+        fill: 0.55,
+        segments: 6,
+        length: [8.0, 9.0, 15.0, 10.0, 8.0],
+        lift: [22.0, 36.0],
+        height: 3.4,
+        clump: 0.36,
+        frizz: 0.6,
+        wave: Some([0.4, 9.0]),
+        reach: 2.0,
+        underlay: 0.44,
+        follicles: 0.3,
+        ..BASE
+    },
+    // Moustache
+    Groom {
+        density: 0.9,
+        full: false,
+        goatee: false,
+        fill: 0.85,
+        segments: 6,
+        length: [9.0, 9.0, 9.0, 10.0, 9.0],
+        angle_jitter: 10.0,
+        lift: [16.0, 28.0],
+        height: 2.2,
+        clump: 0.5,
+        frizz: 0.4,
+        underlay: 0.44,
+        follicles: 0.3,
+        ..BASE
+    },
+];
+
+/// Groom of a [`crate::Feature::Beard`] value; `None` without a beard.
+pub(super) fn groom(style: usize) -> Option<&'static Groom> {
+    GROOMS.get(style.checked_sub(1)?)
+}
+
+/// Root tint and stubble darkening of the skin under the beard.
+pub(crate) fn underlay(style: usize) -> [f64; 2] {
+    groom(style).map_or([0.0; 2], |groom| [groom.underlay, groom.follicles])
+}
+
+impl Groom {
+    /// Hair density, 0..1: never on the lips or inside the mouth.
+    pub fn density_at(&self, spot: &BeardSpot) -> f64 {
+        let BeardSpot {
+            upper,
+            lower,
+            dy,
+            front,
+            lip,
+            noise,
+            ..
+        } = *spot;
+        if spot.mouth_sock > 0.2 || lip > 0.4 {
+            return 0.0;
+        }
+        let jitter = (noise - 0.5) * 2.0 * self.edge_jitter;
+        let adx = spot.dx.abs();
+        let mut full = 0.0;
+        if self.full {
+            let cheek = 1.0 - smoothstep(-8.5, 1.5, upper - self.reach + 4.5 + jitter);
+            let neck = smoothstep(-7.0, 4.0, lower + self.reach - 1.5 + jitter);
+            full = cheek
+                * neck
+                * spot.posterior
+                * smoothstep(0.08, 0.42, front + (noise - 0.5) * 0.14)
+                * lerp(0.72, 1.0, smoothstep(-16.0, -4.0, self.reach - upper))
+                * lerp(0.78, 1.0, smoothstep(0.0, 14.0, lower + self.reach));
+        }
+        let moustache = smoothstep(5.0, 9.0, dy)
+            * (1.0 - smoothstep(19.5, 23.0, dy + adx * 0.14 + jitter * 0.3))
+            * (1.0 - smoothstep(22.0, 29.0, adx + (dy - 15.0).max(0.0) * 0.5 + jitter * 0.5));
+        let mut goatee = 0.0;
+        if self.goatee {
+            let width = adx + (-dy - 30.0).max(0.0) * 0.5 + jitter * 0.5;
+            let chin = (1.0 - smoothstep(11.0, 19.0, width))
+                * smoothstep(-51.0, -42.0, dy + jitter * 0.5)
+                * (1.0 - smoothstep(-10.0, -6.0, dy));
+            let link = (1.0 - smoothstep(2.5, 6.5, (adx - (22.0 + dy * 0.1)).abs() + jitter * 0.3))
+                * smoothstep(-33.0, -22.0, dy)
+                * (1.0 - smoothstep(4.0, 10.0, dy));
+            goatee = chin.max(link);
+        }
+        let facing = smoothstep(0.55, 0.8, front);
+        let off_lip = 1.0 - smoothstep(0.14, 0.34, lip);
+        (full.max(facing * moustache.max(goatee)) * off_lip).clamp(0.0, 1.0)
+    }
+}
+
+/// How much a point belongs to each beard region, 0..1.
+struct Regions {
+    moustache: f64,
+    chin: f64,
+    under_jaw: f64,
+    neck: f64,
+    jaw: f64,
+}
+
+impl Regions {
+    fn at(dx: f64, dy: f64, upper: f64, lower: f64, normal_y: f64) -> Self {
+        let adx = dx.abs();
+        let under_jaw = smoothstep(0.25, 0.65, -normal_y);
+        Self {
+            moustache: smoothstep(8.0, 12.0, dy) * (1.0 - smoothstep(24.0, 32.0, adx)),
+            chin: (1.0 - smoothstep(-12.0, -6.0, dy))
+                * (1.0 - smoothstep(18.0, 30.0, adx))
+                * (1.0 - smoothstep(0.35, 0.7, -normal_y)),
+            under_jaw,
+            neck: (1.0 - smoothstep(4.0, 20.0, lower)) * (1.0 - under_jaw),
+            jaw: 1.0 - smoothstep(-34.0, -16.0, upper),
+        }
+    }
+
+    fn length_mm(&self, groom: &Groom) -> f64 {
+        let [cheek, jaw, chin, moustache, neck] = groom.length;
+        let mut length = lerp(cheek, jaw, self.jaw);
+        length = lerp(length, chin, self.chin);
+        length = lerp(length, moustache, self.moustache);
+        lerp(length, neck, self.neck.max(self.under_jaw * 0.5))
+    }
+
+    /// Growth direction at world `x` and `dx` mm from the mouth center.
+    fn flow(&self, x: f64, dx: f64) -> Vec3 {
+        let side = if x < 0.0 { -1.0 } else { 1.0 };
+        let [mut fx, mut fy, mut fz] = [-side * 0.05, -1.0, 0.18];
+        fx = lerp(fx, -x * 7.0, self.chin);
+        fz = lerp(fz, 0.5, self.chin);
+        let outwards = side * (0.3 + 1.1 * smoothstep(1.5, 20.0, dx.abs()));
+        fx = lerp(fx, outwards, self.moustache);
+        fz = lerp(fz, 0.22, self.moustache);
+        fx = lerp(fx, -side * 0.28, self.neck);
+        fz = lerp(fz, -0.08, self.neck);
+        fx = lerp(fx, -x * 5.0, self.under_jaw);
+        fy = lerp(fy, -0.3, self.under_jaw);
+        fz = lerp(fz, -1.0, self.under_jaw);
+        [fx, fy, fz]
+    }
+}
+
+/// Per-strand random values; a clump seed grows as the average hair.
+#[derive(Clone, Copy)]
+struct Draws {
+    length: f64,
+    lift: f64,
+    angle: f64,
+    layer: f64,
+    lip_stop: f64,
+    frizz: f64,
+    a1: f64,
+    a2: f64,
+    wave: f64,
+    phase: f64,
+}
+
+struct Grown {
+    points: Vec<Vec3>,
+    /// Skin point, skin normal and lying height under each point.
+    skin: Vec<(Vec3, Vec3, f64)>,
+}
+
+struct Barber<'a> {
+    hair: &'a FacialHair,
+    groom: &'static Groom,
+    skin: &'a Skin<'a>,
+    bust: &'a Bust,
+}
+
+impl Barber<'_> {
+    fn swirl(&self, spot: &BeardSpot, regions: &Regions, angle: f64) -> f64 {
+        ((spot.noise - 0.5) * 2.0 * (10.0 + 30.0 * regions.neck)
+            + (angle - 0.5) * 2.0 * self.groom.angle_jitter)
+            .to_radians()
+    }
+
+    fn above_collar(&self, point: Vec3) -> bool {
+        self.bust.above_collar(point) >= COLLAR_MARGIN
+    }
+
+    fn grow(&self, follicle: &Follicle<BeardSpot>, draws: Draws, length_scale: f64) -> Grown {
+        let groom = self.groom;
+        let fields = &self.hair.fields;
+        let spot = &follicle.spot;
+        let mut walker = self.skin.walker(&self.hair.beard, follicle);
+        let (root, normal) = walker.point();
+        let regions = Regions::at(spot.dx, spot.dy, spot.upper, spot.lower, normal[1]);
+        let length = regions.length_mm(groom)
+            * (1.0 + (draws.length - 0.5) * 2.0 * groom.jitter)
+            * length_scale
+            / 1000.0;
+        let step = length / groom.segments as f64;
+        let lift = lerp(groom.lift[0], groom.lift[1], draws.lift).to_radians();
+        if !walker.head_along(regions.flow(root[0], spot.dx)) {
+            walker.head_along([0.0, -1.0, 0.2]);
+        }
+        let swirl = self.swirl(spot, &regions, draws.angle);
+        walker.head_along(turn(walker.heading, walker.normal, swirl));
+
+        // Hair rises at the lift angle and levels off inside the beard volume.
+        let body = regions
+            .jaw
+            .max(regions.chin)
+            .max(regions.under_jaw * 0.9)
+            .max(regions.neck * 0.7);
+        let regional = lerp(
+            lerp(groom.cheek_volume, 1.0, body),
+            groom.cheek_volume,
+            regions.moustache,
+        );
+        let volume = (groom.height * draws.layer * regional).max(0.15) / 1000.0;
+        let decay = (-step * lift.tan() / volume).exp();
+        let frizz = groom.frizz / 1000.0 * (0.5 + draws.frizz);
+        let (a1, a2) = (
+            (draws.a1 - 0.5) * 2.0 * frizz,
+            (draws.a2 - 0.5) * 2.0 * frizz,
+        );
+
+        let mut grown = Grown {
+            points: vec![root],
+            skin: vec![(root, normal, 0.0)],
+        };
+        let mut remaining = 1.0;
+        for p in 1..=groom.segments {
+            if !walker.step(step)
+                || walker.read(&fields.lip) > draws.lip_stop
+                || walker.read(&fields.mouth_sock) > 0.05
+            {
+                break;
+            }
+            let u = p as f64 / groom.segments as f64;
+            let (point, normal) = walker.point();
+            let dx = walker.read(&fields.mouth_dx);
+            let regions = Regions::at(
+                dx,
+                walker.read(&fields.mouth_dy),
+                walker.read(&fields.beard_upper),
+                walker.read(&fields.beard_lower),
+                normal[1],
+            );
+            let flow = orthogonal(regions.flow(point[0], dx), walker.normal);
+            if crate::math::length(flow) > 1e-9 {
+                let flow = turn(normalize_or(flow, flow), walker.normal, swirl);
+                walker.head_along(lerp3(walker.heading, flow, FOLLOW));
+            }
+            remaining *= decay;
+            let height = (volume * (1.0 - remaining)).max(CLEARANCE);
+            let mut across = a1 * u * u + a2 * u * u * u;
+            if let Some([amplitude, wavelength]) = groom.wave {
+                let phase = p as f64 * step * TAU / (wavelength / 1000.0) + draws.phase * TAU;
+                across += amplitude / 1000.0
+                    * (0.6 + 0.8 * draws.wave)
+                    * smoothstep(0.1, 0.4, u)
+                    * phase.sin();
+            }
+            let side = cross(walker.normal, walker.heading);
+            let hair = add(add(point, scale(normal, height)), scale(side, across));
+            if !self.above_collar(hair) {
+                break;
+            }
+            grown.points.push(hair);
+            grown.skin.push((point, normal, height));
+        }
+        grown
+    }
+
+    /// Average hair of a clump, as an even polyline.
+    fn grow_seed(&self, seed: usize) -> Option<Vec<Vec3>> {
+        let follicle = &self.hair.beard.follicles[self.hair.clump_seeds[seed]];
+        let average = Draws {
+            length: 0.5,
+            lift: 0.5,
+            angle: 0.5,
+            layer: 0.7,
+            lip_stop: 0.3,
+            frizz: 0.5,
+            a1: 0.5,
+            a2: 0.5,
+            wave: 0.5,
+            phase: 0.0,
+        };
+        let mut points = self.grow(follicle, average, 1.0).points;
+        (points.len() >= 2).then(|| {
+            resample(&mut points, self.groom.segments + 1);
+            points
+                .iter()
+                .map(|&point| wide(crate::math::narrow(point)))
+                .collect()
+        })
+    }
+
+    fn stub(&self, strands: &mut StrandBuilder, slot: usize, reduced: bool, salt: u32) {
+        let groom = self.groom;
+        let zone = &self.hair.beard;
+        let follicle = &zone.follicles[slot];
+        let spot = &follicle.spot;
+        let [length_draw, lift, angle, fine, width, random]: [f64; 6] =
+            draws(self.skin.seed, slot, salt);
+        let fine = fine < groom.fine;
+        let (root, normal) = self.place(follicle);
+        let regions = Regions::at(spot.dx, spot.dy, spot.upper, spot.lower, normal[1]);
+        let length = regions.length_mm(groom)
+            * (1.0 + (length_draw - 0.5) * 2.0 * groom.jitter)
+            * if fine { 0.55 } else { 1.0 }
+            / 1000.0;
+        let flow = orthogonal(regions.flow(root[0], spot.dx), normal);
+        let flow = normalize_or(flow, [0.0, -1.0, 0.0]);
+        let flow = turn(flow, normal, self.swirl(spot, &regions, angle));
+        let (sin, cos) = lerp(groom.lift[0], groom.lift[1], lift)
+            .to_radians()
+            .sin_cos();
+        let direction = add(scale(flow, cos), scale(normal, sin));
+        let points = [0.0, 0.5, 1.0].map(|t| add(root, scale(direction, t * length)));
+        let look = StrandLook {
+            root: zone.vertex(follicle),
+            random,
+            kind: if fine { KIND_FINE } else { KIND_TERMINAL },
+            half_width: groom.width / 1000.0 * (0.8 + 0.4 * width) * if fine { 0.55 } else { 1.0 },
+            taper: Taper::Quadratic(groom.taper),
+            shade: [0.6 + 0.3 * lift, 0.85 + 0.15 * lift],
+        };
+        strands.add(reduced, &points, look, None);
+    }
+
+    fn place(&self, follicle: &Follicle<BeardSpot>) -> (Vec3, Vec3) {
+        let corners = self.hair.beard.patch.triangles[follicle.triangle];
+        surface_point(
+            self.skin.positions,
+            self.skin.normals,
+            corners,
+            follicle.weights,
+        )
+    }
+}
+
+impl FacialHair {
+    pub fn beard(&self, style: usize, skin: &Skin, bust: &Bust) -> StrandMesh {
+        let Some(groom) = groom(style) else {
+            return StrandMesh::default();
+        };
+        // The same follicles whatever the style.
+        let salt = hash_seed("beard");
+        let barber = Barber {
+            hair: self,
+            groom,
+            skin,
+            bust,
+        };
+        let fill = groom.fill * lerp(0.6, 1.0, groom.density);
+        let accepted = self.beard.accept(
+            skin,
+            salt,
+            |spot| groom.density_at(spot) * fill,
+            |follicle| barber.above_collar(barber.place(follicle).0),
+        );
+        let mut strands = StrandBuilder::default();
+        let mut seeds: Vec<Option<Option<Vec<Vec3>>>> = vec![None; self.clump_seeds.len()];
+        for (slot, reduced) in accepted {
+            if groom.stubble {
+                barber.stub(&mut strands, slot, reduced, salt);
+                continue;
+            }
+            let follicle = &self.beard.follicles[slot];
+            let d: [f64; 16] = draws(skin.seed, slot, salt);
+            let [fine, stray, width, clump, random] = [d[11], d[12], d[13], d[14], d[15]];
+            let fine = fine < groom.fine;
+            let stray = !fine && stray < groom.stray;
+            let own = Draws {
+                length: d[0],
+                lift: d[1],
+                angle: d[2],
+                layer: lerp(0.35, 1.0, d[3]),
+                lip_stop: lerp(LIP_STOP[0], LIP_STOP[1], d[4]),
+                frizz: d[6],
+                a1: d[7],
+                a2: d[8],
+                wave: d[9],
+                phase: d[10],
+            };
+            let Grown {
+                mut points,
+                skin: under,
+            } = barber.grow(follicle, own, if fine { 0.55 } else { 1.0 });
+            if points.len() < 2 {
+                points.push(add(points[0], scale(under[0].1, CLEARANCE * 2.0)));
+            }
+            // Tips lean towards their clump, but never into the skin.
+            if groom.clump > 0.0
+                && !stray
+                && points.len() == groom.segments + 1
+                && let Some(seed) = self.clump_of[slot]
+                && let Some(leader) = seeds[seed].get_or_insert_with(|| barber.grow_seed(seed))
+            {
+                let strength = groom.clump * (0.6 + 0.8 * clump) * if fine { 0.4 } else { 1.0 };
+                for p in 1..points.len() {
+                    let u = p as f64 / groom.segments as f64;
+                    let pull = strength * u.powf(groom.clump_power);
+                    let mut point = lerp3(points[p], leader[p], pull);
+                    let (base, normal, lying) = under[p];
+                    let height = dot(sub(point, base), normal);
+                    let lowest = CLEARANCE.max(lying * 0.4);
+                    if height < lowest {
+                        point = add(point, scale(normal, lowest - height));
+                    }
+                    points[p] = point;
+                }
+            }
+            resample(&mut points, groom.segments + 1);
+            let (kind, width_scale) = match (fine, stray) {
+                (true, _) => (KIND_FINE, 0.55),
+                (_, true) => (KIND_STRAY, 0.75),
+                _ => (KIND_TERMINAL, 1.0),
+            };
+            let look = StrandLook {
+                root: self.beard.vertex(follicle),
+                random,
+                kind,
+                half_width: groom.width / 1000.0 * (0.8 + 0.4 * width) * width_scale,
+                taper: Taper::Quadratic(groom.taper),
+                shade: [0.5 + 0.35 * d[3], 0.78 + 0.22 * d[3]],
+            };
+            strands.add(reduced, &points, look, None);
+        }
+        strands.finish(groom.tip_fade, groom.roughness)
+    }
+}

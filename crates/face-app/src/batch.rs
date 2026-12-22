@@ -1,0 +1,145 @@
+//! Many portraits at once, without a window.
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::Instant;
+
+use bevy_face::face_core::{Detail, FaceGenerator, Randomizer};
+use bevy_face::face_render::{Camera, Renderer, View, headless};
+use bevy_face::{Presentation, Profile};
+
+use crate::files::{file_name, parse_codes, save_png};
+
+pub struct Options {
+    pub output: PathBuf,
+    /// Side of the pictures (pixels).
+    pub size: u32,
+    /// Random faces to make when there is no file with codes.
+    pub count: usize,
+    pub seed: u32,
+    pub codes: Option<PathBuf>,
+}
+
+/// A random face with a random age and presentation.
+pub fn random_profile(random: &mut Randomizer) -> Profile {
+    let presentations = [
+        Presentation::Masculine,
+        Presentation::Feminine,
+        Presentation::Neutral,
+    ];
+    let seed = random.next_u32();
+    let age = 17 + random.below(22) as u8;
+    Profile::new(seed, age, presentations[random.below(3) as usize])
+}
+
+fn profiles(options: &Options) -> Result<Vec<Profile>, Box<dyn Error>> {
+    let Some(path) = &options.codes else {
+        let mut random = Randomizer::new(options.seed);
+        return Ok((0..options.count)
+            .map(|_| random_profile(&mut random))
+            .collect());
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let (profiles, errors) = parse_codes(&text);
+    match errors.is_empty() {
+        true => Ok(profiles),
+        false => Err(errors.join("\n").into()),
+    }
+}
+
+/// Generate on all cores but two, draw on this thread, save on two more.
+pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
+    let profiles = profiles(options)?;
+    std::fs::create_dir_all(&options.output)?;
+    let (device, queue) = headless()?;
+    let generator = FaceGenerator::new();
+    let mut renderer = Renderer::new(&device, &queue, generator.topology());
+    let view = View {
+        camera: Camera::default(),
+        width: options.size,
+        height: options.size,
+    };
+    let detail = if options.size <= 320 {
+        Detail::Reduced
+    } else {
+        Detail::Full
+    };
+    let workers = std::thread::available_parallelism()?
+        .get()
+        .saturating_sub(2)
+        .max(1);
+    let start = Instant::now();
+
+    let next = AtomicUsize::new(0);
+    // Short queues: a face takes megabytes.
+    let (face_sender, faces) = mpsc::sync_channel(workers);
+    let (picture_sender, pictures) = mpsc::sync_channel::<(usize, Vec<u8>)>(workers);
+    let pictures = Mutex::new(pictures);
+    let failures = Mutex::new(Vec::new());
+    std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        for _ in 0..workers {
+            let sender = face_sender.clone();
+            scope.spawn(|| {
+                let sender = sender;
+                while let Some(profile) = profiles.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // Drawing stopped after an error.
+                    if sender.send(generator.generate(profile, detail)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(face_sender);
+        for _ in 0..2 {
+            scope.spawn(|| {
+                loop {
+                    let picture = pictures.lock().unwrap().recv();
+                    let Ok((index, pixels)) = picture else { break };
+                    let path = options.output.join(file_name(&profiles[index]));
+                    if let Err(error) = save_png(&path, options.size, options.size, &pixels) {
+                        failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("{}: {error}", path.display()));
+                    }
+                }
+            });
+        }
+        let pictures = picture_sender;
+        let positions: std::collections::HashMap<_, _> = profiles
+            .iter()
+            .enumerate()
+            .map(|(index, profile)| (*profile, index))
+            .collect();
+        let faces = faces;
+        for (done, face) in faces.iter().enumerate() {
+            let model = renderer.load(&face);
+            let portrait = renderer.draw(&model, view);
+            let pixels = renderer.read(&portrait).wait(&device)?;
+            pictures.send((positions[&face.profile], pixels))?;
+            if (done + 1) % 100 == 0 {
+                println!("{} of {}", done + 1, profiles.len());
+            }
+        }
+        Ok(())
+    })?;
+    let failures = failures.into_inner().unwrap();
+    if !failures.is_empty() {
+        return Err(failures.join("\n").into());
+    }
+    let codes: String = profiles
+        .iter()
+        .map(|profile| format!("{profile}\n"))
+        .collect();
+    std::fs::write(options.output.join("codes.txt"), codes)?;
+    let seconds = start.elapsed().as_secs_f64();
+    println!(
+        "{} portraits in {seconds:.1} s: {}",
+        profiles.len(),
+        options.output.display()
+    );
+    Ok(())
+}

@@ -1,0 +1,609 @@
+//! Taking the picture.
+
+use face_core::{Face, HeadTopology};
+use glam::DVec3;
+use wgpu::{BindingResource, Color, LoadOp, StoreOp, TextureFormat, TextureUsages, TextureView};
+
+use crate::PORTRAIT_FORMAT;
+use crate::camera::{Camera, FAR, FIELD_OF_VIEW, Lens, NEAR, View};
+use crate::casters::{Casters, Draw, Stage, StrandCaster, solid};
+use crate::lighting::{
+    KEY_SIZE, SKIN_TABLE, VOLUME_RADIUS, diffuse_harmonics, key_direction, light_matrix,
+    rim_direction, set_environment, set_lights, skin_table,
+};
+use crate::model::{FaceData, Loader, StrandDetail, index_buffer, neighbor_buffer};
+use crate::occlusion::{color_pass, depth_attachment, shadow_pass};
+use crate::pipelines::{DEPTH_FORMAT, DISTANCE_FORMAT, Pipelines, SAMPLES, SCENE_FORMAT};
+use crate::readback::Readback;
+use crate::shaders::{Program, Programs};
+use crate::uniforms::{Arena, Uniforms};
+
+/// Materials of the mesh shader.
+mod material {
+    pub const SKIN: i32 = 0;
+    pub const EYE: i32 = 1;
+    pub const TEETH: i32 = 2;
+    pub const TONGUE: i32 = 3;
+    pub const CORNEA: i32 = 5;
+    pub const JERSEY: i32 = 6;
+    pub const FRAME: i32 = 7;
+    pub const LENS: i32 = 8;
+    pub const BUN: i32 = 9;
+    pub const LASH: i32 = 13;
+    pub const TEAR_LINE: i32 = 14;
+}
+
+/// Occlusion comes from the vertex under the root of the lash.
+const OCCLUSION_AT_ROOT: i32 = -1;
+const NO_OCCLUSION: i32 = -2;
+
+/// Largest pixel (m) at which eyelashes are still visible.
+const LASH_PIXEL: f64 = 0.0009;
+
+pub(crate) struct Samplers {
+    pub nearest: wgpu::Sampler,
+    pub linear: wgpu::Sampler,
+    pub compare: wgpu::Sampler,
+}
+
+/// Images whose size depends on the portrait.
+struct Targets {
+    width: u32,
+    height: u32,
+    key_shadow: wgpu::Texture,
+    rim_shadow: wgpu::Texture,
+    scene: TextureView,
+    scene_depth: TextureView,
+    color: TextureView,
+    distance: TextureView,
+    blur: wgpu::Texture,
+}
+
+fn texture(
+    device: &wgpu::Device,
+    [width, height]: [u32; 2],
+    format: TextureFormat,
+    samples: u32,
+    usage: TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("face image"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: usage | TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    })
+}
+
+impl Targets {
+    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let make = |size, format, samples| {
+            texture(
+                device,
+                size,
+                format,
+                samples,
+                TextureUsages::TEXTURE_BINDING,
+            )
+        };
+        let view = |texture: wgpu::Texture| texture.create_view(&Default::default());
+        let full = [width, height];
+        let shadow = if width.max(height) <= 320 { 1024 } else { 2048 };
+        Self {
+            width,
+            height,
+            key_shadow: make([shadow; 2], DEPTH_FORMAT, 1),
+            rim_shadow: make([shadow / 2; 2], DEPTH_FORMAT, 1),
+            scene: view(texture(
+                device,
+                full,
+                SCENE_FORMAT,
+                SAMPLES,
+                TextureUsages::empty(),
+            )),
+            scene_depth: view(make(full, DEPTH_FORMAT, SAMPLES)),
+            color: view(make(full, SCENE_FORMAT, 1)),
+            distance: view(make(full, DISTANCE_FORMAT, 1)),
+            blur: make(full.map(|side| side.div_ceil(2)), SCENE_FORMAT, 1),
+        }
+    }
+}
+
+/// Draws portraits on one graphics device.
+pub struct Renderer {
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
+    pub(crate) topology: HeadTopology,
+    pub(crate) programs: Programs,
+    pub(crate) pipelines: Pipelines,
+    pub(crate) samplers: Samplers,
+    pub(crate) head_indices: wgpu::Buffer,
+    pub(crate) head_neighbors: wgpu::Buffer,
+    pub(crate) occlusion_depths: wgpu::Texture,
+    skin_table: TextureView,
+    diffuse: [f64; 27],
+    targets: Option<Targets>,
+}
+
+/// A face in graphics memory, ready to be drawn from any side.
+pub struct FaceModel {
+    face: FaceData,
+    occlusion: TextureView,
+}
+
+/// Focus distance, blur strength and lash visibility for one view.
+struct Focus {
+    distance: f64,
+    /// Size of one pixel at the eyes (m).
+    eye_pixel: f64,
+}
+
+impl Focus {
+    /// Focus on the nearer eye, or on the head when seen from behind.
+    fn new(face: &FaceData, lens: &Lens, height: u32) -> Self {
+        let [a, b] = face.eye_apexes.map(|apex| lens.depth(apex));
+        let (near, far) = (a.min(b), a.max(b));
+        let eyes = near + (far - near) * 0.35;
+        let center = lens.depth(DVec3::from(face_core::HEAD_CENTER));
+        let behind = ((eyes - center) / 0.05).clamp(0.0, 1.0);
+        let behind = behind * behind * (3.0 - 2.0 * behind);
+        let distance = eyes + (center - 0.06 - eyes) * behind;
+        let eye_pixel = 2.0 * distance * (FIELD_OF_VIEW / 2.0).tan() / f64::from(height);
+        Self {
+            distance,
+            eye_pixel,
+        }
+    }
+}
+
+fn hash(value: u32) -> u32 {
+    let state = value.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277_803_737);
+    (word >> 22) ^ word
+}
+
+/// Film grain that is the same every time the same picture is taken.
+fn grain_seed(seed: u32, camera: Camera) -> u32 {
+    [camera.yaw, camera.pitch, camera.distance]
+        .iter()
+        .fold(hash(seed), |state, value| {
+            hash(state ^ (value * 10_000.0).round() as i32 as u32)
+        })
+}
+
+impl Renderer {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, topology: &HeadTopology) -> Self {
+        let programs = Programs::new(device);
+        let sampler = |filter, compare| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("face sampler"),
+                mag_filter: filter,
+                min_filter: filter,
+                compare,
+                ..Default::default()
+            })
+        };
+        let skin = texture(
+            device,
+            [SKIN_TABLE as u32; 2],
+            TextureFormat::Rgba8Unorm,
+            1,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        );
+        queue.write_texture(
+            skin.as_image_copy(),
+            &skin_table(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(SKIN_TABLE as u32 * 4),
+                rows_per_image: None,
+            },
+            skin.size(),
+        );
+        Self {
+            pipelines: Pipelines::new(device, &programs),
+            samplers: Samplers {
+                nearest: sampler(wgpu::FilterMode::Nearest, None),
+                linear: sampler(wgpu::FilterMode::Linear, None),
+                compare: sampler(
+                    wgpu::FilterMode::Linear,
+                    Some(wgpu::CompareFunction::LessEqual),
+                ),
+            },
+            head_indices: index_buffer(device, &topology.indices),
+            head_neighbors: neighbor_buffer(device, &topology.neighbors),
+            occlusion_depths: Self::occlusion_depths(device),
+            skin_table: skin.create_view(&Default::default()),
+            diffuse: diffuse_harmonics(),
+            targets: None,
+            topology: topology.clone(),
+            programs,
+            device: device.clone(),
+            queue: queue.clone(),
+        }
+    }
+
+    /// Move a face to graphics memory and work out its soft shadows.
+    pub fn load(&self, face: &Face) -> FaceModel {
+        let loader = Loader {
+            device: &self.device,
+            topology: &self.topology,
+            mesh_layout: &self.programs.mesh.layout,
+            hair_layout: &self.programs.hair.layout,
+        };
+        let face = loader.load(face);
+        let occlusion = self.bake_occlusion(&face);
+        FaceModel { face, occlusion }
+    }
+
+    /// Bind group with uniforms at binding 0 and `others` after them.
+    pub(crate) fn bind(
+        &self,
+        layout: &wgpu::BindGroupLayout,
+        program: &Program,
+        uniforms: &wgpu::Buffer,
+        others: &[BindingResource],
+    ) -> wgpu::BindGroup {
+        let uniforms = BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: uniforms,
+            offset: 0,
+            size: wgpu::BufferSize::new(program.layout.size as u64),
+        });
+        let entries: Vec<_> = std::iter::once(uniforms)
+            .chain(others.iter().cloned())
+            .enumerate()
+            .map(|(binding, resource)| wgpu::BindGroupEntry {
+                binding: binding as u32,
+                resource,
+            })
+            .collect();
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("face inputs"),
+            layout,
+            entries: &entries,
+        })
+    }
+
+    /// Take a portrait. The texture has [`PORTRAIT_FORMAT`], top row first.
+    pub fn draw(&mut self, model: &FaceModel, view: View) -> wgpu::Texture {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let view = View {
+            camera: view.camera.clamped(),
+            width: view.width.clamp(1, limit),
+            height: view.height.clamp(1, limit),
+        };
+        let targets = match self.targets.take() {
+            Some(targets) if (targets.width, targets.height) == (view.width, view.height) => {
+                targets
+            }
+            _ => Targets::new(&self.device, view.width, view.height),
+        };
+        let portrait = self.draw_into(model, view, &targets);
+        self.targets = Some(targets);
+        portrait
+    }
+
+    /// Start copying a portrait to main memory.
+    pub fn read(&self, portrait: &wgpu::Texture) -> Readback {
+        Readback::start(&self.device, &self.queue, portrait)
+    }
+
+    fn draw_into(&self, model: &FaceModel, view: View, targets: &Targets) -> wgpu::Texture {
+        let FaceModel { face, occlusion } = model;
+        let lens = Lens::new(&view);
+        let focus = Focus::new(face, &lens, view.height);
+        let lashes = focus.eye_pixel < LASH_PIXEL;
+        let detail = StrandDetail::for_size(view.width, view.height);
+        let key = lens.to_world(key_direction());
+        let rim = lens.to_world(rim_direction());
+
+        let mut arena = Arena::default();
+        let stage = Stage {
+            layout: &self.programs.depth.layout,
+            indices: &self.head_indices,
+            parts: &self.topology.parts,
+        };
+        let casters = |strands, width, coverage| {
+            Option::as_ref(strands).map(|strands| StrandCaster {
+                strands,
+                index_count: detail.index_count(strands),
+                width_scale: detail.width_scale() * width,
+                coverage,
+            })
+        };
+        let key_casters = Casters {
+            strands: [
+                casters(&face.hair, 4.0, 0.9),
+                casters(&face.beard, 1.5, 0.85),
+                casters(&face.brows, 1.5, 0.85),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            lashes,
+            eyes: false,
+            envelope: face.hair.is_none(),
+            skip_socket: true,
+        };
+        let rim_casters = Casters {
+            strands: Vec::new(),
+            lashes: false,
+            eyes: false,
+            envelope: true,
+            skip_socket: true,
+        };
+        let shadows = &self.pipelines.light_shadows;
+        let [key_size, rim_size] = [&targets.key_shadow, &targets.rim_shadow].map(|t| t.width());
+        let key_draws = stage.casters(&mut arena, shadows, face, key, key_size, &key_casters);
+        let rim_draws = stage.casters(&mut arena, shadows, face, rim, rim_size, &rim_casters);
+
+        // Values shared by the mesh and the hair shader.
+        let mut common = Uniforms::new(&self.programs.mesh.layout);
+        common
+            .set("uProjection", &lens.projection.to_cols_array())
+            .set("uView", &lens.view.to_cols_array())
+            .set("uCameraPosition", &lens.eye.to_array())
+            .set(
+                "uViewport",
+                &[f64::from(view.width), f64::from(view.height)],
+            )
+            .set("uKeyLightMatrix", &light_matrix(key).to_cols_array())
+            .set("uRimLightMatrix", &light_matrix(rim).to_cols_array())
+            .set(
+                "uShadowParams",
+                &[
+                    1.0,
+                    1.0 / f64::from(key_size),
+                    KEY_SIZE,
+                    2.0 * VOLUME_RADIUS,
+                ],
+            )
+            .set(
+                "uRimShadowParams",
+                &[1.0, 1.0 / f64::from(rim_size), 0.0, 2.0 * VOLUME_RADIUS],
+            );
+        set_lights(&mut common, &self.diffuse);
+
+        let mut paper = Uniforms::new(&self.programs.background.layout);
+        paper
+            .set("uPaper", &face.paper)
+            .set("uAspect", &[f64::from(view.width) / f64::from(view.height)]);
+        let paper = arena.push(&paper);
+
+        let draws = self.scene(&mut arena, face, &common, key, detail, lashes);
+
+        // Small pictures stay sharp.
+        let blurred = view.width.min(view.height) >= 321;
+        let height = f64::from(view.height);
+        let depth_of_field = match blurred {
+            true => [1.0, focus.distance, 0.015 * height, 0.006 * height],
+            false => [0.0; 4],
+        };
+        let mut blur = Uniforms::new(&self.programs.blur.layout);
+        let half = [targets.blur.width(), targets.blur.height()].map(f64::from);
+        blur.set("uTexel", &[1.0 / f64::from(view.width), 1.0 / height])
+            .set("uOutputSize", &half)
+            .set("uDof", &depth_of_field)
+            .set("uClip", &[NEAR, FAR]);
+        let blur = arena.push(&blur);
+        let grain = if view.width.min(view.height) <= 320 {
+            0.006
+        } else {
+            0.018
+        };
+        let mut finish = Uniforms::new(&self.programs.composite.layout);
+        finish
+            .set("uVignette", &[0.2, 2.4])
+            .set("uGrainAmplitude", &[grain])
+            .set_int("uGrainSeed", &[grain_seed(face.seed, view.camera) as i32])
+            .set("uDof", &depth_of_field)
+            .set("uClip", &[NEAR, FAR]);
+        let finish = arena.push(&finish);
+
+        let buffer = arena.upload(&self.device);
+        let layouts = &self.pipelines.layouts;
+        let shadow_bindings = self.bind(&layouts.shadow, &self.programs.depth, &buffer, &[]);
+        let key_view = targets.key_shadow.create_view(&Default::default());
+        let rim_view = targets.rim_shadow.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        for (view, draws) in [(&key_view, &key_draws), (&rim_view, &rim_draws)] {
+            let mut pass = shadow_pass(&mut encoder, view);
+            for draw in draws {
+                draw.record(&mut pass, &shadow_bindings);
+            }
+        }
+
+        let view_of = BindingResource::TextureView;
+        let nearest = BindingResource::Sampler(&self.samplers.nearest);
+        let linear = BindingResource::Sampler(&self.samplers.linear);
+        let inputs = [
+            nearest.clone(),
+            linear.clone(),
+            BindingResource::Sampler(&self.samplers.compare),
+            view_of(occlusion),
+            view_of(&key_view),
+            view_of(&key_view),
+            view_of(&rim_view),
+            view_of(&self.skin_table),
+        ];
+        let programs = &self.programs;
+        let [mesh_bindings, hair_bindings, paper_bindings] =
+            [&programs.mesh, &programs.hair, &programs.background]
+                .map(|program| self.bind(&layouts.scene, program, &buffer, &inputs));
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("face scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.scene,
+                    depth_slice: None,
+                    resolve_target: Some(&targets.color),
+                    ops: wgpu::Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(depth_attachment(
+                    &targets.scene_depth,
+                    StoreOp::Store,
+                )),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipelines.background);
+            pass.set_bind_group(0, &paper_bindings, &[paper]);
+            pass.draw(0..3, 0..1);
+            for draw in &draws {
+                let hair = std::ptr::eq(draw.pipeline, &self.pipelines.hair);
+                draw.record(
+                    &mut pass,
+                    if hair { &hair_bindings } else { &mesh_bindings },
+                );
+            }
+        }
+
+        // Without a blur pass the shader never reads the blurred image.
+        let blur_view = targets.blur.create_view(&Default::default());
+        if blurred {
+            let copy = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("face depth copy"),
+                layout: &layouts.depth_copy,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: view_of(&targets.scene_depth),
+                }],
+            });
+            let mut pass = color_pass(&mut encoder, &targets.distance, LoadOp::Clear(Color::BLACK));
+            pass.set_pipeline(&self.pipelines.depth_copy);
+            pass.set_bind_group(0, &copy, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let portrait = texture(
+            &self.device,
+            [view.width, view.height],
+            PORTRAIT_FORMAT,
+            1,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+        );
+        let portrait_view = portrait.create_view(&Default::default());
+        let mut screen = |target, pipeline, program, uniforms: u32, blur| {
+            let inputs = [
+                nearest.clone(),
+                linear.clone(),
+                view_of(&targets.color),
+                view_of(&targets.distance),
+                view_of(blur),
+            ];
+            let bindings = self.bind(&layouts.post, program, &buffer, &inputs);
+            let mut pass = color_pass(&mut encoder, target, LoadOp::Clear(Color::BLACK));
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bindings, &[uniforms]);
+            pass.draw(0..3, 0..1);
+        };
+        if blurred {
+            // The blur shader does not read its own output; any image fills the slot.
+            screen(
+                &blur_view,
+                &self.pipelines.blur,
+                &programs.blur,
+                blur,
+                &targets.color,
+            );
+        }
+        screen(
+            &portrait_view,
+            &self.pipelines.composite,
+            &programs.composite,
+            finish,
+            &blur_view,
+        );
+        self.queue.submit([encoder.finish()]);
+        portrait
+    }
+
+    /// Draw calls of the picture itself, in order.
+    fn scene<'a>(
+        &'a self,
+        arena: &mut Arena,
+        face: &'a FaceData,
+        common: &Uniforms,
+        key: DVec3,
+        detail: StrandDetail,
+        lashes: bool,
+    ) -> Vec<Draw<'a>> {
+        let pipelines = &self.pipelines;
+        let mut look = face.look.clone();
+        look.adopt(common)
+            .set("uStrandRootFactor", &[0.55])
+            .set("uStrandMinPixels", &[0.75])
+            .set("uSkinLutCurvature", &[1.0]);
+        set_environment(&mut look);
+        let mut mesh = |component: i32, occlusion: i32| {
+            look.set_int("uComponent", &[component])
+                .set_int("uAo", &[occlusion, 1])
+                .set_int("uStrand", &[(component == material::LASH).into()]);
+            arena.push(&look)
+        };
+        let parts = &self.topology.parts;
+        let head = |pipeline, range: &std::ops::Range<u32>, uniforms| Draw {
+            pipeline,
+            vertices: &face.head,
+            indices: &self.head_indices,
+            range: range.clone(),
+            uniforms,
+        };
+
+        let mut draws = Vec::new();
+        for (range, component) in [
+            (&parts.skin, material::SKIN),
+            (&parts.eyes, material::EYE),
+            (&parts.teeth, material::TEETH),
+            (&parts.tongue, material::TONGUE),
+        ] {
+            draws.push(head(&pipelines.mesh, range, mesh(component, 0)));
+        }
+        let blocks = &face.blocks;
+        for (part, component, block) in [
+            (Some(&face.bust), material::JERSEY, blocks.bust),
+            (face.bun.as_ref(), material::BUN, blocks.bun),
+            (face.frames.as_ref(), material::FRAME, blocks.frames),
+        ] {
+            if let Some(part) = part {
+                draws.push(solid(&pipelines.mesh, part, mesh(component, block as i32)));
+            }
+        }
+        // Blended glass goes last, on top of everything it can cover.
+        let lash = mesh(material::LASH, OCCLUSION_AT_ROOT);
+        let cornea = mesh(material::CORNEA, 0);
+        let tear_line = mesh(material::TEAR_LINE, OCCLUSION_AT_ROOT);
+        let lens = mesh(material::LENS, NO_OCCLUSION);
+
+        for strands in [&face.brows, &face.beard, &face.hair].into_iter().flatten() {
+            let mut look = strands.look.clone();
+            look.adopt(common)
+                .set("uKeyWorld", &key.to_array())
+                .set("uStrandWidthScale", &[detail.width_scale()]);
+            draws.push(Draw {
+                pipeline: &pipelines.hair,
+                vertices: &strands.vertices,
+                indices: &strands.indices,
+                range: 0..detail.index_count(strands),
+                uniforms: arena.push(&look),
+            });
+        }
+        if lashes {
+            draws.push(solid(&pipelines.lashes, &face.lashes, lash));
+        }
+        draws.push(head(&pipelines.glass, &parts.cornea, cornea));
+        draws.push(solid(&pipelines.glass, &face.tear_line, tear_line));
+        if let Some(lenses) = &face.lenses {
+            draws.push(solid(&pipelines.glass, lenses, lens));
+        }
+        draws
+    }
+}

@@ -1,0 +1,431 @@
+//! Fixed drawing setups.
+
+use std::mem::{offset_of, size_of};
+
+use face_core::StrandVertex;
+use wgpu::{
+    BindingType, BlendComponent, BlendFactor, BlendState, CompareFunction, DepthBiasState,
+    PrimitiveTopology, SamplerBindingType, TextureFormat, TextureSampleType, TextureViewDimension,
+    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+};
+
+use crate::PORTRAIT_FORMAT;
+use crate::model::MeshVertex;
+use crate::shaders::{Program, Programs, depth_copy};
+
+pub const SCENE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+pub const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
+/// Depth as plain numbers, for the lens blur.
+pub const DISTANCE_FORMAT: TextureFormat = TextureFormat::R32Float;
+pub const OCCLUSION_FORMAT: TextureFormat = TextureFormat::R8Unorm;
+pub const SAMPLES: u32 = 4;
+
+const fn attribute(location: u32, format: VertexFormat, offset: usize) -> VertexAttribute {
+    VertexAttribute {
+        format,
+        offset: offset as u64,
+        shader_location: location,
+    }
+}
+
+const MESH_VERTEX: VertexBufferLayout = VertexBufferLayout {
+    array_stride: size_of::<MeshVertex>() as u64,
+    step_mode: VertexStepMode::Vertex,
+    attributes: &[
+        attribute(0, VertexFormat::Float32x3, offset_of!(MeshVertex, position)),
+        attribute(1, VertexFormat::Float32x3, offset_of!(MeshVertex, normal)),
+        attribute(2, VertexFormat::Float32x2, offset_of!(MeshVertex, uv)),
+        attribute(3, VertexFormat::Unorm8x4, offset_of!(MeshVertex, fields)),
+        attribute(
+            4,
+            VertexFormat::Unorm8x4,
+            offset_of!(MeshVertex, fields) + 4,
+        ),
+        attribute(
+            5,
+            VertexFormat::Unorm8x4,
+            offset_of!(MeshVertex, fields) + 8,
+        ),
+        attribute(
+            6,
+            VertexFormat::Unorm8x4,
+            offset_of!(MeshVertex, fields) + 12,
+        ),
+        attribute(
+            7,
+            VertexFormat::Unorm8x4,
+            offset_of!(MeshVertex, fields) + 16,
+        ),
+        attribute(8, VertexFormat::Float32x4, offset_of!(MeshVertex, surface)),
+        attribute(9, VertexFormat::Float32x3, offset_of!(MeshVertex, template)),
+        attribute(10, VertexFormat::Float32, offset_of!(MeshVertex, root)),
+        attribute(
+            11,
+            VertexFormat::Float32x2,
+            offset_of!(MeshVertex, facial_density),
+        ),
+    ],
+};
+
+const HAIR_VERTEX: VertexBufferLayout = VertexBufferLayout {
+    array_stride: size_of::<StrandVertex>() as u64,
+    step_mode: VertexStepMode::Vertex,
+    attributes: &[
+        attribute(
+            0,
+            VertexFormat::Float32x3,
+            offset_of!(StrandVertex, position),
+        ),
+        attribute(
+            1,
+            VertexFormat::Float32x3,
+            offset_of!(StrandVertex, tangent),
+        ),
+        attribute(2, VertexFormat::Float32x3, offset_of!(StrandVertex, uv)),
+        attribute(3, VertexFormat::Uint32, offset_of!(StrandVertex, root)),
+        attribute(
+            4,
+            VertexFormat::Float32x4,
+            offset_of!(StrandVertex, surface),
+        ),
+    ],
+};
+
+/// The shadow shader reads both kinds of vertices.
+const SHADOW_MESH: VertexBufferLayout = VertexBufferLayout {
+    attributes: &[
+        MESH_VERTEX.attributes[0],
+        MESH_VERTEX.attributes[1],
+        MESH_VERTEX.attributes[2],
+        MESH_VERTEX.attributes[4],
+        MESH_VERTEX.attributes[8],
+    ],
+    ..MESH_VERTEX
+};
+
+const SHADOW_HAIR: VertexBufferLayout = VertexBufferLayout {
+    attributes: &[
+        HAIR_VERTEX.attributes[0],
+        HAIR_VERTEX.attributes[1],
+        attribute(2, VertexFormat::Float32x2, offset_of!(StrandVertex, uv)),
+        // Not read for strands.
+        attribute(
+            4,
+            VertexFormat::Float32x4,
+            offset_of!(StrandVertex, surface),
+        ),
+        attribute(
+            8,
+            VertexFormat::Float32x4,
+            offset_of!(StrandVertex, surface),
+        ),
+    ],
+    ..HAIR_VERTEX
+};
+
+const POINTS: VertexBufferLayout = VertexBufferLayout {
+    attributes: MESH_VERTEX.attributes.split_at(2).0,
+    ..MESH_VERTEX
+};
+
+const NEIGHBORS: VertexBufferLayout = VertexBufferLayout {
+    array_stride: 32,
+    step_mode: VertexStepMode::Vertex,
+    attributes: &[
+        attribute(0, VertexFormat::Sint32x4, 0),
+        attribute(1, VertexFormat::Sint32x4, 16),
+    ],
+};
+
+/// Depth-only pipelines for one kind of shadow map.
+pub struct ShadowPipelines {
+    pub mesh: wgpu::RenderPipeline,
+    pub hair: wgpu::RenderPipeline,
+}
+
+pub struct Layouts {
+    pub scene: wgpu::BindGroupLayout,
+    pub shadow: wgpu::BindGroupLayout,
+    pub occlusion: wgpu::BindGroupLayout,
+    pub smooth: wgpu::BindGroupLayout,
+    pub depth_copy: wgpu::BindGroupLayout,
+    pub post: wgpu::BindGroupLayout,
+}
+
+pub struct Pipelines {
+    pub layouts: Layouts,
+    pub background: wgpu::RenderPipeline,
+    pub mesh: wgpu::RenderPipeline,
+    pub lashes: wgpu::RenderPipeline,
+    pub glass: wgpu::RenderPipeline,
+    pub hair: wgpu::RenderPipeline,
+    pub light_shadows: ShadowPipelines,
+    pub occlusion_shadows: ShadowPipelines,
+    pub occlusion: wgpu::RenderPipeline,
+    pub smooth: wgpu::RenderPipeline,
+    pub depth_copy: wgpu::RenderPipeline,
+    pub blur: wgpu::RenderPipeline,
+    pub composite: wgpu::RenderPipeline,
+}
+
+/// What differs between pipelines; the rest is common to all.
+struct Setup<'a> {
+    name: &'a str,
+    layout: &'a wgpu::BindGroupLayout,
+    vertex: (&'a wgpu::ShaderModule, &'a str),
+    fragment: (&'a wgpu::ShaderModule, &'a str),
+    buffer: Option<VertexBufferLayout<'a>>,
+    topology: PrimitiveTopology,
+    color: Option<TextureFormat>,
+    blend: Option<BlendState>,
+    /// Depth comparison and whether depth is written.
+    depth: Option<(CompareFunction, bool)>,
+    bias: DepthBiasState,
+    samples: u32,
+    alpha_to_coverage: bool,
+}
+
+impl<'a> Setup<'a> {
+    fn new(name: &'a str, program: &'a Program, layout: &'a wgpu::BindGroupLayout) -> Self {
+        Self {
+            name,
+            layout,
+            vertex: (&program.vertex, "main"),
+            fragment: (&program.fragment, "main"),
+            buffer: None,
+            topology: PrimitiveTopology::TriangleList,
+            color: None,
+            blend: None,
+            depth: None,
+            bias: DepthBiasState::default(),
+            samples: 1,
+            alpha_to_coverage: false,
+        }
+    }
+
+    fn build(self, device: &wgpu::Device) -> wgpu::RenderPipeline {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(self.name),
+            bind_group_layouts: &[Some(self.layout)],
+            immediate_size: 0,
+        });
+        let targets = self.color.map(|format| {
+            Some(wgpu::ColorTargetState {
+                format,
+                blend: self.blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(self.name),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: self.vertex.0,
+                entry_point: Some(self.vertex.1),
+                compilation_options: Default::default(),
+                buffers: self.buffer.map(Some).as_slice(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: self.topology,
+                ..Default::default()
+            },
+            depth_stencil: self.depth.map(|(compare, write)| wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(write),
+                depth_compare: Some(compare),
+                stencil: Default::default(),
+                bias: self.bias,
+            }),
+            multisample: wgpu::MultisampleState {
+                count: self.samples,
+                mask: !0,
+                alpha_to_coverage_enabled: self.alpha_to_coverage,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: self.fragment.0,
+                entry_point: Some(self.fragment.1),
+                compilation_options: Default::default(),
+                targets: targets.as_slice(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+}
+
+/// Bind group layout: binding 0 is the uniform block, if the shaders have one.
+fn bindings(
+    device: &wgpu::Device,
+    name: &str,
+    uniforms: bool,
+    others: &[BindingType],
+) -> wgpu::BindGroupLayout {
+    let uniforms = uniforms.then_some(BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: true,
+        min_binding_size: None,
+    });
+    let entries: Vec<_> = uniforms
+        .into_iter()
+        .chain(others.iter().copied())
+        .enumerate()
+        .map(|(binding, ty)| wgpu::BindGroupLayoutEntry {
+            binding: binding as u32,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty,
+            count: None,
+        })
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(name),
+        entries: &entries,
+    })
+}
+
+impl Pipelines {
+    pub fn new(device: &wgpu::Device, programs: &Programs) -> Self {
+        let texture = |sample_type, view_dimension, multisampled| BindingType::Texture {
+            sample_type,
+            view_dimension,
+            multisampled,
+        };
+        let flat = TextureViewDimension::D2;
+        let smooth = texture(TextureSampleType::Float { filterable: true }, flat, false);
+        let plain = texture(TextureSampleType::Float { filterable: false }, flat, false);
+        let shadow = texture(TextureSampleType::Depth, flat, false);
+        let nearest = BindingType::Sampler(SamplerBindingType::NonFiltering);
+        let linear = BindingType::Sampler(SamplerBindingType::Filtering);
+        let compare = BindingType::Sampler(SamplerBindingType::Comparison);
+        let depths = texture(
+            TextureSampleType::Depth,
+            TextureViewDimension::D2Array,
+            false,
+        );
+        let samples = texture(TextureSampleType::Depth, flat, true);
+        let layouts = Layouts {
+            scene: bindings(
+                device,
+                "face scene",
+                true,
+                &[
+                    nearest, linear, compare, plain, shadow, plain, shadow, smooth,
+                ],
+            ),
+            shadow: bindings(device, "face shadows", true, &[]),
+            occlusion: bindings(device, "face occlusion", true, &[compare, depths]),
+            smooth: bindings(device, "face occlusion smoothing", true, &[nearest, plain]),
+            depth_copy: bindings(device, "face depth copy", false, &[samples]),
+            post: bindings(
+                device,
+                "face finish",
+                true,
+                &[nearest, linear, smooth, plain, smooth],
+            ),
+        };
+
+        let scene = |name, program, depth| Setup {
+            color: Some(SCENE_FORMAT),
+            depth: Some(depth),
+            samples: SAMPLES,
+            ..Setup::new(name, program, &layouts.scene)
+        };
+        let solid = (CompareFunction::LessEqual, true);
+        let mesh = |name, depth| Setup {
+            buffer: Some(MESH_VERTEX),
+            ..scene(name, &programs.mesh, depth)
+        };
+        let over = BlendComponent {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let shadows = |constant, slope_scale| {
+            let pipeline = |buffer| {
+                Setup {
+                    buffer: Some(buffer),
+                    depth: Some((CompareFunction::Less, true)),
+                    bias: DepthBiasState {
+                        constant,
+                        slope_scale,
+                        clamp: 0.0,
+                    },
+                    ..Setup::new("face shadows", &programs.depth, &layouts.shadow)
+                }
+                .build(device)
+            };
+            ShadowPipelines {
+                mesh: pipeline(SHADOW_MESH),
+                hair: pipeline(SHADOW_HAIR),
+            }
+        };
+        let points = |name, program, layout, buffer| {
+            Setup {
+                buffer: Some(buffer),
+                topology: PrimitiveTopology::PointList,
+                color: Some(OCCLUSION_FORMAT),
+                ..Setup::new(name, program, layout)
+            }
+            .build(device)
+        };
+        let screen = |name, program, format| {
+            Setup {
+                color: Some(format),
+                ..Setup::new(name, program, &layouts.post)
+            }
+            .build(device)
+        };
+        let copy = depth_copy(device);
+        Self {
+            background: scene(
+                "face background",
+                &programs.background,
+                (CompareFunction::Always, false),
+            )
+            .build(device),
+            mesh: mesh("face mesh", solid).build(device),
+            lashes: Setup {
+                alpha_to_coverage: true,
+                ..mesh("face lashes", solid)
+            }
+            .build(device),
+            glass: Setup {
+                blend: Some(BlendState {
+                    color: over,
+                    alpha: over,
+                }),
+                ..mesh("face glass", (CompareFunction::LessEqual, false))
+            }
+            .build(device),
+            hair: Setup {
+                buffer: Some(HAIR_VERTEX),
+                alpha_to_coverage: true,
+                ..scene("face hair", &programs.hair, solid)
+            }
+            .build(device),
+            light_shadows: shadows(2, 1.1),
+            occlusion_shadows: shadows(3, 1.5),
+            occlusion: points(
+                "face occlusion",
+                &programs.occlusion,
+                &layouts.occlusion,
+                POINTS,
+            ),
+            smooth: points(
+                "face occlusion smoothing",
+                &programs.smooth,
+                &layouts.smooth,
+                NEIGHBORS,
+            ),
+            depth_copy: Setup {
+                vertex: (&copy, "vertex"),
+                fragment: (&copy, "fragment"),
+                color: Some(DISTANCE_FORMAT),
+                ..Setup::new("face depth copy", &programs.blur, &layouts.depth_copy)
+            }
+            .build(device),
+            blur: screen("face blur", &programs.blur, SCENE_FORMAT),
+            composite: screen("face composite", &programs.composite, PORTRAIT_FORMAT),
+            layouts,
+        }
+    }
+}

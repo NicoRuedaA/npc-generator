@@ -1,0 +1,859 @@
+//! Scalp hair grown strand by strand.
+//!
+//! A few thousand guide strands grow through a combing field with the head,
+//! the neck and the shoulders as obstacles; every visible strand interpolates
+//! its three nearest guides and adds its own variation.
+
+mod collision;
+mod groom;
+mod scalp;
+mod structures;
+
+use std::f64::consts::TAU;
+
+pub use collision::HEAD_CENTER;
+use collision::{CLEARANCE, HeadMap, NECK_AXIS, NeckField, ShoulderField, atan2, reach};
+pub use groom::Parting;
+use groom::{Comb, GROOMS, Groom};
+use scalp::Root;
+pub(crate) use scalp::{Scalp, ScalpFields, spaced};
+use structures::BraidRow;
+
+use crate::appearance::{HairPattern, HairStyle};
+use crate::math::{
+    Vec3, add, cross, dot, length, lerp, lerp3, normalize_or, scale, smoothstep, sub, wide,
+};
+use crate::mesh::{
+    Detail, REDUCED_FRACTION, StrandBuilder, StrandLook, StrandMesh, Taper, surface_point,
+};
+use crate::outfit::{Bun, Bust};
+use crate::random::{RandomStream, hash_unit};
+
+const KIND_SCALP: u8 = 0;
+const KIND_FLYAWAY: u8 = 1;
+const KIND_BABY: u8 = 2;
+const KIND_BRAID: u8 = 3;
+const KIND_BUN: u8 = 4;
+/// Depth of the ear axis (m).
+const EAR_Z: f64 = 0.017451;
+
+/// Millimeters of the scalp field that the hairline is shifted by.
+fn threshold(style: &HairStyle, front_weight: f64, back_weight: f64) -> f64 {
+    style.hairline * front_weight + style.back * back_weight
+}
+
+impl HairStyle {
+    fn threshold_at(&self, front: f64) -> f64 {
+        threshold(
+            self,
+            smoothstep(0.15, 0.85, front),
+            smoothstep(0.05, 0.75, -front),
+        )
+    }
+
+    /// Thickness (mm) of the hair volume.
+    fn thickness_mm(&self, scalp_mm: f64, front: f64) -> f64 {
+        let above = scalp_mm - self.threshold_at(front);
+        if above <= 0.0 {
+            return 0.0;
+        }
+        let volume = self.thickness + self.top * smoothstep(18.0, 60.0, above);
+        let sides = 1.0 - smoothstep(0.15, 0.85, front);
+        let fade = 1.0 - self.fade * sides * (1.0 - smoothstep(8.0, 38.0, above));
+        volume * fade * smoothstep(0.0, 6.0, above)
+    }
+
+    /// Distance (mm) from the skin to the solid envelope that stands in for
+    /// the hair in soft shadows.
+    pub(crate) fn envelope_mm(&self, scalp_mm: f64, front: f64, [x, y, z]: Vec3) -> f64 {
+        let base = self.thickness_mm(scalp_mm, front);
+        if base <= 0.0 {
+            return 0.0;
+        }
+        match self.pattern {
+            HairPattern::SidePart => {
+                let above = scalp_mm - self.threshold_at(front);
+                let crown = smoothstep(16.0, 58.0, above);
+                let part_x = 0.026 + z * 0.045;
+                let swept = 1.0 - smoothstep(part_x - 0.004, part_x + 0.008, x);
+                let part = 1.0 - (-((x - part_x) / 0.007).powi(2)).exp();
+                let crest = (-((x + 0.018) / 0.055).powi(2)).exp();
+                let facing = 0.35 + 0.65 * smoothstep(-0.4, 0.65, front);
+                (2.5 + crown * (4.0 + 25.0 * swept * crest) * facing)
+                    * (0.42 + 0.58 * part)
+                    * smoothstep(0.0, 6.0, above)
+            }
+            HairPattern::CenterPart => {
+                let groove = 0.38 + 0.62 * smoothstep(0.001, 0.013, x.abs());
+                base * groove * (0.9 + 0.25 * smoothstep(-0.2, 0.8, front))
+            }
+            HairPattern::Curly => {
+                let wave = (x * 420.0 + z * 120.0).sin() * (y * 350.0 - z * 230.0).sin();
+                base * (1.0 + 0.2 * wave)
+            }
+            HairPattern::Plain | HairPattern::Braids | HairPattern::Bun => {
+                let wave = (x * 190.0 + z * 120.0).sin() * (y * 110.0 - z * 230.0).sin();
+                base * (1.0 + 0.075 * wave)
+            }
+        }
+    }
+
+    pub(crate) fn has_bun(&self) -> bool {
+        GROOMS[self.index].bun.is_some()
+    }
+
+    /// Softness of the painted hairline (1 is the default).
+    pub fn hairline_softness(&self) -> f64 {
+        GROOMS[self.index].hairline_softness
+    }
+
+    /// Root density painted on the scalp under the strands.
+    pub fn scalp_tint(&self) -> f64 {
+        GROOMS[self.index].scalp_tint
+    }
+}
+
+/// Parting line on the average head: `x = x0 + slope * z`.
+#[derive(Clone, Copy, Debug)]
+pub struct Part {
+    pub kind: Parting,
+    pub x0: f64,
+    pub slope: f64,
+}
+
+/// Head being styled.
+pub(crate) struct Head<'a> {
+    pub positions: &'a [[f32; 3]],
+    pub normals: &'a [[f32; 3]],
+    pub bust: &'a Bust,
+    pub bun: Option<Bun>,
+    /// Height (m) of the highest eyebrow landmark.
+    pub brow_top: f64,
+}
+
+fn front_at(x: f64, z: f64) -> f64 {
+    let dz = z - EAR_Z;
+    let length = (x * x + dz * dz).sqrt();
+    if length > 1e-9 { dz / length } else { 0.0 }
+}
+
+struct Guide {
+    points: Vec<[f32; 3]>,
+    /// Height above the head and distance from its center, per point.
+    heights: Vec<f32>,
+    radii: Vec<f32>,
+    length: f64,
+    /// Length at which the guide meets the face, an ear or the bun.
+    cut: f64,
+    direction: Vec3,
+    radius: f64,
+    side: f64,
+}
+
+struct Stylist<'a> {
+    scalp: &'a Scalp,
+    style: &'a HairStyle,
+    groom: &'static Groom,
+    head: &'a Head<'a>,
+    map: HeadMap<'a>,
+    neck: Option<NeckField>,
+    shoulders: Option<ShoulderField>,
+    seed: u32,
+    salt: u32,
+    whorl: Vec3,
+    part_shift: f64,
+    rows: Vec<BraidRow>,
+}
+
+/// Grow the scalp hair of one head.
+pub(crate) fn grow(
+    scalp: &Scalp,
+    style: &HairStyle,
+    head: &Head,
+    seed: u32,
+    detail: Detail,
+) -> (StrandMesh, Part) {
+    let groom = &GROOMS[style.index];
+    let salt = crate::random::hash_seed(crate::Feature::Hair.assets()[style.index]);
+    let stylist = Stylist::new(scalp, style, groom, head, seed, salt);
+    let reduced = (groom.count as f64 * REDUCED_FRACTION).round() as usize;
+    let wanted = if detail == Detail::Reduced {
+        reduced
+    } else {
+        groom.count
+    };
+    let accepted: Vec<usize> = (0..scalp.roots.len())
+        .filter(|&slot| {
+            let density = stylist.density(&scalp.roots[slot]);
+            density > 0.0 && hash_unit(seed, slot as u32, salt) < density
+        })
+        .take(wanted)
+        .collect();
+
+    let mut guides: Vec<Option<Guide>> = scalp.guides.iter().map(|_| None).collect();
+    let mut strands = StrandBuilder::default();
+    for (order, &slot) in accepted.iter().enumerate() {
+        for (guide, _) in scalp.roots[slot].guides {
+            guides[guide].get_or_insert_with(|| stylist.grow_guide(guide));
+        }
+        stylist.add_strand(&mut strands, &guides, slot, order < reduced);
+    }
+    if let (Some(wrap), Some(bun)) = (&groom.bun, &head.bun) {
+        stylist.wrap_bun(&mut strands, wrap, bun, detail);
+    }
+    if let Some(braids) = &groom.braids {
+        stylist.braid(&mut strands, braids, detail);
+    }
+    // Tips fade over about 8 mm: a fixed fraction would thin out long hair.
+    let longest = groom.length.iter().copied().fold(0.0, f64::max);
+    let tip_fade = 1.0 - (8.0 / longest).clamp(0.04, 0.2);
+    (
+        strands.finish(tip_fade, 0.12 + 0.1 * style.texture),
+        stylist.part(),
+    )
+}
+
+impl<'a> Stylist<'a> {
+    fn new(
+        scalp: &'a Scalp,
+        style: &'a HairStyle,
+        groom: &'static Groom,
+        head: &'a Head<'a>,
+        seed: u32,
+        salt: u32,
+    ) -> Self {
+        let jitter = |index| hash_unit(seed, index, salt ^ 0x51_ed27) - 0.5;
+        let volume = |[x, y, z]: Vec3| {
+            // Height above the average hairline, by azimuth around the ears.
+            let azimuth = atan2(x, z - EAR_Z).abs();
+            let knots = &scalp.hairline;
+            let height = match knots.iter().position(|knot| azimuth <= knot[0]) {
+                None => knots[knots.len() - 1][1],
+                Some(next) => {
+                    let ([a0, h0], [a1, h1]) = (knots[next.max(1) - 1], knots[next.max(1)]);
+                    lerp(h0, h1, (azimuth - a0) / (a1 - a0))
+                }
+            };
+            let scalp_mm = (y - height) * 1000.0;
+            style.thickness_mm(scalp_mm, front_at(x, z)) * groom.volume_scale / 1000.0
+        };
+        let falls = groom.gravity > 0.0;
+        Self {
+            map: HeadMap::new(
+                &scalp.map,
+                head.positions,
+                head.normals,
+                groom.hang > 0.0,
+                volume,
+            ),
+            neck: falls.then(|| NeckField::new(head.positions, &scalp.neck)),
+            shoulders: falls
+                .then(|| ShoulderField::new(head.bust, head.positions, &scalp.shoulders)),
+            whorl: [
+                0.012 + jitter(1) * 0.012,
+                0.392 + jitter(2) * 0.008,
+                -0.036 + jitter(3) * 0.012,
+            ],
+            part_shift: jitter(4) * 0.004,
+            rows: groom
+                .braids
+                .as_ref()
+                .map_or_else(Vec::new, |braids| BraidRow::layout(braids, seed, salt)),
+            scalp,
+            style,
+            groom,
+            head,
+            seed,
+            salt,
+        }
+    }
+
+    fn part(&self) -> Part {
+        let kind = self.groom.part;
+        let (x0, slope) = match kind {
+            Parting::None => (0.0, 0.0),
+            Parting::Side => (0.026 + self.part_shift, 0.045),
+            Parting::Center => (self.part_shift * 0.5, 0.0),
+            Parting::Natural => (0.006 + self.part_shift, 0.0),
+        };
+        Part { kind, x0, slope }
+    }
+
+    /// Signed distance (m) from the parting line.
+    fn part_offset(&self, x: f64, z: f64) -> f64 {
+        let part = self.part();
+        match part.kind {
+            Parting::None => x - self.part_shift * 0.5,
+            _ => x - part.x0 - part.slope * z,
+        }
+    }
+
+    /// Influence of the parting: behind the crown hair falls naturally.
+    fn part_weight(&self, y: f64, z: f64) -> f64 {
+        if self.groom.part == Parting::None {
+            return 0.0;
+        }
+        smoothstep(0.325, 0.36, y) * smoothstep(-0.05, -0.012, z)
+    }
+
+    /// Distance (m) of a root to its parting.
+    fn part_distance(&self, [x, _, z]: Vec3) -> f64 {
+        if self.groom.part == Parting::None {
+            return f64::INFINITY;
+        }
+        self.part_offset(x, z).abs()
+    }
+
+    fn side(&self, [x, _, z]: Vec3) -> f64 {
+        if self.part_offset(x, z) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Height (mm) of a root above the hairline of this style.
+    fn above(&self, root: &Root) -> f64 {
+        let region = &root.region;
+        root.scalp - threshold(self.style, region.hairline_front, region.hairline_back)
+    }
+
+    /// Length (mm) of the cut at a root.
+    fn length(&self, root: &Root) -> f64 {
+        let [top, fringe, side, back, nape] = self.groom.length;
+        let region = &root.region;
+        let mut length = lerp(side, back, region.back);
+        length = lerp(length, nape, region.nape);
+        length = lerp(length, top, region.top);
+        length = lerp(length, fringe, region.fringe);
+        let low = 1.0 - smoothstep(0.0, 40.0, self.above(root));
+        length
+            * lerp(
+                1.0,
+                self.groom.fade_floor,
+                self.style.fade * region.off_front * low,
+            )
+    }
+
+    /// Chance (0..1) that a root carries a strand.
+    fn density(&self, root: &Root) -> f64 {
+        let groom = self.groom;
+        let [x, y, z] = root.position;
+        let above = self.above(root);
+        let edge = above + (root.noise - 0.5) * 3.2;
+        let soft = groom.hairline_softness;
+        if edge <= -2.5 * soft {
+            return 0.0;
+        }
+        let mut density = smoothstep(-2.5 * soft, 4.5 * soft, edge);
+        let low = 1.0 - smoothstep(0.0, 45.0, above);
+        density *= 1.0 - 0.82 * self.style.fade * root.region.off_front * low;
+        // Bare line along the parting.
+        let gap = self.part_distance(root.position);
+        match groom.part {
+            Parting::None => {}
+            Parting::Side => {
+                let weight = smoothstep(-0.03, 0.0, z) * smoothstep(0.33, 0.36, y);
+                density *= lerp(1.0, smoothstep(0.00035, 0.0013, gap), weight);
+            }
+            Parting::Center | Parting::Natural => {
+                let weight = smoothstep(-0.02, 0.02, z) * smoothstep(0.34, 0.375, y);
+                density *= lerp(1.0, smoothstep(0.0003, 0.0012, gap), weight);
+            }
+        }
+        if let Some(braids) = &groom.braids {
+            let gap = structures::row_distance(&self.rows, [x, y, z]) / (braids.band_mm / 1000.0);
+            density *= lerp(1.0, 0.05, smoothstep(0.6, 1.1, gap));
+        }
+        density
+    }
+
+    /// Combing direction at a point for a strand on `side` of the parting.
+    fn comb(&self, point: Vec3, side: f64) -> Vec3 {
+        let [x, y, z] = point;
+        let front = front_at(x, z);
+        let top = smoothstep(0.345, 0.392, y);
+        let fringe = smoothstep(0.3, 0.75, front) * smoothstep(0.328, 0.372, y);
+        let back = smoothstep(0.05, 0.65, -front);
+        // Natural growth swirls out of the crown whorl.
+        let offset = sub(point, self.whorl);
+        let distance = length(offset) + 1e-6;
+        let [gx, gy, gz] = scale(offset, 1.0 / distance);
+        let swirl = (-distance / 0.03).exp() * 0.8;
+        let growth = [gx + swirl * gz, gy, gz - swirl * gx];
+        let front_top = top.max(fringe);
+        match self.groom.comb {
+            Comb::Growth => growth,
+            Comb::Forward => lerp3(growth, [0.1 * side, -0.25, 1.0], front_top * (1.0 - back)),
+            Comb::Quiff => lerp3(growth, [0.0, 0.1 + 0.45 * fringe, -1.0], front_top),
+            Comb::SidePart => {
+                let k = smoothstep(0.33, 0.37, y)
+                    * (1.0 - back * 0.6)
+                    * (0.35 + 0.65 * self.part_weight(y, z));
+                let target = if side < 0.0 {
+                    [-1.0, -0.05, 0.22 - 0.3 * back]
+                } else {
+                    [1.0, -0.55, -0.25]
+                };
+                lerp3(growth, target, k)
+            }
+            Comb::CenterPart => {
+                let away = side * lerp(0.25, 1.0, self.part_weight(y, z)) * (1.0 - back);
+                lerp3(growth, [away, -0.45, -0.18], smoothstep(0.3, 0.37, y))
+            }
+            Comb::Tousled => lerp3(growth, [0.85, -0.3, 0.42], front_top * (1.0 - back)),
+            Comb::Long | Comb::LongSide => {
+                let away = side * 0.9 * lerp(0.2, 1.0, self.part_weight(y, z)) * (1.0 - back);
+                lerp3(
+                    growth,
+                    [away, -0.35, -0.55 - 0.25 * back],
+                    smoothstep(0.3, 0.37, y),
+                )
+            }
+            Comb::Outward => {
+                let offset = sub(point, HEAD_CENTER);
+                let radial = scale(offset, 1.0 / (length(offset) + 1e-9));
+                add(add(radial, scale(growth, 0.35)), [0.0, -0.12, 0.0])
+            }
+            Comb::Bun => match &self.head.bun {
+                Some(bun) => sub(bun.base, point),
+                None => [0.0, 0.2, -1.0],
+            },
+            Comb::Braid => [-x * 1.5, 0.1, -1.0],
+        }
+    }
+
+    fn root_frame(&self, root: &Root) -> (Vec3, Vec3) {
+        let head = self.head;
+        surface_point(
+            head.positions,
+            head.normals,
+            root.corners,
+            wide(root.weights),
+        )
+    }
+
+    /// Grow a guide step by step through the combing field.
+    fn grow_guide(&self, index: usize) -> Guide {
+        let groom = self.groom;
+        let root = &self.scalp.roots[self.scalp.guides[index]];
+        let random = |salt: u32| hash_unit(self.seed, index as u32, self.salt ^ salt);
+        let (origin, normal) = self.root_frame(root);
+        let length_mm = (self.length(root) * (1.0 + groom.jitter) * 1.12).max(1.5);
+        let steps = ((length_mm / (length_mm / 22.0).max(8.0)).ceil() as usize).clamp(3, 36);
+        let total = length_mm / 1000.0;
+        let step = total / steps as f64;
+        let side = self.side(root.position);
+
+        let combed = self.comb(origin, side);
+        let tangent = sub(combed, scale(normal, dot(combed, normal)));
+        let tangent = if length(tangent) < 1e-9 {
+            [0.0, -1.0, 0.0]
+        } else {
+            scale(tangent, 1.0 / length(tangent))
+        };
+        // Hair rises around the whorl, so it stays covered, and lies flat at a parting.
+        let top = smoothstep(0.34, 0.39, origin[1]);
+        let crown = (-length(sub(origin, self.whorl)) / 0.022).exp() * 30.0;
+        let near_part = 1.0 - smoothstep(0.002, 0.009, self.part_distance(root.position));
+        let flat = 1.0 - 0.65 * self.part_weight(root.position[1], root.position[2]) * near_part;
+        let lift =
+            lerp(groom.lift[1], groom.lift[0], top) + crown + (random(0x1b87_3593) - 0.5) * 12.0;
+        let (lift_sin, lift_cos) = (lift * flat).to_radians().sin_cos();
+        let layer = lerp(groom.layer[0], groom.layer[1], random(0x68e3_1da4));
+        let bump = 1.0 + (random(0x5a17_c2e1) - 0.5) * 2.0 * groom.bumps;
+        let ramp = (total * 0.35).min(0.012);
+
+        let from_center = sub(origin, HEAD_CENTER);
+        let radius = length(from_center);
+        let mut guide = Guide {
+            points: vec![crate::math::narrow(origin)],
+            heights: vec![0.0],
+            radii: vec![radius as f32],
+            length: total,
+            cut: f64::INFINITY,
+            direction: scale(from_center, 1.0 / radius),
+            radius,
+            side,
+        };
+        let mut point = origin;
+        let mut heading = add(scale(tangent, lift_cos), scale(normal, lift_sin));
+        let mut falling = false;
+        for k in 1..=steps {
+            let s = k as f64 * step;
+            let up = normalize_or(sub(point, HEAD_CENTER), [0.0; 3]);
+            let mut flow = self.comb(point, side);
+            if groom.tangent {
+                flow = sub(flow, scale(up, dot(flow, up)));
+            }
+            let flow = normalize_or(flow, [0.0; 3]);
+            // Below the widest level hanging hair falls instead of hugging the jaw.
+            falling |= groom.gravity > 0.0 && up[1] < -0.02 && s > 0.02;
+            let follow =
+                groom.follow * smoothstep(0.0, 0.006, s) * if falling { 0.35 } else { 1.0 };
+            heading = lerp3(heading, flow, follow);
+            heading[1] -= groom.gravity
+                * if falling {
+                    0.55
+                } else {
+                    0.12 * smoothstep(0.04, 0.12, s)
+                };
+            heading = normalize_or(heading, [0.0; 3]);
+            let previous = point;
+            point = add(point, scale(heading, step));
+
+            // Stay at this strand's layer of the hair volume.
+            let offset = sub(point, HEAD_CENTER);
+            let r = length(offset);
+            let lookup = self.map.lookup(offset);
+            let surface = self.map.radius(&lookup, reach(s));
+            let volume = self.map.volume(&lookup) * bump;
+            let lowest = CLEARANCE + layer * volume * smoothstep(0.0, ramp, s);
+            let highest = CLEARANCE + volume * 1.08 + 0.0015;
+            let mut height = r - surface;
+            if height < lowest {
+                height = lowest;
+            } else if !falling && height > highest {
+                height = lerp(height, highest, 0.7);
+            }
+            point = add(HEAD_CENTER, scale(offset, (surface + height) / r));
+            if let Some(neck) = &self.neck {
+                neck.keep_outside(&mut point, 0.0015);
+            }
+            let mut resting = None;
+            if let Some(shoulders) = &self.shoulders
+                && point[1] < 0.24
+            {
+                let top = shoulders.height(point[0], point[2]);
+                if top > 0.0 && point[1] < top + 0.003 {
+                    point[1] = top + 0.003;
+                    resting = Some(shoulders);
+                }
+            }
+            heading = normalize_or(sub(point, previous), [0.0; 3]);
+            if let Some(shoulders) = resting {
+                heading = slide(shoulders, point, heading);
+            }
+            guide.points.push(crate::math::narrow(point));
+            guide.heights.push(height as f32);
+            guide.radii.push(length(sub(point, HEAD_CENTER)) as f32);
+            if guide.cut == f64::INFINITY {
+                let in_face =
+                    point[1] < self.head.brow_top + 0.005 && front_at(point[0], point[2]) > 0.6;
+                let in_bun = groom.comb == Comb::Bun
+                    && self
+                        .head
+                        .bun
+                        .is_some_and(|bun| length(sub(point, bun.center)) < bun.radius * 0.92);
+                // Short cuts are trimmed around the ears.
+                let on_ear = groom.hang <= 0.0 && s > 0.004 && self.map.over_ear(offset);
+                if in_face {
+                    guide.cut = (s - step).max(step);
+                } else if in_bun {
+                    guide.cut = s;
+                } else if on_ear {
+                    guide.cut = (s - step).max(step);
+                }
+            }
+        }
+        guide
+    }
+
+    /// Interpolate one strand from the guides around its root.
+    fn add_strand(
+        &self,
+        strands: &mut StrandBuilder,
+        guides: &[Option<Guide>],
+        slot: usize,
+        reduced: bool,
+    ) {
+        let groom = self.groom;
+        let root = &self.scalp.roots[slot];
+        let segments = groom.segments;
+        let (origin, _) = self.root_frame(root);
+        let mut random = RandomStream::new(self.seed, slot as u32, self.salt);
+        let [
+            baby_draw,
+            flyaway_draw,
+            length_draw,
+            baby_length,
+            cut_draw,
+            clump_draw,
+            frizz_draw,
+            a1,
+            a2,
+            b1,
+            b2,
+            curl_radius,
+            curl_phase,
+            layer_draw,
+            width_draw,
+            shade_draw,
+        ]: [f64; 16] = std::array::from_fn(|_| random.next());
+
+        // Finer, shorter hairs soften the hairline.
+        let hairline = 1.0 - smoothstep(0.5, 6.0 * groom.hairline_softness, self.above(root));
+        let baby = hairline > 0.35 && baby_draw < groom.baby * hairline;
+        let flyaway = !baby && flyaway_draw < groom.flyaway;
+        let hang = if baby || flyaway { 0.0 } else { groom.hang };
+        let mut wanted =
+            self.length(root) / 1000.0 * (1.0 + (length_draw - 0.5) * 2.0 * groom.jitter);
+        wanted *= if baby {
+            lerp(0.25, 0.6, baby_length)
+        } else {
+            lerp(1.0, 0.72, hairline)
+        };
+
+        // A few strands cross the parting, so it is never a ruled line.
+        let parted = self.part_weight(root.position[1], root.position[2]) > 0.25;
+        let crossed = parted
+            && self.part_distance(root.position) < 0.0025
+            && hash_unit(self.seed, slot as u32, self.salt ^ 0x2c1b_3c6d) < 0.18;
+        let side = self.side(root.position) * if crossed { -1.0 } else { 1.0 };
+
+        let near = root.guides.map(|(guide, weight)| {
+            let guide = guides[guide]
+                .as_ref()
+                .expect("guides grow before their strands");
+            (
+                guide,
+                weight
+                    * if parted && guide.side != side {
+                        0.02
+                    } else {
+                        1.0
+                    },
+            )
+        });
+        let mut total: f64 = near.iter().map(|(_, weight)| weight).sum();
+        let blended = if near[2].1 / total < 0.25 { 2 } else { 3 };
+        if blended == 2 {
+            total -= near[2].1;
+        }
+        let near = &near[..blended];
+        let mut cut = f64::INFINITY;
+        let mut longest = 0f64;
+        for (guide, weight) in near {
+            if weight / total > 0.2 {
+                cut = cut.min(guide.cut);
+                longest = longest.max(guide.length);
+            }
+        }
+        // Strands stopped by the face end at uneven lengths.
+        if cut < wanted {
+            cut *= 0.7 + 0.3 * cut_draw;
+        }
+        let total_length = wanted.min(cut).min(longest).max(0.0006);
+
+        let from_center = sub(origin, HEAD_CENTER);
+        let root_radius = length(from_center);
+        let up = scale(from_center, 1.0 / root_radius);
+        let turns: Vec<_> = near
+            .iter()
+            .map(|(guide, _)| rotation(guide.direction, up))
+            .collect();
+        let leader = (0..blended).find(|&k| !parted || near[k].0.side == side);
+        let clump = leader.map_or(0.0, |_| {
+            groom.clump * (0.7 + 0.6 * clump_draw) * if baby { 0.2 } else { 1.0 }
+        });
+
+        let mut points = vec![origin];
+        let mut heights = vec![0.0];
+        for p in 1..=segments {
+            let u = p as f64 / segments as f64;
+            let s = u * total_length;
+            // Directions and radii blend separately, so diverging guides never
+            // average into a chord through the head.
+            let (mut direction, mut radius, mut height, mut sum) = ([0.0; 3], 0.0, 0.0, 0.0);
+            let mut led = ([0.0; 3], 0.0);
+            for (k, (guide, weight)) in near.iter().enumerate() {
+                let mut w = weight / total;
+                let fade_from = guide.length * 0.8;
+                if s > fade_from {
+                    w *= 1.0 - 0.97 * smoothstep(fade_from, guide.length, s);
+                }
+                if k == 0 {
+                    w += 1e-9;
+                }
+                let last = guide.points.len() - 2;
+                let along = s / guide.length * (last + 1) as f64;
+                let segment = (along as usize).min(last);
+                let t = along - segment as f64;
+                let place = lerp3(
+                    wide(guide.points[segment]),
+                    wide(guide.points[segment + 1]),
+                    t,
+                );
+                let q = sub(place, HEAD_CENTER);
+                let read = |values: &[f32], t: f64| {
+                    lerp(values[segment].into(), values[segment + 1].into(), t)
+                };
+                let r = read(&guide.radii, t);
+                if Some(k) == leader {
+                    led = (q, r);
+                }
+                let turned = turns[k].map(|row| dot(row, q));
+                direction = add(direction, scale(turned, w));
+                radius += w * r * root_radius / guide.radius;
+                height += w * read(&guide.heights, t.min(1.0));
+                sum += w;
+            }
+            radius /= sum;
+            let pull = if led.1 > 0.0 {
+                clump * u.powf(groom.clump_power)
+            } else {
+                0.0
+            };
+            let keep = scale(direction, (1.0 - pull) / (sum * radius));
+            let direction = add(
+                keep,
+                scale(led.0, if pull > 0.0 { pull / led.1 } else { 0.0 }),
+            );
+            radius += (led.1 - radius) * pull;
+            points.push(add(
+                HEAD_CENTER,
+                scale(direction, radius / length(direction)),
+            ));
+            heights.push(height / sum);
+        }
+
+        // The strand's own deviation: frizz, curl, wave and layer.
+        let kind_scale = if flyaway {
+            5.0
+        } else if baby {
+            0.6
+        } else {
+            1.0
+        };
+        let frizz = groom.frizz / 1000.0 * kind_scale * (0.5 + frizz_draw);
+        let (a1, a2) = ((a1 - 0.5) * 2.0 * frizz, (a2 - 0.5) * 2.0 * frizz);
+        let (b1, b2) = ((b1 - 0.5) * 1.2 * frizz, (b2 - 0.5) * 1.2 * frizz);
+        let clump_id = root.guides[leader.unwrap_or(0)].0 as u32;
+        let shared = |salt: u32| hash_unit(self.seed, clump_id, self.salt ^ salt);
+        let curl = groom.curl.map(|[radius, pitch]| {
+            let pitch = pitch / 1000.0 * (0.8 + 0.4 * shared(0x94d0_49bb));
+            let phase = (shared(0x4cf5_ad43) + 0.25 * curl_phase) * TAU;
+            (
+                radius / 1000.0 * (0.75 + 0.5 * curl_radius),
+                phase,
+                TAU / pitch,
+            )
+        });
+        let wave = groom.wave.map(|[amplitude, wavelength]| {
+            let wavelength = wavelength / 1000.0 * (0.85 + 0.3 * shared(0x6c8e_9cf5));
+            let phase = shared(0x1b56_c4e9) * TAU;
+            (
+                amplitude / 1000.0 * (0.7 + 0.6 * shared(0x62a9_d9ed)),
+                phase,
+                TAU / wavelength,
+            )
+        });
+        let volume = self.map.volume(&self.map.lookup(from_center));
+        let layer = (layer_draw - 0.6) * 0.35 * volume;
+        let margin =
+            0.006 + (-layer).max(0.0) + curl.map_or(0.0, |(radius, ..)| radius) + frizz * 1.5;
+        let mut boost = vec![0f32; segments + 1];
+        for p in 1..=segments {
+            let u = p as f64 / segments as f64;
+            let s = u * total_length;
+            let along = sub(points[(p + 1).min(segments)], points[p - 1]);
+            let along = normalize_or(along, [0.0; 3]);
+            let sideways = cross(along, sub(points[p], HEAD_CENTER));
+            let sideways = normalize_or(sideways, [0.0; 3]);
+            let up = cross(sideways, along);
+            let (u2, u3) = (u * u, u * u * u);
+            let mut across = a1 * u2 + a2 * u3;
+            let mut rise = b1 * u2 + b2 * u3 + if flyaway { frizz * 0.5 * u2 } else { 0.0 };
+            if let Some((radius, phase, rate)) = curl {
+                let (sin, cos) = (phase + s * rate).sin_cos();
+                let ramp = smoothstep(0.0, 0.006, s);
+                across += radius * ramp * cos;
+                rise += radius * ramp * sin;
+            }
+            if let Some((amplitude, phase, rate)) = wave {
+                across += amplitude * smoothstep(0.03, 0.09, s) * (phase + s * rate).sin();
+            }
+            rise += layer * smoothstep(0.0, 0.012, s);
+            let mut point = add(points[p], add(scale(sideways, across), scale(up, rise)));
+
+            let free = point[1];
+            let height = heights[p];
+            if crossed || height < margin || (free < 0.315 && height < 0.02) {
+                self.map.keep_outside(&mut point, reach(s), CLEARANCE);
+            }
+            if let Some(neck) = &self.neck
+                && free < 0.28
+            {
+                neck.keep_outside(&mut point, 0.001);
+            }
+            if let Some(shoulders) = &self.shoulders
+                && point[1] < 0.24
+            {
+                let top = shoulders.height(point[0], point[2]);
+                if top > 0.0 && point[1] < top + 0.003 {
+                    point[1] = top + 0.003;
+                    self.map.keep_outside(&mut point, 1.0, CLEARANCE);
+                }
+            }
+            // No painted scalp shows behind hanging hair: widen its strands.
+            let off_scalp =
+                (1.0 - smoothstep(0.27, 0.3, point[1])).max(smoothstep(0.012, 0.025, height));
+            boost[p] = (hang * off_scalp * smoothstep(0.015, 0.035, s)) as f32;
+            points[p] = point;
+        }
+        let width_scale = if baby {
+            0.55
+        } else if flyaway {
+            0.6
+        } else {
+            lerp(1.0, 0.75, hairline)
+        };
+        let look = StrandLook {
+            root: root.vertex(),
+            random: shade_draw,
+            kind: if baby {
+                KIND_BABY
+            } else if flyaway {
+                KIND_FLYAWAY
+            } else {
+                KIND_SCALP
+            },
+            half_width: groom.width / 1000.0 * (0.8 + 0.4 * width_draw) * width_scale,
+            taper: Taper::Quadratic(0.82),
+            shade: [0.5 + 0.3 * layer_draw, 0.62 + 0.38 * layer_draw],
+        };
+        strands.add(reduced, &points, look, (hang > 0.0).then_some(&boost));
+    }
+}
+
+/// Heading of hair resting on the shoulders: downhill, to the front or the back.
+fn slide(shoulders: &ShoulderField, [x, _, z]: Vec3, heading: Vec3) -> Vec3 {
+    let gx = shoulders.height(x + 0.004, z) - shoulders.height(x - 0.004, z);
+    let gz = shoulders.height(x, z + 0.004) - shoulders.height(x, z - 0.004);
+    let slope = (gx * gx + gz * gz).sqrt();
+    let (hx, hz) = if slope > 1e-5 {
+        (-gx / slope, -gz / slope)
+    } else {
+        (0.0, 0.0)
+    };
+    let outwards = if z < NECK_AXIS[1] { -0.3 } else { 0.3 };
+    let heading = [
+        lerp(heading[0], hx, 0.25) * 0.3,
+        -(slope / 0.008).max(0.4),
+        lerp(heading[2], hz, 0.25) * 0.45 + outwards,
+    ];
+    normalize_or(heading, [0.0; 3])
+}
+
+/// Rotation taking the unit vector `a` to `b`, as rows.
+fn rotation(a: Vec3, b: Vec3) -> [Vec3; 3] {
+    let v = cross(a, b);
+    let c = dot(a, b);
+    let k = 1.0 / (1.0 + c).max(1e-6);
+    let [x, y, z] = v;
+    [
+        [x * x * k + c, x * y * k - z, x * z * k + y],
+        [y * x * k + z, y * y * k + c, y * z * k - x],
+        [z * x * k - y, z * y * k + x, z * z * k + c],
+    ]
+}

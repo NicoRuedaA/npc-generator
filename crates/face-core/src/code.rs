@@ -1,0 +1,214 @@
+//! Text codes: `SF2` (read and write) and the older `SF1` (read only).
+
+use std::fmt;
+use std::str::FromStr;
+
+use crate::feature::Feature;
+use crate::profile::{
+    Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb, random_appearance, random_identity,
+};
+use crate::random::hash_seed;
+
+/// The only registered catalog style.
+pub const STYLE: &str = "sports/default-v2";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeError {
+    /// Not an SF1 or SF2 code.
+    Unrecognized,
+    /// The checksum does not match: mistyped or truncated.
+    Damaged,
+    UnknownStyle,
+    /// A field is malformed or out of range.
+    InvalidField(&'static str),
+}
+
+impl fmt::Display for CodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unrecognized => f.write_str("unrecognized face code"),
+            Self::Damaged => f.write_str("face code is damaged or incomplete"),
+            Self::UnknownStyle => f.write_str("unknown face style"),
+            Self::InvalidField(name) => write!(f, "invalid {name} in face code"),
+        }
+    }
+}
+
+impl std::error::Error for CodeError {}
+
+impl fmt::Display for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let presentation = match self.presentation {
+            Presentation::Masculine => "m",
+            Presentation::Feminine => "f",
+            Presentation::Neutral => "n",
+        };
+        let payload = format!(
+            "SF2~{STYLE}~{}~{}~{}~{}~{presentation}~{:06x}~{:06x}",
+            base36(self.identity),
+            base36(self.appearance),
+            base36(self.seed),
+            base36(self.age.into()),
+            self.kit.primary.0 & 0xff_ffff,
+            self.kit.secondary.0 & 0xff_ffff,
+        );
+        write!(f, "{payload}~{}", checksum(&payload))
+    }
+}
+
+impl FromStr for Profile {
+    type Err = CodeError;
+
+    fn from_str(code: &str) -> Result<Self, CodeError> {
+        let code = code.trim();
+        if code.starts_with("SF2~") {
+            parse_v2(code)
+        } else if code.starts_with("SF1-") {
+            parse_v1(code)
+        } else {
+            Err(CodeError::Unrecognized)
+        }
+    }
+}
+
+fn parse_v2(code: &str) -> Result<Profile, CodeError> {
+    let parts: Vec<&str> = code.split('~').collect();
+    let [
+        _,
+        style,
+        identity,
+        appearance,
+        seed,
+        age,
+        presentation,
+        primary,
+        secondary,
+        _,
+    ] = parts[..]
+    else {
+        return Err(CodeError::Unrecognized);
+    };
+    verify_checksum(code, '~')?;
+    if style != STYLE {
+        return Err(CodeError::UnknownStyle);
+    }
+    Ok(Profile {
+        identity: parse_u32(identity, "identity")?,
+        appearance: parse_u32(appearance, "appearance")?,
+        seed: parse_u32(seed, "seed")?,
+        age: parse_age(age)?,
+        presentation: match presentation {
+            "m" => Presentation::Masculine,
+            "f" => Presentation::Feminine,
+            "n" => Presentation::Neutral,
+            _ => return Err(CodeError::InvalidField("presentation")),
+        },
+        kit: parse_kit(primary, secondary)?,
+    }
+    .canonical())
+}
+
+fn parse_v1(code: &str) -> Result<Profile, CodeError> {
+    let parts: Vec<&str> = code.split('-').collect();
+    let [_, face, seed, age, presentation, primary, secondary, _] = parts[..] else {
+        return Err(CodeError::Unrecognized);
+    };
+    verify_checksum(code, '-')?;
+    let face = parse_u32(face, "face")?;
+    let seed = parse_u32(seed, "seed")?;
+    let age = parse_age(age)?;
+    let presentation = match presentation {
+        "m" => Presentation::Masculine,
+        "f" => Presentation::Feminine,
+        _ => Presentation::Neutral,
+    };
+
+    // Traits that SF1 did not store are generated from its seed.
+    let mut identity = random_identity(seed);
+    let mut appearance = random_appearance(seed, age, presentation);
+    for (feature, offset) in [
+        (Feature::Head, 0),
+        (Feature::Skin, 3),
+        (Feature::Eyes, 6),
+        (Feature::Brows, 9),
+        (Feature::Nose, 12),
+        (Feature::Mouth, 15),
+        (Feature::Freckles, 29),
+    ] {
+        identity = feature.write(identity, (face >> offset) & feature.mask());
+    }
+    for (feature, offset) in [
+        (Feature::Hair, 18),
+        (Feature::Beard, 22),
+        (Feature::HairColor, 25),
+        (Feature::Glasses, 28),
+        (Feature::HairVisible, 30),
+        (Feature::Scar, 31),
+    ] {
+        appearance = feature.write(appearance, (face >> offset) & feature.mask());
+    }
+    Ok(Profile {
+        seed,
+        identity,
+        appearance,
+        age,
+        presentation,
+        kit: parse_kit(primary, secondary)?,
+    }
+    .canonical())
+}
+
+fn verify_checksum(code: &str, separator: char) -> Result<(), CodeError> {
+    match code.rsplit_once(separator) {
+        Some((payload, sum)) if checksum(payload) == sum => Ok(()),
+        _ => Err(CodeError::Damaged),
+    }
+}
+
+fn checksum(payload: &str) -> String {
+    format!("{:0>7}", base36(hash_seed(payload)))
+}
+
+fn base36(mut value: u32) -> String {
+    let mut digits = Vec::new();
+    loop {
+        digits.push(char::from_digit(value % 36, 36).unwrap_or('0'));
+        value /= 36;
+        if value == 0 {
+            break;
+        }
+    }
+    digits.iter().rev().collect()
+}
+
+fn parse_u32(text: &str, field: &'static str) -> Result<u32, CodeError> {
+    // `from_str_radix` alone would accept a leading sign.
+    if !text.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(CodeError::InvalidField(field));
+    }
+    u32::from_str_radix(text, 36).map_err(|_| CodeError::InvalidField(field))
+}
+
+fn parse_age(text: &str) -> Result<u8, CodeError> {
+    u8::try_from(parse_u32(text, "age")?)
+        .ok()
+        .filter(|age| (MIN_AGE..=MAX_AGE).contains(age))
+        .ok_or(CodeError::InvalidField("age"))
+}
+
+fn parse_kit(primary: &str, secondary: &str) -> Result<Kit, CodeError> {
+    let color = |text: &str| {
+        let text = text.trim();
+        let text = text.strip_prefix('#').unwrap_or(text);
+        if text.len() != 6 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(CodeError::InvalidField("kit color"));
+        }
+        u32::from_str_radix(text, 16)
+            .map(Rgb)
+            .map_err(|_| CodeError::InvalidField("kit color"))
+    };
+    Ok(Kit {
+        primary: color(primary)?,
+        secondary: color(secondary)?,
+    })
+}

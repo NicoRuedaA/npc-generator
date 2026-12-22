@@ -1,0 +1,514 @@
+//! The window: one face to edit, or a gallery to pick from.
+
+use std::path::PathBuf;
+
+use bevy::prelude::*;
+use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
+use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiTextureHandle, egui};
+use bevy_face::face_core::{MAX_AGE, MIN_AGE, Randomizer};
+use bevy_face::{
+    Camera as Viewpoint, Expression, FacePlugin, Feature, Kit, Portrait, Portraits, Presentation,
+    Profile, Rgb,
+};
+
+use crate::batch::random_profile;
+use crate::files::{file_name, parse_codes, save_png};
+
+const PREVIEW: u32 = 768;
+const THUMBNAIL: u32 = 256;
+const GALLERY: usize = 24;
+
+const PRESENTATIONS: [(Presentation, &str); 3] = [
+    (Presentation::Masculine, "Masculine"),
+    (Presentation::Feminine, "Feminine"),
+    (Presentation::Neutral, "Neutral"),
+];
+const EXPRESSIONS: [(Expression, &str); 4] = [
+    (Expression::Neutral, "Neutral"),
+    (Expression::Alert, "Alert"),
+    (Expression::Soft, "Soft"),
+    (Expression::Focused, "Focused"),
+];
+
+pub fn run() {
+    let window = Window {
+        title: "Face generator".into(),
+        ..default()
+    };
+    App::new()
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(window),
+            ..default()
+        }))
+        .add_plugins((EguiPlugin::default(), FacePlugin))
+        .insert_resource(ClearColor(Color::srgb(0.1, 0.1, 0.11)))
+        .init_resource::<Editor>()
+        .add_systems(Startup, |mut commands: Commands| {
+            commands.spawn(Camera2d);
+        })
+        .add_systems(Update, (keep_preview, save_pictures))
+        .add_systems(EguiPrimaryContextPass, show)
+        .run();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Editor,
+    Gallery,
+}
+
+/// A picture on its way to a file.
+enum Saving {
+    Drawing(Handle<Image>, PathBuf),
+    Writing(Task<Result<PathBuf, String>>),
+}
+
+#[derive(Resource)]
+struct Editor {
+    page: Page,
+    random: Randomizer,
+    portrait: Portrait,
+    preview: Option<Handle<Image>>,
+    /// Contents of the code box.
+    code: String,
+    gallery: Vec<(Profile, Handle<Image>)>,
+    /// Contents of the box with codes for the gallery.
+    codes: String,
+    save_size: u32,
+    folder: String,
+    saving: Vec<Saving>,
+    message: String,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        let seed = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(1, |time| time.as_millis() as u32);
+        let mut random = Randomizer::new(seed);
+        let profile = random_profile(&mut random);
+        Self {
+            page: Page::Editor,
+            random,
+            portrait: Portrait::new(profile).sized(PREVIEW, PREVIEW),
+            preview: None,
+            code: profile.to_string(),
+            gallery: Vec::new(),
+            codes: String::new(),
+            save_size: 1024,
+            folder: "portraits".into(),
+            saving: Vec::new(),
+            message: String::new(),
+        }
+    }
+}
+
+impl Editor {
+    /// Show another face; the camera stays.
+    fn open(&mut self, profile: Profile) {
+        self.portrait.expression = Expression::of(&profile);
+        self.edit(profile);
+        self.page = Page::Editor;
+    }
+
+    /// Open the face of the code box.
+    fn load_code(&mut self) {
+        match self.code.trim().parse::<Profile>() {
+            Ok(profile) => {
+                self.open(profile);
+                self.message.clear();
+            }
+            Err(error) => self.message = format!("This code does not work: {error}"),
+        }
+    }
+
+    fn edit(&mut self, profile: Profile) {
+        self.portrait.profile = profile;
+        self.code = profile.to_string();
+    }
+
+    fn fill_gallery(
+        &mut self,
+        profiles: Vec<Profile>,
+        portraits: &mut Portraits,
+        images: &mut Assets<Image>,
+        textures: &mut EguiContexts,
+    ) {
+        for (_, image) in self.gallery.drain(..) {
+            textures.remove_image(&image);
+        }
+        self.gallery = profiles
+            .into_iter()
+            .map(|profile| {
+                let portrait = Portrait::new(profile).sized(THUMBNAIL, THUMBNAIL);
+                (profile, portraits.request(images, portrait))
+            })
+            .collect();
+    }
+}
+
+/// Take the preview again whenever something changed.
+fn keep_preview(
+    mut editor: ResMut<Editor>,
+    mut portraits: ResMut<Portraits>,
+    mut images: ResMut<Assets<Image>>,
+    mut shown: Local<Option<Portrait>>,
+) {
+    let portrait = editor.portrait;
+    if *shown == Some(portrait) {
+        return;
+    }
+    *shown = Some(portrait);
+    match &editor.preview {
+        Some(preview) => {
+            portraits.update(preview, portrait);
+        }
+        None => editor.preview = Some(portraits.request_live(&mut images, portrait)),
+    }
+}
+
+fn save_pictures(
+    mut editor: ResMut<Editor>,
+    portraits: Res<Portraits>,
+    images: Res<Assets<Image>>,
+) {
+    if editor.saving.is_empty() {
+        return;
+    }
+    let mut message = None;
+    let mut waiting = Vec::new();
+    for saving in std::mem::take(&mut editor.saving) {
+        match saving {
+            Saving::Drawing(image, path) if portraits.is_pending(&image) => {
+                waiting.push(Saving::Drawing(image, path));
+            }
+            Saving::Drawing(image, path) => {
+                let Some(image) = images.get(&image) else {
+                    continue;
+                };
+                let (width, height) = (image.width(), image.height());
+                let Some(pixels) = image.data.clone() else {
+                    continue;
+                };
+                waiting.push(Saving::Writing(IoTaskPool::get().spawn(async move {
+                    match save_png(&path, width, height, &pixels) {
+                        Ok(()) => Ok(path),
+                        Err(error) => Err(format!("Cannot save {}: {error}", path.display())),
+                    }
+                })));
+            }
+            Saving::Writing(mut task) => match block_on(poll_once(&mut task)) {
+                None => waiting.push(Saving::Writing(task)),
+                Some(Ok(path)) => message = Some(format!("Saved {}", path.display())),
+                Some(Err(error)) => message = Some(error),
+            },
+        }
+    }
+    editor.saving = waiting;
+    if let Some(message) = message {
+        editor.message = message;
+    }
+}
+
+fn show(
+    mut contexts: EguiContexts,
+    mut editor: ResMut<Editor>,
+    mut portraits: ResMut<Portraits>,
+    mut images: ResMut<Assets<Image>>,
+) -> Result {
+    let context = contexts.ctx_mut()?.clone();
+    let editor = &mut *editor;
+    let mut screen = egui::Ui::new(
+        context.clone(),
+        "screen".into(),
+        egui::UiBuilder::new()
+            .layer_id(egui::LayerId::background())
+            .max_rect(context.viewport_rect()),
+    );
+    egui::Panel::top("pages").show(&mut screen, |ui| {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut editor.page, Page::Editor, "Editor");
+            ui.selectable_value(&mut editor.page, Page::Gallery, "Gallery");
+            ui.separator();
+            ui.label(&editor.message);
+        });
+    });
+    match editor.page {
+        Page::Editor => {
+            egui::Panel::right("traits")
+                .default_size(330.0)
+                .show(&mut screen, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        controls(ui, editor, &mut portraits, &mut images);
+                    });
+                });
+            egui::CentralPanel::default().show(&mut screen, |ui| {
+                preview(ui, editor, &mut contexts);
+            });
+        }
+        Page::Gallery => {
+            egui::CentralPanel::default().show(&mut screen, |ui| {
+                gallery(ui, editor, &mut portraits, &mut images, &mut contexts);
+            });
+        }
+    }
+    Ok(())
+}
+
+fn preview(ui: &mut egui::Ui, editor: &mut Editor, textures: &mut EguiContexts) {
+    let Some(image) = &editor.preview else { return };
+    let texture = textures.add_image(EguiTextureHandle::Strong(image.clone()));
+    let side = ui.available_size().min_elem();
+    let picture = egui::Image::new((texture, egui::vec2(side, side))).sense(egui::Sense::drag());
+    let response = ui.centered_and_justified(|ui| ui.add(picture)).inner;
+    let camera = &mut editor.portrait.camera;
+    let drag = response.drag_delta();
+    camera.yaw -= f64::from(drag.x) * 0.008;
+    camera.pitch -= f64::from(drag.y) * 0.006;
+    if response.contains_pointer() {
+        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+        camera.distance *= f64::from(-scroll * 0.002).exp();
+    }
+    *camera = camera.clamped();
+}
+
+/// `faceProportion` to `Face proportion`.
+fn title(key: &str) -> String {
+    let mut title = String::new();
+    for (index, letter) in key.chars().enumerate() {
+        match letter {
+            _ if index == 0 => title.extend(letter.to_uppercase()),
+            _ if letter.is_uppercase() => {
+                title.push(' ');
+                title.extend(letter.to_lowercase());
+            }
+            _ => title.push(letter),
+        }
+    }
+    title
+}
+
+/// `hair/short-01` to `short 01`.
+fn value_name(asset: &str) -> String {
+    asset
+        .split_once('/')
+        .map_or(asset, |(_, name)| name)
+        .replace('-', " ")
+}
+
+/// Label, box with choices, and arrows to step through them.
+fn choice(
+    ui: &mut egui::Ui,
+    label: &str,
+    names: &[String],
+    selected: usize,
+    enabled: bool,
+) -> Option<usize> {
+    let mut wanted = selected;
+    ui.label(label);
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal(|ui| {
+            if ui.small_button("<").clicked() {
+                wanted = (selected + names.len() - 1) % names.len();
+            }
+            egui::ComboBox::from_id_salt(label)
+                .width(150.0)
+                .selected_text(&names[selected])
+                .show_ui(ui, |ui| {
+                    for (index, name) in names.iter().enumerate() {
+                        ui.selectable_value(&mut wanted, index, name);
+                    }
+                });
+            if ui.small_button(">").clicked() {
+                wanted = (selected + 1) % names.len();
+            }
+        });
+    });
+    ui.end_row();
+    (wanted != selected).then_some(wanted)
+}
+
+fn controls(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    portraits: &mut Portraits,
+    images: &mut Assets<Image>,
+) {
+    ui.add_space(6.0);
+    if ui.button("Random face").clicked() {
+        let profile = random_profile(&mut editor.random);
+        editor.open(profile);
+    }
+    ui.separator();
+    ui.label("Code");
+    ui.add(egui::TextEdit::singleline(&mut editor.code).desired_width(f32::INFINITY));
+    ui.horizontal(|ui| {
+        if ui.button("Load").clicked() {
+            editor.load_code();
+        }
+        if ui.button("Copy").clicked() {
+            ui.ctx().copy_text(editor.portrait.profile.to_string());
+        }
+    });
+    ui.separator();
+
+    let mut profile = editor.portrait.profile;
+    egui::Grid::new("traits").num_columns(2).show(ui, |ui| {
+        let names = PRESENTATIONS.map(|(_, name)| name.to_owned());
+        let current = PRESENTATIONS
+            .iter()
+            .position(|(value, _)| *value == profile.presentation());
+        if let Some(index) = choice(ui, "Presentation", &names, current.unwrap_or(0), true) {
+            profile = profile.with_presentation(PRESENTATIONS[index].0);
+        }
+        ui.label("Age");
+        let mut age = profile.age();
+        if ui
+            .add(egui::Slider::new(&mut age, MIN_AGE..=MAX_AGE))
+            .changed()
+        {
+            profile = profile.with_age(age);
+        }
+        ui.end_row();
+        for &feature in Feature::ALL {
+            let names: Vec<_> = feature
+                .assets()
+                .iter()
+                .map(|asset| value_name(asset))
+                .collect();
+            let selected = profile.get(feature) as usize;
+            let active = profile.is_active(feature);
+            if let Some(value) = choice(ui, &title(feature.key()), &names, selected, active) {
+                profile = profile.with(feature, value as u32);
+            }
+        }
+        let Kit {
+            mut primary,
+            mut secondary,
+        } = profile.kit();
+        for (label, color) in [("Jersey", &mut primary), ("Collar", &mut secondary)] {
+            ui.label(label);
+            let mut channels = color.channels();
+            if ui.color_edit_button_srgb(&mut channels).changed() {
+                let [r, g, b] = channels.map(u32::from);
+                *color = Rgb(r << 16 | g << 8 | b);
+            }
+            ui.end_row();
+        }
+        profile = profile.with_kit(Kit { primary, secondary });
+        let names = EXPRESSIONS.map(|(_, name)| name.to_owned());
+        let expression = editor.portrait.expression;
+        let current = EXPRESSIONS
+            .iter()
+            .position(|(value, _)| *value == expression);
+        if let Some(index) = choice(ui, "Expression", &names, current.unwrap_or(0), true) {
+            editor.portrait.expression = EXPRESSIONS[index].0;
+        }
+    });
+    if profile != editor.portrait.profile {
+        editor.edit(profile);
+    }
+
+    ui.separator();
+    ui.label("Drag the picture to turn the head, scroll to zoom.");
+    ui.horizontal(|ui| {
+        if ui.button("Front").clicked() {
+            editor.portrait.camera = Viewpoint::FRONT;
+        }
+        if ui.button("Three-quarter").clicked() {
+            editor.portrait.camera = Viewpoint::default();
+        }
+    });
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Folder");
+        ui.text_edit_singleline(&mut editor.folder);
+    });
+    ui.horizontal(|ui| {
+        for size in [256, 512, 1024, 2048] {
+            ui.selectable_value(&mut editor.save_size, size, size.to_string());
+        }
+        if ui.button("Save PNG").clicked() {
+            let size = editor.save_size;
+            let image = portraits.request(images, editor.portrait.sized(size, size));
+            let path = PathBuf::from(&editor.folder).join(file_name(&editor.portrait.profile));
+            editor.saving.push(Saving::Drawing(image, path));
+            editor.message = "Saving...".into();
+        }
+    });
+}
+
+fn gallery(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    portraits: &mut Portraits,
+    images: &mut Assets<Image>,
+    textures: &mut EguiContexts,
+) {
+    let mut profiles = None;
+    ui.horizontal(|ui| {
+        if ui.button("New random faces").clicked() || editor.gallery.is_empty() {
+            profiles = Some(
+                (0..GALLERY)
+                    .map(|_| random_profile(&mut editor.random))
+                    .collect(),
+            );
+        }
+        ui.label("Click a face to edit it.");
+    });
+    ui.collapsing("Load codes", |ui| {
+        ui.label("One code per line:");
+        ui.add(egui::TextEdit::multiline(&mut editor.codes).desired_width(f32::INFINITY));
+        if ui.button("Show these faces").clicked() {
+            let (loaded, errors) = parse_codes(&editor.codes);
+            editor.message = errors.join("; ");
+            if !loaded.is_empty() {
+                profiles = Some(loaded);
+            }
+        }
+    });
+    if let Some(profiles) = profiles {
+        editor.fill_gallery(profiles, portraits, images, textures);
+    }
+    let mut opened = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (profile, image) in &editor.gallery {
+                    let texture = textures.add_image(EguiTextureHandle::Strong(image.clone()));
+                    let picture = egui::Image::new((texture, egui::vec2(180.0, 180.0)));
+                    if ui.add(picture.sense(egui::Sense::click())).clicked() {
+                        opened = Some(*profile);
+                    }
+                }
+            });
+        });
+    if let Some(profile) = opened {
+        editor.open(profile);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_good_codes_and_explains_bad_ones() {
+        let mut editor = Editor::default();
+        let profile = Profile::new(7, 30, Presentation::Neutral);
+        editor.code = format!(" {profile} ");
+        editor.load_code();
+        assert_eq!(editor.portrait.profile, profile);
+        editor.code = "nonsense".into();
+        editor.load_code();
+        assert_eq!(editor.portrait.profile, profile);
+        assert!(!editor.message.is_empty());
+    }
+
+    #[test]
+    fn names_are_readable() {
+        assert_eq!(title("faceProportion"), "Face proportion");
+        assert_eq!(value_name("hair/short-01"), "short 01");
+    }
+}
