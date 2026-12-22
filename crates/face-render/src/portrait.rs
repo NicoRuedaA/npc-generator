@@ -495,6 +495,7 @@ impl Renderer {
             view_of(&self.skin_scan.tone),
             view_of(&around.place.texture),
             BindingResource::Sampler(&self.samplers.around),
+            view_of(&self.skin_scan.ages),
         ];
         let programs = &self.programs;
         let [mesh_bindings, hair_bindings, paper_bindings] =

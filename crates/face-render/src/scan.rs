@@ -7,11 +7,15 @@ use wgpu::{TextureFormat, TextureUsages, TextureView};
 
 const RELIEF: &[u8] = include_bytes!("../data/skin-relief.png");
 const TONE: &[u8] = include_bytes!("../data/skin-tone.png");
+/// From MakeHuman (CC0); see `tools/build_skin_ages.py`.
+const AGES: &[u8] = include_bytes!("../data/skin-ages.png");
 
 /// Height (one channel) and tone (brightness, redness, shine) of the skin.
 pub struct SkinScan {
     pub relief: TextureView,
     pub tone: TextureView,
+    /// Relative color of the face by tone, sex and age.
+    pub ages: TextureView,
 }
 
 struct Pixels {
@@ -123,6 +127,9 @@ impl SkinScan {
         Self {
             relief: Pixels::decode(RELIEF).upload(device, queue, TextureFormat::R8Unorm),
             tone: Pixels::decode(TONE)
+                .opaque()
+                .upload(device, queue, TextureFormat::Rgba8Unorm),
+            ages: Pixels::decode(AGES)
                 .opaque()
                 .upload(device, queue, TextureFormat::Rgba8Unorm),
         }

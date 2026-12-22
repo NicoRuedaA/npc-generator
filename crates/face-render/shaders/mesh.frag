@@ -369,6 +369,20 @@ vec3 scanPlace() {
   uv.x = uSkinScan.x < 0.0 ? 1.0 - uv.x : uv.x;
   return vec3(uv, edge.x * edge.y);
 }
+// Relative color of a face in the 18 pictures of `tSkinAges`, 5 in a row.
+vec3 ageTile(float index, vec2 uv, vec2 dx, vec2 dy) {
+  const float TILE = 400.0 / 2048.0;
+  vec2 corner = vec2(mod(index, 5.0), floor(index / 5.0));
+  // Nothing from the neighbor, not even in the reduced copies.
+  vec2 at = (corner + clamp(uv, 0.02, 0.98)) * TILE;
+  return textureGrad(uSkinAges, at, dx * TILE, dy * TILE).rgb - 128.0 / 255.0;
+}
+vec3 ageTone(vec2 uv, vec2 dx, vec2 dy) {
+  float young = min(floor(uSkinAge.z), 1.0), older = uSkinAge.z - young;
+  vec3 light = mix(ageTile(uSkinAge.x + young, uv, dx, dy), ageTile(uSkinAge.x + young + 1.0, uv, dx, dy), older);
+  vec3 dark = mix(ageTile(uSkinAge.y + young, uv, dx, dy), ageTile(uSkinAge.y + young + 1.0, uv, dx, dy), older);
+  return exp(mix(dark, light, smoothstep(0.3, 0.6, uSkinLightness)) * 1.2 * uSkinAge.w);
+}
 // Scattered round spots: at most one per cell of a grid, sliced by the skin.
 float skinSpots(vec3 p, float cell, float chance, vec2 radii, float softness, float footprint) {
   vec3 q = p / cell;
@@ -689,6 +703,8 @@ void main() {
       albedo *= mix(1.0, 0.84, around * (1.0 - uSkinLightness) * open);
       // Brightness, redness and shine of the scanned skin.
       albedo *= exp((vec3(0.35) * tone.r + vec3(0.12, -0.16, -0.12) * tone.g) * uSkinScan.z);
+      // Spread of the color over the face at that age.
+      albedo *= mix(vec3(1.0), ageTone(scan.xy, scanX, scanY), scan.z);
       // Pores collect shade and pigment.
       albedo *= 1.0 + vec3(0.7, 1.0, 1.0) * clamp((scanBase - 128.0 / 255.0) * 2.0, -0.6, 0.3) * 0.16 * scan.z * uSkinScan.z;
       roughness -= tone.b * 0.22 * uSkinScan.w;
@@ -1029,7 +1045,7 @@ void main() {
       float width = max(0.0007, fwidth(line));
       float seam = (1.0 - smoothstep(width * 0.6, width * 1.6, line)) * min(1.0, 0.0011 / width) * loose;
       float pucker = exp(-line / 0.006) * (noise3(vObject * 210.0) - 0.5) * loose;
-      float height = ((drape - 0.5) * 0.036 - crease * drape * 0.0075) * loose - seam * 0.0006 + pucker * 0.0012;
+      float height = ((drape - 0.5) * 0.036 - crease * drape * 0.0035) * loose - seam * 0.0006 + pucker * 0.0012;
       albedo *= 1.0 - 0.35 * seam;
       vec3 px = dFdx(vViewPosition), py = dFdy(vViewPosition);
       vec3 rx = cross(py, normal), ry = cross(normal, px);

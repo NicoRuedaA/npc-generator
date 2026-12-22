@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use face_core::{
     CONTACT_SAMPLES, EyeRig, FIELD_COUNT, Face, HairPattern, HeadTopology, Mesh, NEIGHBORS,
-    Parting, Pigment, REDUCED_FRACTION, StrandMesh, bust_neighbors, srgb_to_linear,
+    Parting, Pigment, Presentation, REDUCED_FRACTION, StrandMesh, bust_neighbors, srgb_to_linear,
 };
 use glam::DVec3;
 use wgpu::util::DeviceExt;
@@ -389,6 +389,21 @@ impl Loader<'_> {
                 "uLidCrease",
                 &detail.map_or([0.0; 4], |d| {
                     [d.lid.height * 0.001, d.lid.depth, d.lid.inner, d.lid.hood]
+                }),
+            )
+            .set(
+                "uSkinAge",
+                &detail.map_or([0.0; 4], |_| {
+                    let seed = face.profile.seed() / 2;
+                    let female = match face.profile.presentation() {
+                        Presentation::Masculine => 0.0,
+                        Presentation::Feminine => 1.0,
+                        Presentation::Neutral => f64::from(seed % 2),
+                    };
+                    let light = 6.0 + 6.0 * f64::from(seed / 2 % 2) + 3.0 * female;
+                    // The pictures are of about 22, 45 and 70 years.
+                    let age = (f64::from(face.profile.age()) - 22.0) / 24.0;
+                    [light, 3.0 * female, age.clamp(0.0, 2.0), 0.65]
                 }),
             )
             .set(
