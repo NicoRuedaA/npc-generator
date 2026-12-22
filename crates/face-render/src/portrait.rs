@@ -54,6 +54,8 @@ pub(crate) struct Samplers {
     pub compare: wgpu::Sampler,
     /// For pictures whose left and right ends meet.
     pub around: wgpu::Sampler,
+    /// For pictures that repeat in both directions.
+    pub tiles: wgpu::Sampler,
 }
 
 /// A photographed place with its light.
@@ -253,6 +255,15 @@ impl Renderer {
                 around: device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("face place sampler"),
                     address_mode_u: wgpu::AddressMode::Repeat,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                    ..Default::default()
+                }),
+                tiles: device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("face skin sampler"),
+                    address_mode_u: wgpu::AddressMode::Repeat,
+                    address_mode_v: wgpu::AddressMode::Repeat,
                     mag_filter: wgpu::FilterMode::Linear,
                     min_filter: wgpu::FilterMode::Linear,
                     mipmap_filter: wgpu::MipmapFilterMode::Linear,
@@ -552,6 +563,8 @@ impl Renderer {
             BindingResource::Sampler(&self.samplers.around),
             view_of(&self.skin_scan.ages),
             view_of(&self.skin_scan.irises),
+            view_of(&self.skin_scan.micro),
+            BindingResource::Sampler(&self.samplers.tiles),
         ];
         let programs = &self.programs;
         let [mesh_bindings, hair_bindings, paper_bindings] =

@@ -374,6 +374,13 @@ vec3 scanPlace() {
   uv.x = uSkinScan.x < 0.0 ? 1.0 - uv.x : uv.x;
   return vec3(uv, edge.x * edge.y);
 }
+// Fine relief of the skin, -1..1: shares of forehead, cheek and nose, 4 cm a tile.
+const vec2 MICRO_TILES = vec2(13.3, 12.2);
+float microRelief(vec2 at, vec2 dx, vec2 dy, vec3 shares) {
+  return dot(textureGrad(uSkinMicro, at, dx, dy).rgb - 128.0 / 255.0, shares) * 2.0;
+}
+// Place in the relief of the lips; must match `tools/build_skin_micro.py`.
+vec2 lipPlace(vec3 p) { return vec2(p.x / 0.056, (0.2322 - p.y) / 0.028) + 0.5; }
 // Relative color of a face in the 18 pictures of `tSkinAges`, 5 in a row.
 vec3 ageTile(float index, vec2 uv, vec2 dx, vec2 dy) {
   const float TILE = 400.0 / 2048.0;
@@ -424,7 +431,11 @@ float nostrilMask() {
 float lipSeam() {
   float side = clamp(pow(vTemplate.x / 0.0255, 2.0), 0.0, 1.0);
   float upper = mix(0.2345, 0.2307, side), lower = mix(0.2299, 0.2307, side);
-  return 1.0 - smoothstep(-0.0004, 0.0016, max(vTemplate.y - upper, lower - vTemplate.y));
+  if (uSkinDetail2.z > 0.5) {
+    upper -= 0.0008 * (1.0 - side);
+    lower += 0.0005 * (1.0 - side);
+  }
+  return 1.0 - smoothstep(-0.0004, 0.0016 - 0.0003 * uSkinDetail2.z, max(vTemplate.y - upper, lower - vTemplate.y));
 }
 
 int nearestEye(vec3 p) { return distance(p, uEyeCenters[0].xyz) <= distance(p, uEyeCenters[1].xyz) ? 0 : 1; }
@@ -598,7 +609,7 @@ float softbox(vec3 direction, vec3 axis, vec2 halfSize) {
   float radius = mix(0.3, 0.8, uSkinDetail2.z) * min(halfSize.x, halfSize.y);
   vec2 corner = abs(q) - halfSize + radius;
   float sdf = length(max(corner, 0.0)) + min(max(corner.x, corner.y), 0.0) - radius;
-  float edge = clamp(fwidth(sdf), 0.002, 0.03);
+  float edge = max(clamp(fwidth(sdf), 0.002, 0.03), 0.12 * uSkinDetail2.z * radius);
   float shape = (1.0 - smoothstep(-edge, edge, sdf)) * smoothstep(0.8, 0.9, facing);
   return shape * (1.1 - 0.35 * dot(q / halfSize, q / halfSize)) * PI / (4.0 * halfSize.x * halfSize.y);
 }
@@ -618,6 +629,7 @@ void main() {
   float sheen = 0.0;
   float cavity = 0.0;
   float specularWeight = 1.0;
+  float lipCreases = 0.0;
   vec3 pits = vec3(0.0); // slope of the pores, felt twice by the mirror reflection
   float aoFloor = 0.0;
   float lipInside = 0.0; // where closed lips meet
@@ -692,6 +704,10 @@ void main() {
       vec3 scan = scanPlace();
       vec2 scanX = dFdx(vUv) / SCAN_REGION.z * vec2(uSkinScan.x, 1.0), scanY = dFdy(vUv) / SCAN_REGION.z * vec2(uSkinScan.x, 1.0);
       scan.z *= open + vA.x * (1.0 - vA.y);
+      // The man of the scan had shaved; his stubble stays off other chins.
+      float shaved = max(1.0 - smoothstep(0.212, 0.226, vTemplate.y), smoothstep(0.232, 0.236, vTemplate.y) * (1.0 - smoothstep(0.246, 0.252, vTemplate.y)) * (1.0 - smoothstep(0.022, 0.034, abs(vTemplate.x))));
+      float scanned = scan.z;
+      scan.z *= 1.0 - 0.9 * shaved * (1.0 - vA.x);
       float base = skinRelief(p, footprint, oily, lip);
       float dx = skinRelief(p + along, footprint, oily, lip) - base;
       float dy = skinRelief(p + down, footprint, oily, lip) - base;
@@ -702,12 +718,31 @@ void main() {
       float relief = 1.55 * uSkinScan.y * scan.z * mix(1.0, 0.2, lip);
       dx += (textureGrad(uSkinRelief, scan.xy + scanX, scanX, scanY).r - scanBase) * relief;
       dy += (textureGrad(uSkinRelief, scan.xy + scanY, scanX, scanY).r - scanBase) * relief;
+      // Pores and creases that the scan is too coarse for.
+      float brow = smoothstep(0.312, 0.328, vTemplate.y);
+      float nose = (1.0 - smoothstep(0.013, 0.021, abs(vTemplate.x))) * smoothstep(0.248, 0.256, vTemplate.y) * (1.0 - smoothstep(0.284, 0.3, vTemplate.y));
+      vec3 shares = vec3(brow, (1.0 - brow) * (1.0 - nose), nose) * open * mix(0.45, 1.0, front);
+      vec2 microAt = vUv * MICRO_TILES, microX = dFdx(vUv) * MICRO_TILES, microY = dFdy(vUv) * MICRO_TILES;
+      float micro = microRelief(microAt, microX, microY, shares);
+      float pore = 0.13 * uSkinScan.y;
+      dx += (microRelief(microAt + microX, microX, microY, shares) - micro) * pore;
+      dy += (microRelief(microAt + microY, microX, microY, shares) - micro) * pore;
+      float lipLine = 0.0;
+      if (vA.x > 0.01) {
+        vec2 at = lipPlace(vTemplate), atX = lipPlace(vTemplate + dFdx(vTemplate)) - at, atY = lipPlace(vTemplate + dFdy(vTemplate)) - at;
+        float share = lip * (1.0 - vA.y);
+        lipLine = (textureGrad(uSkinMicro, at, atX, atY).a - 128.0 / 255.0) * 2.0 * share;
+        dx += ((textureGrad(uSkinMicro, at + atX, atX, atY).a - 128.0 / 255.0) * 2.0 * share - lipLine) * 0.0007;
+        dy += ((textureGrad(uSkinMicro, at + atY, atX, atY).a - 128.0 / 255.0) * 2.0 * share - lipLine) * 0.0007;
+      }
+      lipCreases = clamp(lipLine, -0.9, 0.4);
       vec3 tone = (textureGrad(uSkinTone, scan.xy, scanX, scanY).rgb - 128.0 / 255.0) * 2.0 * scan.z;
       vec3 slope = sign(determinant) * (dx * r1 + dy * r2);
       float smooth_ = 1.0 - clamp(vEyeMask.y + vB.w, 0.0, 1.0);
       normal = safeNormalize(abs(determinant) * normal - slope * smooth_, normal);
       // The film of oil lies on the ridges between the pores, not in them.
       specularWeight *= 1.0 + clamp((scanBase - 128.0 / 255.0) * 5.0, -0.75, 0.15) * scan.z * open;
+      specularWeight *= 1.0 + clamp(micro * 1.4, -0.7, 0.2) + clamp(lipLine * 1.2, -0.7, 0.2);
       // Patchy sebum breaks up the highlights.
       float patches = noise3(p * 230.0) * 0.6 + noise3(p * 620.0) * 0.4 - 0.5;
       // At a glancing angle the same patches would look like scars.
@@ -731,9 +766,10 @@ void main() {
       // Brightness, redness and shine of the scanned skin.
       albedo *= exp((vec3(0.35) * tone.r + vec3(0.12, -0.16, -0.12) * tone.g) * uSkinScan.z);
       // Spread of the color over the face at that age.
-      albedo *= mix(vec3(1.0), ageTone(scan.xy, scanX, scanY), scan.z);
+      albedo *= mix(vec3(1.0), ageTone(scan.xy, scanX, scanY), scanned);
       // Pores collect shade and pigment.
       albedo *= 1.0 + vec3(0.7, 1.0, 1.0) * clamp((scanBase - 128.0 / 255.0) * 2.0, -0.6, 0.3) * 0.3 * scan.z * uSkinScan.z;
+      albedo *= 1.0 + vec3(0.16, 0.24, 0.26) * clamp(micro, -0.9, 0.3);
       roughness -= tone.b * 0.22 * uSkinScan.w;
       // Uneven pigment and dark pores up close.
       float speckle = (noise3(p * 760.0 + 2.0) - 0.5) * (1.0 - smoothstep(0.0006, 0.0016, footprint));
@@ -801,18 +837,26 @@ void main() {
     }
     // Lash line: dense lash roots darken the anterior lid margin.
     albedo = mix(albedo, albedo * 0.42 + uLashRoot * 0.3, clamp(vEyeMask.x, 0.0, 1.0) * 0.6);
-    albedo = mix(albedo, uLip, smoothstep(0.15, 0.85, vA.x));
+    // Real lips end in a line, not in a blur.
+    float vermilion = smoothstep(0.15, 0.85, vA.x);
+    if (uSkinDetail2.z > 0.5) vermilion = smoothstep(0.26, 0.66, vA.x + 0.04 * (noise3(vTemplate * 900.0) - 0.5));
+    albedo = mix(albedo, uLip, vermilion);
     roughness = mix(roughness, 0.44, vA.x);
     albedo = mix(albedo, vec3(0.28, 0.07, 0.07), vA.y);
     if (uSkinDetail2.z > 0.5) {
-      float lip = smoothstep(0.15, 0.85, vA.x);
+      float lip = vermilion;
+      // Paler skin along the upper lip catches the light.
+      albedo *= 1.0 + 0.1 * smoothstep(0.03, 0.2, vA.x) * (1.0 - smoothstep(0.25, 0.42, vA.x)) * step(0.2322, vTemplate.y);
       // Dark lips are darker above and pinker below.
       float below = smoothstep(0.0015, -0.0015, vTemplate.y - 0.2322);
       vec3 pair = mix(vec3(0.72, 0.68, 0.7), vec3(1.22, 1.06, 1.06), below);
       albedo *= mix(vec3(1.0), pair, lip * (1.0 - uSkinLightness) * 0.8);
       albedo *= 1.0 + 0.16 * (noise3(vTemplate * vec3(900.0, 260.0, 300.0)) - 0.5) * lip;
+      albedo *= 1.0 + 0.3 * lipCreases;
       float seam = lipSeam() * lip;
       specularWeight *= 1.0 - seam;
+      // The wet edge next to the line would shine in the shape of an M.
+      specularWeight *= mix(1.0, smoothstep(0.0006, 0.0042, abs(vTemplate.y - 0.2322)), 0.75 * lip);
       albedo *= mix(vec3(1.0), vec3(0.5, 0.36, 0.36), seam);
       roughness = mix(roughness, 0.4 + 0.1 * (noise3(vTemplate * 700.0) - 0.5), lip);
       // The cheeks behind the corners of the mouth, not a black gap.
@@ -1032,7 +1076,9 @@ void main() {
     float keyVisibility = keyShadow(worldNormal, dot(normal, uKeyDirection), 0.0, lens > 0.5 ? 1.25 : 1.8, 1.0);
     // Key softbox catchlight, plus the (dimmer, larger) fill softbox that the
     // environment otherwise only carries as a broad lobe.
-    float keyBox = softbox(mirror, uKeyDirection, vec2(1.15, 0.87) * uShadowParams.z);
+    // A lamp as large as those of portrait studios, for the eyes only.
+    float lamp = uComponent == 5 && uSkinDetail2.z > 0.5 ? 1.45 : 1.0;
+    float keyBox = softbox(mirror, uKeyDirection, vec2(1.15, 0.87) * uShadowParams.z * lamp) * mix(1.0, lamp, 0.8);
     float fillBox = softbox(mirror, FILL_CATCHLIGHT_AXIS, vec2(0.16, 0.2)) * FILL_CATCHLIGHT * (1.0 - uPlaceMap.x);
     float lidVisibility = 1.0;
     float lidFade = 1.0;
@@ -1128,6 +1174,16 @@ void main() {
     geometricNormal = safeNormalize(mix(geometricNormal, outwards, lipInside), geometricNormal);
     cavity *= 1.0 - lipInside;
   }
+  if (skin && uSkinDetail2.z > 0.5) {
+    // The mesh turns into the mouth already before the line between the lips,
+    // the most at the corners, and would be black there.
+    vec2 fold = vec2(max(abs(vTemplate.x) - 0.021, 0.0) / 0.014, (vTemplate.y - 0.2325) / 0.0075);
+    float turned = (1.0 - smoothstep(0.25, 1.0, length(fold))) * (1.0 - vA.y) * (1.0 - lipInside) * smoothstep(0.1, 0.5, vC.y);
+    turned *= mix(0.45, 0.8, smoothstep(0.012, 0.024, abs(vTemplate.x)));
+    vec3 open = normalize(mat3(uView) * vec3(vTemplate.x * 18.0, -0.12, 1.0));
+    normal = safeNormalize(mix(normal, open, turned), normal);
+    geometricNormal = safeNormalize(mix(geometricNormal, open, turned), geometricNormal);
+  }
   vec3 mirrorNormal = safeNormalize(normal - pits * 0.5, normal);
   float nv = max(dot(normal, viewDirection), 1e-3);
   float bakedOcclusion = mix(max(clamp(vSurface.z, 0.0, 1.0), aoFloor), 0.6, lipInside);
@@ -1156,6 +1212,18 @@ void main() {
   shadow = mix(shadow, 0.5, lipInside);
   // The rim light has its own shadow map; baked visibility softens crevices.
   float rimVisibility = rimShadow(worldNormal, dot(geometricNormal, uRimDirection), skin ? 0.3 : wrap) * mix(1.0, bakedOcclusion, 0.5);
+  // From behind, the light would draw a white line along the jaw and the nose.
+  float rimShine = 1.0;
+  float glancing = 1.0;
+  if (skin && uSkinDetail2.z > 0.5) {
+    float hollow = smoothstep(0.45, 0.85, clamp(vSurface.z, 0.0, 1.0));
+    float face = smoothstep(0.1, 0.5, vC.y) * (1.0 - vB.z);
+    vec3 wing = vec3(0.012, 0.013, 0.018);
+    face = max(face, smoothstep(0.1, 0.5, max(gaussian3(vTemplate, uRegionAnchors[1], wing), gaussian3(vTemplate, uRegionAnchors[2], wing))));
+    rimVisibility *= mix(1.0, 0.5 * hollow, face);
+    rimShine = mix(0.6, 0.25, face);
+    glancing = 1.0 - 0.85 * face * pow(1.0 - nv, 2.0);
+  }
   vec3 diffuseLight;
   if (skin) {
     float curvature = vSurface.y * mix(SCATTER_SCALE, 5.5, uSkinDetail2.z) + 0.12 * uSkinDetail2.z;
@@ -1178,7 +1246,7 @@ void main() {
   float specularScale = skin ? mix(1.0, 1.25, uSkinDetail2.z) : 0.55;
   vec3 f0Color = vec3(f0);
   vec3 lightDirections[2] = vec3[2](uKeyDirection, uRimDirection);
-  vec3 lightColors[2] = vec3[2](uKeyColor * shadow * microShadow, uRimColor * rimVisibility);
+  vec3 lightColors[2] = vec3[2](uKeyColor * shadow * microShadow, uRimColor * rimVisibility * rimShine);
   // The key softbox's angular size widens its highlight (alpha' = alpha + size / 2).
   float widening[2] = float[2](0.5 * uShadowParams.z, 0.0);
   vec3 specular = vec3(0.0);
@@ -1196,7 +1264,7 @@ void main() {
   vec3 reflected = reflect(-viewDirection, mirrorNormal);
   vec2 brdf = environmentBrdf(lobeRoughness.y, nv);
   // The prefiltered studio is evaluated once, at the dominant (broad) lobe.
-  vec3 environment = environmentSpecular(reflected, lobeRoughness.y, nv) * (f0Color * brdf.x + brdf.y);
+  vec3 environment = environmentSpecular(reflected, lobeRoughness.y, nv) * (f0Color * brdf.x + brdf.y) * glancing;
   if (uSkinDetail2.z > 0.5) {
     // Folds and cavities see the inside of themselves, not the surroundings.
     environment *= smoothstep(0.12, 0.62, clamp(vSurface.z, 0.0, 1.0));
