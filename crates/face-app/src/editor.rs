@@ -7,8 +7,8 @@ use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiTextureHandle, egui};
 use bevy_face::face_core::{MAX_AGE, MIN_AGE, Randomizer};
 use bevy_face::{
-    Camera as Viewpoint, Expression, FacePlugin, Feature, Kit, Portrait, Portraits, Presentation,
-    Profile, Rgb,
+    Camera as Viewpoint, Expression, FacePlugin, Feature, Kit, Lighting, Portrait, Portraits,
+    Presentation, Profile, Rgb, Trait,
 };
 
 use crate::batch::random_profile;
@@ -371,8 +371,8 @@ fn controls(
         }
         ui.end_row();
         for &feature in Feature::ALL {
-            let names: Vec<_> = feature
-                .assets()
+            let names: Vec<_> = profile
+                .choices(feature)
                 .iter()
                 .map(|asset| value_name(asset))
                 .collect();
@@ -405,11 +405,45 @@ fn controls(
             editor.portrait.expression = EXPRESSIONS[index].0;
         }
     });
+    ui.separator();
+    if let Some(variation) = profile.variation().copied() {
+        egui::Grid::new("levels").num_columns(2).show(ui, |ui| {
+            for &item in Trait::ALL {
+                ui.label(title(item.key()));
+                let mut level = variation.get(item);
+                if ui
+                    .add(egui::Slider::new(&mut level, 0..=Trait::MAX))
+                    .changed()
+                {
+                    profile = profile.with_trait(item, level);
+                }
+                ui.end_row();
+            }
+        });
+    } else {
+        ui.label("This code is from before the finer traits.");
+        if ui.button("Add finer traits").clicked() {
+            profile = profile.enriched();
+        }
+    }
     if profile != editor.portrait.profile {
         editor.edit(profile);
     }
 
     ui.separator();
+    egui::Grid::new("camera").num_columns(2).show(ui, |ui| {
+        let names = Lighting::ALL.map(|lighting| title(lighting.key()));
+        let current = Lighting::ALL
+            .iter()
+            .position(|&lighting| lighting == editor.portrait.lighting);
+        if let Some(index) = choice(ui, "Place", &names, current.unwrap_or(0), true) {
+            editor.portrait.lighting = Lighting::ALL[index];
+        }
+        ui.label("Lens");
+        let lens = &mut editor.portrait.camera.lens;
+        ui.add(egui::Slider::new(lens, 0.5..=2.0).fixed_decimals(2));
+        ui.end_row();
+    });
     ui.label("Drag the picture to turn the head, scroll to zoom.");
     ui.horizontal(|ui| {
         if ui.button("Front").clicked() {

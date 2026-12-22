@@ -319,6 +319,32 @@ float beardShadowMask() {
   return clamp(max(full, upperLip), 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.4, vA.x)) * (1.0 - vA.y) * (1.0 - vB.z);
 }
 
+// Finer skin detail of faces with continuous traits (uSkinDetail2.z).
+vec3 skinPlace() { return vTemplate + uSkinMottleOffset * 0.1; }
+float skinPits(vec3 p, float footprint) {
+  return smoothstep(0.52, 0.86, noise3(p * 1400.0)) * (1.0 - smoothstep(0.0003, 0.0009, footprint));
+}
+// Relief (m): soft unevenness of the skin, and pores where it is oily.
+float skinRelief(vec3 p, float footprint, float pores, float lip) {
+  float soft = (noise3(p * 340.0) - 0.5) * 0.0002 * (1.0 - smoothstep(0.0012, 0.003, footprint));
+  float middle = (noise3(p * 820.0) - 0.5) * 0.00018 * (1.0 - smoothstep(0.0005, 0.0013, footprint));
+  float pits = skinPits(p, footprint) * 0.00017;
+  // Vertical lines on the lips.
+  float lines = noise3(p * vec3(1100.0, 160.0, 200.0)) * 0.00028 * (1.0 - smoothstep(0.0004, 0.0011, footprint));
+  return mix(soft * (0.5 + pores) + middle * (0.35 + pores) - pits * pores, lines, lip);
+}
+// Scattered round spots: at most one per cell of a grid, sliced by the skin.
+float skinSpots(vec3 p, float cell, float chance, vec2 radii, float softness, float footprint) {
+  vec3 q = p / cell;
+  vec3 id = floor(q);
+  if (hash31(id + 3.0) > chance) return 0.0;
+  vec3 center = 0.3 + 0.4 * vec3(hash31(id + 11.0), hash31(id + 23.0), hash31(id + 41.0));
+  float radius = mix(radii.x, radii.y, pow(hash31(id + 59.0), 2.0));
+  float distance_ = length(fract(q) - center) * cell + (noise3(p * 700.0) - 0.5) * radius * 0.6;
+  float edge = max(radius * softness, footprint);
+  return (1.0 - smoothstep(radius - edge, radius + edge, distance_)) * min(1.0, radius / footprint);
+}
+
 int nearestEye(vec3 p) { return distance(p, uEyeCenters[0].xyz) <= distance(p, uEyeCenters[1].xyz) ? 0 : 1; }
 // Polar angle of the lid/eyeball contact line at an azimuth (periodic table).
 float lidContactAngle(int eye, float azimuth) {
@@ -507,7 +533,7 @@ void main() {
     normal = safeNormalize(abs(determinant) * normal - gradient, normal);
     roughness += (pores - 0.5) * 0.07 * poreDetail;
     cavity = clamp(vSurface.x, 0.0, 1.0);
-    albedo *= (0.965 + 0.07 * variation) * (1.0 - wrinkles * 0.24);
+    albedo *= (0.965 + 0.07 * variation) * (1.0 - wrinkles * mix(0.24, 0.15, uSkinDetail2.z));
     // Seed-stable regional variation: hemoglobin, periorbital, shaved-beard
     // shadow and sebum (T-zone vs cheeks), scaled per tone/profile on the CPU.
     regions = skinRegionMasks();
@@ -520,6 +546,54 @@ void main() {
     albedo *= mix(vec3(1.0), vec3(0.86, 0.87, 0.9), beardShadowMask() * uSkinRegions.z * mix(0.3, 0.75, uSkinLightness));
     roughness += 0.05 * regions.w - 0.085 * regions.z * mix(0.6, 1.25, uSkinRegions.w);
     albedo = mix(albedo, albedo * vec3(0.94, 0.74, 0.74), vB.w * 0.65);
+    if (uSkinDetail2.z > 0.5) {
+      vec3 p = skinPlace();
+      float open = (1.0 - vA.x) * (1.0 - vA.y) * (1.0 - vB.w) * (1.0 - clamp(vEyeMask.y, 0.0, 1.0));
+      float front = smoothstep(0.1, 0.6, vC.y);
+      float bare = open * (1.0 - smoothstep(-6.0, 4.0, vC.x));
+      // Pores open up on the nose, the inner cheeks and the forehead.
+      float oily = clamp(0.45 + 0.9 * regions.z + 0.5 * regions.w, 0.0, 1.5) * uSkinDetail.x;
+      float lip = smoothstep(0.3, 0.8, vA.x);
+      vec3 along = dFdx(p), down = dFdy(p);
+      float base = skinRelief(p, footprint, oily, lip);
+      float dx = skinRelief(p + along, footprint, oily, lip) - base;
+      float dy = skinRelief(p + down, footprint, oily, lip) - base;
+      vec3 slope = sign(determinant) * (dx * r1 + dy * r2);
+      float smooth_ = 1.0 - clamp(vEyeMask.y + vB.w, 0.0, 1.0);
+      normal = safeNormalize(abs(determinant) * normal - slope * smooth_, normal);
+      // Patchy sebum breaks up the highlights.
+      float patches = noise3(p * 230.0) * 0.6 + noise3(p * 620.0) * 0.4 - 0.5;
+      roughness += patches * 0.24 * open - 0.05 * lip;
+      // Broad tone changes: ruddier, sallower and darker areas.
+      float broad = noise3(p * 34.0) - 0.5;
+      float middle = noise3(p * 95.0 + 5.0) - 0.5;
+      albedo *= 1.0 + vec3(0.05, -0.03, -0.05) * broad * open;
+      albedo *= 1.0 + 0.13 * middle * open;
+      // Uneven pigment and dark pores up close.
+      float speckle = (noise3(p * 760.0 + 2.0) - 0.5) * (1.0 - smoothstep(0.0006, 0.0016, footprint));
+      albedo *= 1.0 + vec3(0.1, 0.13, 0.13) * speckle * open;
+      albedo *= 1.0 - vec3(0.16, 0.24, 0.26) * skinPits(p, footprint) * min(oily, 1.0) * open;
+      // Around the mouth and on the forehead skin is a little sallower.
+      albedo *= mix(vec3(1.0), vec3(0.98, 0.965, 0.945), (1.0 - regions.x) * open * front * 0.5);
+      // Fine broken veins next to the nose and on the cheeks.
+      float vessel = pow(1.0 - abs(2.0 * noise3(p * 300.0) - 1.0), 9.0) * 0.7 + pow(1.0 - abs(2.0 * noise3(p * 560.0 + 9.0) - 1.0), 9.0) * 0.5;
+      vessel *= 1.0 - smoothstep(0.0005, 0.0015, footprint);
+      float flushed = clamp(regions.x * 1.3 + 0.12 * front, 0.0, 1.0) * uSkinDetail.w * open;
+      float fair = mix(0.35, 1.0, uSkinLightness);
+      albedo *= mix(vec3(1.0), vec3(0.98, 0.7, 0.72), clamp(flushed * (0.35 + vessel + 1.2 * middle), 0.0, 1.0) * fair);
+      // Tired eyes: thin, bluish skin.
+      vec3 tired = mix(vec3(0.66, 0.6, 0.6), vec3(0.74, 0.65, 0.76), uSkinLightness);
+      albedo *= mix(vec3(1.0), tired, clamp(regions.y * uSkinDetail2.y * (0.9 + 0.5 * middle), 0.0, 1.0));
+      // Blemishes: soft red bumps, some with a pale tip.
+      float blemish = skinSpots(p + 3.1, 0.011, uSkinDetail.y * 0.5, vec2(0.0009, 0.0021), 0.6, footprint) * bare * front;
+      albedo *= mix(vec3(1.0), mix(vec3(0.78, 0.55, 0.5), vec3(0.97, 0.56, 0.55), uSkinLightness), blemish * 0.85);
+      // Moles: small, dark and sharp.
+      float mole = skinSpots(p, 0.015, uSkinDetail.z * 0.55, vec2(0.0005, 0.0015), 0.3, footprint) * bare;
+      albedo = mix(albedo, albedo * vec3(0.38, 0.27, 0.22), mole * 0.85);
+      // Broad brown spots of older, fair skin.
+      float sun = skinSpots(p + 7.7, 0.013, uSkinDetail2.x * 0.7, vec2(0.0012, 0.0034), 0.45, footprint) * bare;
+      albedo *= mix(vec3(1.0), vec3(0.8, 0.68, 0.56), sun * 0.7 * fair);
+    }
     // Wet posterior lid margin and caruncle (inner canthus): moist pink
     // mucosa with a slightly lumpy caruncle and a sharp wet highlight.
     float wet = clamp(vEyeMask.y, 0.0, 1.0);
@@ -605,7 +679,8 @@ void main() {
       float density = coverage * part;
       float footprint = max(length(dFdx(vObject)), length(dFdy(vObject)));
       float follicles = mix(noise3(vObject * 2600.0) * 0.7 + noise3(vObject * 900.0) * 0.3, 0.5, smoothstep(0.00022, 0.0007, footprint));
-      vec3 roots = uHair * 0.62;
+      // Roots are darker than sunlit or bleached lengths.
+      vec3 roots = uHair * mix(0.62, 0.36, uSkinDetail2.z * smoothstep(0.03, 0.2, uHair.g));
       // Where the hair is dense (not on buzz cuts) no skin shows between the roots.
       float dense = smoothstep(0.75, 1.0, density) * step(0.7, uHairPart.w);
       albedo = mix(albedo, roots, clamp(density * mix(uHairPart.w * mix(0.72, 1.18, follicles), 1.0, dense), 0.0, 1.0));

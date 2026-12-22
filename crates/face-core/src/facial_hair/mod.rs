@@ -224,7 +224,7 @@ impl FacialHair {
     /// Hair density under the strands per render vertex: beard, eyebrows.
     pub fn underlay(&self, appearance: &Appearance, vertex_count: usize) -> Vec<[f32; 2]> {
         let mut tint = vec![[0f32; 2]; vertex_count];
-        if let Some(groom) = beard::groom(appearance.beard_style) {
+        if let Some(groom) = beard::groom(&appearance.beard_style) {
             for &(vertex, spot) in &self.beard.vertices {
                 // The tint runs up to the red of the lips.
                 let skin = BeardSpot {

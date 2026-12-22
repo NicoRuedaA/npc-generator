@@ -1,5 +1,7 @@
 //! How each catalog hairstyle is cut and combed.
 
+use crate::appearance::HairStyle;
+
 /// Direction field that strands follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Comb {
@@ -10,6 +12,8 @@ pub(super) enum Comb {
     Tousled,
     CenterPart,
     Outward,
+    /// Straight away from the head, and a little up.
+    Round,
     Long,
     LongSide,
     Quiff,
@@ -89,6 +93,44 @@ pub(super) struct Groom {
     pub bun: Option<BunWrap>,
 }
 
+impl Groom {
+    /// The catalog cut with the length and untidiness of one player.
+    pub fn of(style: &HairStyle) -> Self {
+        let mut groom = GROOMS[style.index];
+        let HairStyle {
+            length_scale,
+            mess,
+            varied,
+            ..
+        } = *style;
+        // Braids and buns keep their build.
+        if groom.braids.is_none() && groom.bun.is_none() {
+            let [.., back, nape] = groom.length;
+            groom.length = groom.length.map(|length| length * length_scale);
+            if varied && groom.curl.is_some() {
+                // Curls stand off the neck: longer ones would stick out there.
+                groom.length[3] = back * length_scale.min(1.0) * 0.8;
+                groom.length[4] = nape * length_scale.min(1.0) * 0.5;
+            }
+            if length_scale > 1.0 {
+                groom.segments = (groom.segments as f64 * length_scale).round() as usize;
+            }
+        }
+        if mess > 0.0 {
+            // Short stubble cannot be untidy.
+            let longest = groom.length.iter().copied().fold(0.0, f64::max);
+            let mess = mess * (longest / 20.0).min(1.0);
+            groom.frizz *= 1.0 + 1.6 * mess;
+            groom.flyaway += 0.035 * mess;
+            groom.jitter += 0.22 * mess;
+            groom.bumps += 0.3 * mess;
+            groom.follow *= 1.0 - 0.3 * mess;
+            groom.lift = groom.lift.map(|angle| angle + 12.0 * mess);
+        }
+        groom
+    }
+}
+
 const BASE: Groom = Groom {
     count: 9000,
     segments: 6,
@@ -120,7 +162,7 @@ const BASE: Groom = Groom {
 };
 
 /// One groom per value of [`crate::Feature::Hair`].
-pub(super) static GROOMS: [Groom; 12] = [
+pub(super) static GROOMS: [Groom; 16] = [
     // Buzz cut
     Groom {
         count: 12600,
@@ -345,6 +387,88 @@ pub(super) static GROOMS: [Groom; 12] = [
             strands: 1200,
             turns: 2.2,
         }),
+        ..BASE
+    },
+    // Afro
+    Groom {
+        count: 9000,
+        segments: 18,
+        length: [66.0, 58.0, 54.0, 60.0, 34.0],
+        jitter: 0.16,
+        lift: [82.0, 78.0],
+        comb: Comb::Round,
+        follow: 0.35,
+        clump: 0.4,
+        clump_power: 1.0,
+        frizz: 2.2,
+        flyaway: 0.03,
+        width: 0.062,
+        baby: 0.1,
+        curl: Some([1.5, 4.2]),
+        layer: [0.15, 1.0],
+        bumps: 0.12,
+        volume_scale: 0.95,
+        tangent: false,
+        hang: 1.3,
+        ..BASE
+    },
+    // Slicked back, medium length
+    Groom {
+        count: 9000,
+        segments: 10,
+        length: [105.0, 118.0, 62.0, 48.0, 20.0],
+        jitter: 0.14,
+        lift: [20.0, 8.0],
+        comb: Comb::Quiff,
+        follow: 0.62,
+        gravity: 0.4,
+        clump: 0.45,
+        clump_power: 1.2,
+        frizz: 0.8,
+        flyaway: 0.012,
+        width: 0.058,
+        ..BASE
+    },
+    // Mullet
+    Groom {
+        count: 8600,
+        segments: 11,
+        length: [52.0, 40.0, 20.0, 78.0, 118.0],
+        jitter: 0.26,
+        lift: [36.0, 12.0],
+        comb: Comb::Forward,
+        follow: 0.38,
+        gravity: 0.5,
+        clump: 0.42,
+        frizz: 1.8,
+        flyaway: 0.018,
+        width: 0.062,
+        bumps: 0.22,
+        volume_scale: 0.8,
+        fade_floor: 0.35,
+        hang: 1.0,
+        ..BASE
+    },
+    // Shoulder-length waves
+    Groom {
+        count: 7400,
+        segments: 15,
+        length: [190.0, 175.0, 172.0, 176.0, 140.0],
+        jitter: 0.18,
+        lift: [24.0, 10.0],
+        comb: Comb::CenterPart,
+        follow: 0.4,
+        gravity: 0.7,
+        clump: 0.42,
+        clump_power: 1.2,
+        frizz: 2.4,
+        flyaway: 0.018,
+        width: 0.072,
+        wave: Some([6.0, 58.0]),
+        part: Parting::Center,
+        bumps: 0.18,
+        volume_scale: 0.55,
+        hang: 1.15,
         ..BASE
     },
 ];

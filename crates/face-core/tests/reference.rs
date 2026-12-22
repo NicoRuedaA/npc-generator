@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use face_core::{CodeError, Feature, Presentation, Profile};
+use face_core::{CodeError, Feature, Presentation, Profile, hash_seed};
 
 const REFERENCE: &str = include_str!("../../../reference/identity.tsv");
 
@@ -36,7 +36,8 @@ fn matches_the_javascript_original() {
         let context = format!("identity.tsv:{}: {line}", index + 1);
         let (profile, expected) = match fields[..] {
             ["text", seed, age, who, code, values, assets] => {
-                let profile = Profile::from_text(seed, age.parse().unwrap(), presentation(who));
+                let profile =
+                    Profile::classic(hash_seed(seed), age.parse().unwrap(), presentation(who));
                 let join = |read: &dyn Fn(Feature) -> String| {
                     let all: Vec<_> = Feature::ALL.iter().map(|&item| read(item)).collect();
                     all.join(",")
@@ -54,7 +55,7 @@ fn matches_the_javascript_original() {
                 (profile, code)
             }
             ["number", seed, age, who, code] => (
-                Profile::new(
+                Profile::classic(
                     seed.parse().unwrap(),
                     age.parse().unwrap(),
                     presentation(who),
@@ -95,7 +96,7 @@ fn matches_the_javascript_original() {
 
 #[test]
 fn reports_why_a_code_is_rejected() {
-    let code = Profile::new(7, 24, Presentation::Neutral).to_string();
+    let code = Profile::classic(7, 24, Presentation::Neutral).to_string();
     let truncated = &code[..code.len() - 1];
     assert_eq!(truncated.parse::<Profile>(), Err(CodeError::Damaged));
     assert_eq!("hello".parse::<Profile>(), Err(CodeError::Unrecognized));

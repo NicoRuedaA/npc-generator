@@ -6,6 +6,8 @@ mod files;
 
 use std::process::ExitCode;
 
+use bevy_face::{Camera, Lighting};
+
 const HELP: &str = "\
 Usage:
   face-app                 open the editor
@@ -16,6 +18,10 @@ Batch options:
   --seed <number>    same number, same faces (1)
   --codes <file>     make the faces of a file with one code per line instead
   --size <pixels>    side of the pictures (512)
+  --lighting <place> studio, passport, stadium, daylight, overcast or sunset (studio)
+  --turn <degrees>   turn around the head; 0 is the front (22)
+  --zoom <factor>    0.6 to 1.4 (1)
+  --lens <factor>    0.5 is a close wide lens, 2 a telephoto lens (1)
   --output <folder>  where to save them (portraits)";
 
 fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
@@ -25,6 +31,8 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
         count: 100,
         seed: 1,
         codes: None,
+        lighting: Lighting::default(),
+        camera: Camera::default(),
     };
     for pair in arguments.chunks(2) {
         let [name, value] = pair else {
@@ -35,11 +43,20 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
                 .parse::<u32>()
                 .map_err(|_| format!("{name}: not a number: {value}"))
         };
+        let decimal = || {
+            value
+                .parse::<f64>()
+                .map_err(|_| format!("{name}: not a number: {value}"))
+        };
         match name.as_str() {
             "--count" => options.count = number()? as usize,
             "--seed" => options.seed = number()?,
             "--size" => options.size = number()?,
             "--codes" => options.codes = Some(value.into()),
+            "--lighting" => options.lighting = value.parse()?,
+            "--turn" => options.camera.yaw = decimal()?.to_radians(),
+            "--zoom" => options.camera.distance = 1.0 / decimal()?,
+            "--lens" => options.camera.lens = decimal()?,
             "--output" => options.output = value.into(),
             _ => return Err(format!("unknown option {name}")),
         }

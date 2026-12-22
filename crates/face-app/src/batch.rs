@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use bevy_face::face_core::{Detail, FaceGenerator, Randomizer};
 use bevy_face::face_render::{Camera, Renderer, View, headless};
-use bevy_face::{Presentation, Profile};
+use bevy_face::{Lighting, Presentation, Profile};
 
 use crate::files::{file_name, parse_codes, save_png};
 
@@ -20,6 +20,8 @@ pub struct Options {
     pub count: usize,
     pub seed: u32,
     pub codes: Option<PathBuf>,
+    pub lighting: Lighting,
+    pub camera: Camera,
 }
 
 /// A random face with a random age and presentation.
@@ -58,7 +60,8 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let generator = FaceGenerator::new();
     let mut renderer = Renderer::new(&device, &queue, generator.topology());
     let view = View {
-        camera: Camera::default(),
+        camera: options.camera,
+        lighting: options.lighting,
         width: options.size,
         height: options.size,
     };

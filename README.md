@@ -10,6 +10,7 @@ Player faces from short codes: a Bevy 0.20 plugin, an editor, and a command that
 cargo run -p face-app                       # editor and gallery
 cargo run -p face-app -- batch --count 1000 --size 256 --output portraits
 cargo run -p face-app -- batch --codes codes.txt
+cargo run -p face-app -- batch --lighting stadium --turn 0 --lens 1.5
 ```
 
 The editor changes every trait, and the gallery offers new faces to start from:
@@ -17,6 +18,16 @@ The editor changes every trait, and the gallery offers new faces to start from:
 ![Editor with a face and its traits](docs/editor.jpg)
 
 ![Gallery of random faces](docs/gallery.jpg)
+
+## Codes and traits
+
+New faces have an `SF3` code. On top of the catalog (head, nose, hairstyle, ...) it stores 21 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length and untidiness of the hair, patchiness of the beard, sagging, fullness, asymmetry, and more (`Trait::ALL`).
+
+`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names.
+
+The place and the lens belong to the picture, not to the face:
+
+![The six places: studio, passport, stadium, daylight, overcast and sunset](docs/places.jpg)
 
 ## In a game
 
@@ -31,7 +42,8 @@ app.add_plugins((DefaultPlugins, FacePlugin));
 fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: ResMut<Assets<Image>>) {
     let profile = Profile::from_text("Player name", 24, Presentation::Neutral);
     let code = profile.to_string(); // save this; `code.parse()` loads it back
-    let image = portraits.request(&mut images, Portrait::new(profile));
+    let portrait = Portrait::new(profile).in_light(Lighting::Stadium); // studio by default
+    let image = portraits.request(&mut images, portrait);
     commands.spawn(Sprite::from_image(image)); // the picture appears shortly after
 }
 ```
@@ -54,7 +66,7 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 
 ## Checks
 
-- `cargo test` compares identity, geometry, and pictures with recordings of the original. The picture test needs a graphics card.
+- `cargo test` compares identity, geometry, and pictures of classic faces with recordings of the original, and checks the codes and extremes of the finer traits. The picture test needs a graphics card.
 - `node reference/generate.mjs` and `node reference/meshes.mjs` record identity and geometry again.
 - `uv run reference/capture.py` takes the 50 pictures in `reference/images` again (about 4 minutes; `--part 1/10` takes five).
 

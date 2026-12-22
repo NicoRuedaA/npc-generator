@@ -29,6 +29,7 @@ mod shaders;
 mod uniforms;
 
 pub use camera::{Camera, View};
+pub use lighting::Lighting;
 pub use portrait::{FaceModel, Renderer};
 pub use readback::{Readback, ReadbackError};
 pub use wgpu;

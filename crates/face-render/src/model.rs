@@ -331,6 +331,7 @@ impl Loader<'_> {
             .set("uRegionAnchors", topology.region_anchors.as_flattened());
 
         let regions = &face.skin_regions;
+        let detail = &regions.detail;
         let darker = |color: [f64; 3]| linear(color).map(|value| value * 0.62);
         look.set("uSkin", &linear(appearance.skin))
             .set("uLip", &linear(appearance.lip))
@@ -351,6 +352,14 @@ impl Loader<'_> {
             )
             .set("uSkinLightness", &[regions.lightness])
             .set("uSkinMottleOffset", &regions.mottle_offset)
+            .set(
+                "uSkinDetail",
+                &detail.map_or([0.0; 4], |d| [d.pores, d.blemishes, d.moles, d.veins]),
+            )
+            .set(
+                "uSkinDetail2",
+                &detail.map_or([0.0; 4], |d| [d.age_spots, d.dark_circles, 1.0, 0.0]),
+            )
             .set(
                 "uFlags",
                 &[

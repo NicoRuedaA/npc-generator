@@ -1,4 +1,4 @@
-//! Text codes: `SF2` (read and write) and the older `SF1` (read only).
+//! Text codes: `SF3`, `SF2` for classic faces, and the older `SF1` (read only).
 
 use std::fmt;
 use std::str::FromStr;
@@ -8,13 +8,14 @@ use crate::profile::{
     Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb, random_appearance, random_identity,
 };
 use crate::random::hash_seed;
+use crate::variation::Variation;
 
 /// The only registered catalog style.
 pub const STYLE: &str = "sports/default-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeError {
-    /// Not an SF1 or SF2 code.
+    /// Not an SF1, SF2 or SF3 code.
     Unrecognized,
     /// The checksum does not match: mistyped or truncated.
     Damaged,
@@ -43,8 +44,10 @@ impl fmt::Display for Profile {
             Presentation::Feminine => "f",
             Presentation::Neutral => "n",
         };
-        let payload = format!(
-            "SF2~{STYLE}~{}~{}~{}~{}~{presentation}~{:06x}~{:06x}",
+        // Classic faces keep the code of the original project.
+        let version = if self.variation.is_some() { 3 } else { 2 };
+        let mut payload = format!(
+            "SF{version}~{STYLE}~{}~{}~{}~{}~{presentation}~{:06x}~{:06x}",
             base36(self.identity),
             base36(self.appearance),
             base36(self.seed),
@@ -52,6 +55,9 @@ impl fmt::Display for Profile {
             self.kit.primary.0 & 0xff_ffff,
             self.kit.secondary.0 & 0xff_ffff,
         );
+        if let Some(variation) = &self.variation {
+            payload = format!("{payload}~{}", variation.encode());
+        }
         write!(f, "{payload}~{}", checksum(&payload))
     }
 }
@@ -61,8 +67,14 @@ impl FromStr for Profile {
 
     fn from_str(code: &str) -> Result<Self, CodeError> {
         let code = code.trim();
-        if code.starts_with("SF2~") {
-            parse_v2(code)
+        if code.starts_with("SF3~") {
+            parse_v3(code)
+        } else if code.starts_with("SF2~") {
+            if code.split('~').count() != 10 {
+                return Err(CodeError::Unrecognized);
+            }
+            verify_checksum(code, '~')?;
+            parse_fields(code, None)
         } else if code.starts_with("SF1-") {
             parse_v1(code)
         } else {
@@ -71,7 +83,19 @@ impl FromStr for Profile {
     }
 }
 
-fn parse_v2(code: &str) -> Result<Profile, CodeError> {
+/// An `SF2` code with the continuous traits as last field.
+fn parse_v3(code: &str) -> Result<Profile, CodeError> {
+    let split = code
+        .rsplit_once('~')
+        .and_then(|(payload, _)| payload.rsplit_once('~'));
+    let (fields, traits) = split.ok_or(CodeError::Unrecognized)?;
+    verify_checksum(code, '~')?;
+    let variation = Variation::decode(traits).ok_or(CodeError::InvalidField("traits"))?;
+    parse_fields(&format!("{fields}~"), Some(variation))
+}
+
+/// The fields that `SF2` and `SF3` share, up to the checksum.
+fn parse_fields(code: &str, variation: Option<Variation>) -> Result<Profile, CodeError> {
     let parts: Vec<&str> = code.split('~').collect();
     let [
         _,
@@ -88,7 +112,6 @@ fn parse_v2(code: &str) -> Result<Profile, CodeError> {
     else {
         return Err(CodeError::Unrecognized);
     };
-    verify_checksum(code, '~')?;
     if style != STYLE {
         return Err(CodeError::UnknownStyle);
     }
@@ -104,6 +127,7 @@ fn parse_v2(code: &str) -> Result<Profile, CodeError> {
             _ => return Err(CodeError::InvalidField("presentation")),
         },
         kit: parse_kit(primary, secondary)?,
+        variation,
     }
     .canonical())
 }
@@ -154,6 +178,7 @@ fn parse_v1(code: &str) -> Result<Profile, CodeError> {
         age,
         presentation,
         kit: parse_kit(primary, secondary)?,
+        variation: None,
     }
     .canonical())
 }

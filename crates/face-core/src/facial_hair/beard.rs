@@ -4,16 +4,18 @@ use super::{
     BeardSpot, CLEARANCE, FacialHair, Follicle, KIND_FINE, KIND_STRAY, KIND_TERMINAL, Skin, draws,
     turn, walker::resample,
 };
+use crate::appearance::BeardStyle;
 use crate::math::{
     Vec3, add, cross, dot, lerp, lerp3, normalize_or, orthogonal, scale, smoothstep, sub, wide,
 };
 use crate::mesh::{StrandBuilder, StrandLook, StrandMesh, Taper, surface_point};
 use crate::outfit::Bust;
-use crate::random::hash_seed;
+use crate::random::{hash_seed, value_noise};
 
 /// Beards stay this far above the collar (m).
 const COLLAR_MARGIN: f64 = 0.005;
 
+#[derive(Clone, Copy)]
 pub(super) struct Groom {
     /// Straight stubs instead of combed hair.
     stubble: bool,
@@ -50,6 +52,10 @@ pub(super) struct Groom {
     tip_fade: f64,
     roughness: f64,
     cheek_volume: f64,
+    moustache: bool,
+    /// Bare patches, 0..1, and their place.
+    patchiness: f64,
+    patches: u32,
 }
 
 const FOLLOW: f64 = 0.35;
@@ -82,10 +88,13 @@ const BASE: Groom = Groom {
     tip_fade: 0.74,
     roughness: 0.22,
     cheek_volume: 0.6,
+    moustache: true,
+    patchiness: 0.0,
+    patches: 0,
 };
 
 /// Grooms of the [`crate::Feature::Beard`] values after "none".
-static GROOMS: [Groom; 5] = [
+static GROOMS: [Groom; 7] = [
     // Three-day stubble
     Groom {
         stubble: true,
@@ -181,15 +190,63 @@ static GROOMS: [Groom; 5] = [
         follicles: 0.3,
         ..BASE
     },
+    // Long beard
+    Groom {
+        density: 1.0,
+        fill: 0.26,
+        segments: 8,
+        length: [18.0, 38.0, 62.0, 15.0, 24.0],
+        jitter: 0.3,
+        lift: [26.0, 44.0],
+        height: 13.0,
+        cheek_volume: 0.32,
+        width: 0.07,
+        taper: 0.6,
+        clump: 0.55,
+        clump_power: 1.1,
+        frizz: 2.4,
+        wave: Some([1.4, 16.0]),
+        reach: 6.0,
+        edge_jitter: 3.6,
+        stray: 0.03,
+        underlay: 0.5,
+        tip_fade: 0.86,
+        roughness: 0.27,
+        ..BASE
+    },
+    // Chin strap: along the jaw, without a moustache
+    Groom {
+        density: 0.85,
+        fill: 0.42,
+        segments: 3,
+        length: [3.0, 4.4, 6.0, 3.0, 3.4],
+        goatee: false,
+        moustache: false,
+        angle_jitter: 9.0,
+        lift: [20.0, 34.0],
+        height: 1.6,
+        width: 0.054,
+        reach: -13.0,
+        edge_jitter: 1.8,
+        underlay: 0.42,
+        follicles: 0.35,
+        ..BASE
+    },
 ];
 
-/// Groom of a [`crate::Feature::Beard`] value; `None` without a beard.
-pub(super) fn groom(style: usize) -> Option<&'static Groom> {
-    GROOMS.get(style.checked_sub(1)?)
+/// How a beard is cut; `None` without a beard.
+pub(super) fn groom(style: &BeardStyle) -> Option<Groom> {
+    let mut groom = *GROOMS.get(style.index.checked_sub(1)?)?;
+    // Longer hair also stands further from the skin.
+    groom.length = groom.length.map(|length| length * style.length_scale);
+    groom.height *= style.length_scale.sqrt();
+    groom.patchiness = style.patchiness;
+    groom.patches = style.seed;
+    Some(groom)
 }
 
 /// Root tint and stubble darkening of the skin under the beard.
-pub(crate) fn underlay(style: usize) -> [f64; 2] {
+pub(crate) fn underlay(style: &BeardStyle) -> [f64; 2] {
     groom(style).map_or([0.0; 2], |groom| [groom.underlay, groom.follicles])
 }
 
@@ -221,9 +278,14 @@ impl Groom {
                 * lerp(0.72, 1.0, smoothstep(-16.0, -4.0, self.reach - upper))
                 * lerp(0.78, 1.0, smoothstep(0.0, 14.0, lower + self.reach));
         }
-        let moustache = smoothstep(5.0, 9.0, dy)
+        let mut moustache = smoothstep(5.0, 9.0, dy)
             * (1.0 - smoothstep(19.5, 23.0, dy + adx * 0.14 + jitter * 0.3))
             * (1.0 - smoothstep(22.0, 29.0, adx + (dy - 15.0).max(0.0) * 0.5 + jitter * 0.5));
+        if !self.moustache {
+            moustache = 0.0;
+            // Shaved around the mouth.
+            full *= smoothstep(24.0, 32.0, adx.hypot(dy.max(-60.0) * 0.8));
+        }
         let mut goatee = 0.0;
         if self.goatee {
             let width = adx + (-dy - 30.0).max(0.0) * 0.5 + jitter * 0.5;
@@ -237,7 +299,33 @@ impl Groom {
         }
         let facing = smoothstep(0.55, 0.8, front);
         let off_lip = 1.0 - smoothstep(0.14, 0.34, lip);
-        (full.max(facing * moustache.max(goatee)) * off_lip).clamp(0.0, 1.0)
+        let density = full.max(facing * moustache.max(goatee)) * off_lip;
+        (density * self.patch(spot)).clamp(0.0, 1.0)
+    }
+}
+
+impl Groom {
+    /// Share of the hair that is left in uneven growth, mostly on the cheeks
+    /// and at the corners of the mouth.
+    fn patch(&self, spot: &BeardSpot) -> f64 {
+        if self.patchiness <= 0.0 {
+            return 1.0;
+        }
+        let place = [spot.dx, spot.dy, spot.upper * 0.5];
+        let noise = |size: f64, salt: u32| {
+            value_noise(
+                place.map(|value| value / size),
+                self.patches.wrapping_add(salt),
+            )
+        };
+        let growth = 0.65 * noise(11.0, 0) + 0.35 * noise(4.5, 0x51f1_5e37);
+        let adx = spot.dx.abs();
+        let cheek = smoothstep(18.0, 36.0, adx) * smoothstep(-26.0, -8.0, spot.upper);
+        let corner = (-((adx - 27.0) / 6.0).powi(2) - ((spot.dy + 4.0) / 9.0).powi(2)).exp();
+        let weak = 0.35 + 0.65 * cheek.max(corner);
+        let bare = self.patchiness * weak;
+        1.0 - bare.min(0.95) * (1.0 - smoothstep(bare * 0.55, 0.3 + bare * 0.55, growth))
+            - 0.25 * bare
     }
 }
 
@@ -314,7 +402,7 @@ struct Grown {
 
 struct Barber<'a> {
     hair: &'a FacialHair,
-    groom: &'static Groom,
+    groom: Groom,
     skin: &'a Skin<'a>,
     bust: &'a Bust,
 }
@@ -331,7 +419,7 @@ impl Barber<'_> {
     }
 
     fn grow(&self, follicle: &Follicle<BeardSpot>, draws: Draws, length_scale: f64) -> Grown {
-        let groom = self.groom;
+        let groom = &self.groom;
         let fields = &self.hair.fields;
         let spot = &follicle.spot;
         let mut walker = self.skin.walker(&self.hair.beard, follicle);
@@ -442,7 +530,7 @@ impl Barber<'_> {
     }
 
     fn stub(&self, strands: &mut StrandBuilder, slot: usize, reduced: bool, salt: u32) {
-        let groom = self.groom;
+        let groom = &self.groom;
         let zone = &self.hair.beard;
         let follicle = &zone.follicles[slot];
         let spot = &follicle.spot;
@@ -486,7 +574,7 @@ impl Barber<'_> {
 }
 
 impl FacialHair {
-    pub fn beard(&self, style: usize, skin: &Skin, bust: &Bust) -> StrandMesh {
+    pub fn beard(&self, style: &BeardStyle, skin: &Skin, bust: &Bust) -> StrandMesh {
         let Some(groom) = groom(style) else {
             return StrandMesh::default();
         };

@@ -322,7 +322,9 @@ impl FaceGenerator {
             detail,
         };
         let brows = self.facial_hair.brows(&appearance.brow_style, &skin);
-        let beard = self.facial_hair.beard(appearance.beard_style, &skin, &bust);
+        let beard = self
+            .facial_hair
+            .beard(&appearance.beard_style, &skin, &bust);
         let bun = appearance
             .hair_style
             .filter(|style| style.has_bun())
@@ -352,7 +354,7 @@ impl FaceGenerator {
             }
             None => (StrandMesh::default(), None),
         };
-        let [beard_tint, beard_follicles] = beard_underlay(appearance.beard_style);
+        let [beard_tint, beard_follicles] = beard_underlay(&appearance.beard_style);
         Face {
             expression,
             skin_regions: SkinRegions::of(profile),
@@ -366,9 +368,14 @@ impl FaceGenerator {
                 beard_follicles,
                 brow_tint: brow_underlay(&appearance.brow_style),
             },
-            glasses: appearance
-                .glasses
-                .then(|| Glasses::fit(&self.model, &points, &landmarks)),
+            glasses: appearance.glasses.then(|| {
+                Glasses::fit(
+                    &self.model,
+                    &points,
+                    &landmarks,
+                    profile.variation().is_some(),
+                )
+            }),
             eyes: Eyes::fit(
                 &self.eyes,
                 profile,

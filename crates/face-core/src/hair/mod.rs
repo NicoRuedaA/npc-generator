@@ -153,7 +153,7 @@ struct Guide {
 struct Stylist<'a> {
     scalp: &'a Scalp,
     style: &'a HairStyle,
-    groom: &'static Groom,
+    groom: &'a Groom,
     head: &'a Head<'a>,
     map: HeadMap<'a>,
     neck: Option<NeckField>,
@@ -173,7 +173,7 @@ pub(crate) fn grow(
     seed: u32,
     detail: Detail,
 ) -> (StrandMesh, Part) {
-    let groom = &GROOMS[style.index];
+    let groom = &Groom::of(style);
     let salt = crate::random::hash_seed(crate::Feature::Hair.assets()[style.index]);
     let stylist = Stylist::new(scalp, style, groom, head, seed, salt);
     let reduced = (groom.count as f64 * REDUCED_FRACTION).round() as usize;
@@ -217,7 +217,7 @@ impl<'a> Stylist<'a> {
     fn new(
         scalp: &'a Scalp,
         style: &'a HairStyle,
-        groom: &'static Groom,
+        groom: &'a Groom,
         head: &'a Head<'a>,
         seed: u32,
         salt: u32,
@@ -414,6 +414,11 @@ impl<'a> Stylist<'a> {
                 let offset = sub(point, HEAD_CENTER);
                 let radial = scale(offset, 1.0 / (length(offset) + 1e-9));
                 add(add(radial, scale(growth, 0.35)), [0.0, -0.12, 0.0])
+            }
+            Comb::Round => {
+                let offset = sub(point, HEAD_CENTER);
+                let radial = scale(offset, 1.0 / (length(offset) + 1e-9));
+                add(radial, [0.0, 0.35 * smoothstep(0.0, 0.7, front), 0.0])
             }
             Comb::Bun => match &self.head.bun {
                 Some(bun) => sub(bun.base, point),

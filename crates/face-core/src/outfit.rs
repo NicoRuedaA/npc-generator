@@ -187,7 +187,14 @@ pub struct Glasses {
 }
 
 impl Glasses {
-    pub(crate) fn fit(model: &Model, positions: &[Vec3], landmarks: &[Vec3]) -> Self {
+    /// `clear_brow` keeps the rims in front of strong brows; classic faces
+    /// keep the place that the original gives them.
+    pub(crate) fn fit(
+        model: &Model,
+        positions: &[Vec3],
+        landmarks: &[Vec3],
+        clear_brow: bool,
+    ) -> Self {
         const UP: Vec3 = [0.0, 1.0, 0.0];
         const OUTLINE: usize = 40;
         struct Rim {
@@ -198,7 +205,15 @@ impl Glasses {
         }
         let (tilt_sin, tilt_cos) = 0.14f64.sin_cos();
         let plane = [0.0, tilt_sin, tilt_cos];
-        let brow_front = landmarks[19][2].max(landmarks[24][2]);
+        let mut brow_front = landmarks[19][2].max(landmarks[24][2]);
+        if clear_brow {
+            let eye_width = (landmarks[45][0] - landmarks[42][0]).abs();
+            let rim_top = (landmarks[37][1] + landmarks[44][1]) * 0.5 + eye_width * 0.6;
+            brow_front = positions
+                .iter()
+                .filter(|[x, y, _]| (0.008..0.05).contains(&x.abs()) && (y - rim_top).abs() < 0.006)
+                .fold(brow_front, |front, point| front.max(point[2] + 0.002));
+        }
         let (mut frames, mut lenses) = (Mesh::default(), Mesh::default());
         let rims = [(-1.0, 36, 36, 39), (1.0, 42, 45, 42)].map(|(side, first, outer, inner)| {
             let eye = (first..first + 6).fold([0.0; 3], |sum, index| {

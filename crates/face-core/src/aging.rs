@@ -1,0 +1,243 @@
+//! Shape changes on top of the head model: age, fullness and asymmetry.
+//!
+//! Every change is a soft push of a region of the average head, so all faces
+//! share the same places.
+
+use crate::math::{Vec3, add, lerp, lerp3, scale, smoothstep, sub};
+use crate::random::{Randomizer, hash_seed};
+use crate::{Profile, Trait};
+
+const MM: f64 = 0.001;
+
+/// Soft region around `center`: 1 in the middle, fading over `size` (m).
+fn bump(point: Vec3, center: Vec3, size: Vec3) -> f64 {
+    let offset = sub(point, center);
+    let square: f64 = (0..3).map(|k| (offset[k] / size[k]).powi(2)).sum();
+    (-square).exp()
+}
+
+/// Region that moves as one piece and fades out near its border.
+fn plateau(point: Vec3, center: Vec3, size: Vec3) -> f64 {
+    let offset = sub(point, center);
+    let square: f64 = (0..3).map(|k| (offset[k] / size[k]).powi(2)).sum();
+    1.0 - smoothstep(0.55, 1.0, square.sqrt())
+}
+
+fn millimeters(value: Vec3) -> Vec3 {
+    scale(value, MM)
+}
+
+/// Places on the average head for one half of the face.
+struct Side {
+    /// Sign of x.
+    sign: f64,
+    eye: Vec3,
+    upper_lid: Vec3,
+    lower_lid: Vec3,
+    brow: Vec3,
+    nostril: Vec3,
+    mouth_corner: Vec3,
+    cheek_edge: Vec3,
+    jaw_edge: Vec3,
+    ear: Vec3,
+}
+
+impl Side {
+    fn new(landmarks: &[Vec3], left: bool) -> Self {
+        let middle = |points: &[usize]| {
+            let sum = points
+                .iter()
+                .fold([0.0; 3], |sum, &index| add(sum, landmarks[index]));
+            scale(sum, 1.0 / points.len() as f64)
+        };
+        if left {
+            Self {
+                sign: 1.0,
+                eye: middle(&[42, 45]),
+                upper_lid: middle(&[43, 44]),
+                lower_lid: middle(&[46, 47]),
+                brow: middle(&[23, 24, 25]),
+                nostril: landmarks[35],
+                mouth_corner: landmarks[54],
+                cheek_edge: landmarks[13],
+                jaw_edge: landmarks[11],
+                ear: add(landmarks[16], millimeters([6.0, 0.0, -12.0])),
+            }
+        } else {
+            Self {
+                sign: -1.0,
+                eye: middle(&[36, 39]),
+                upper_lid: middle(&[37, 38]),
+                lower_lid: middle(&[40, 41]),
+                brow: middle(&[18, 19, 20]),
+                nostril: landmarks[31],
+                mouth_corner: landmarks[48],
+                cheek_edge: landmarks[3],
+                jaw_edge: landmarks[5],
+                ear: add(landmarks[0], millimeters([-6.0, 0.0, -12.0])),
+            }
+        }
+    }
+
+    /// Point `outward` mm to the side of `from`, `up` and `forward`.
+    fn place(&self, from: Vec3, [outward, up, forward]: Vec3) -> Vec3 {
+        add(from, millimeters([outward * self.sign, up, forward]))
+    }
+
+    /// Displacement (mm) with x pointing away from the middle of the face.
+    fn push(&self, [outward, up, forward]: Vec3) -> Vec3 {
+        [outward * self.sign, up, forward]
+    }
+
+    /// Lids, bags, folds and jowls that come with age (mm).
+    fn age(&self, point: Vec3, sag: f64, bags: f64) -> Vec3 {
+        let mut moved = [0.0; 3];
+        let mut pull = |mask: f64, push: Vec3| moved = add(moved, scale(self.push(push), mask));
+
+        // The skin above the lid folds over it; the lid itself stays on the eye.
+        let above = smoothstep(1.5 * MM, 5.0 * MM, point[1] - self.upper_lid[1]);
+        let hood = self.place(self.upper_lid, [4.0, 6.5, 0.0]);
+        let hood = bump(point, hood, millimeters([13.0, 4.5, 14.0]));
+        pull(sag * above * hood, [0.0, -2.8, 0.9]);
+        let brow = bump(point, self.brow, millimeters([20.0, 8.0, 20.0]));
+        pull(sag * brow, [0.0, -1.6, 0.0]);
+
+        let below = smoothstep(1.5 * MM, 4.5 * MM, self.lower_lid[1] - point[1]);
+        let bag = self.place(self.lower_lid, [0.0, -7.0, 0.0]);
+        let bag = bump(point, bag, millimeters([11.0, 4.0, 14.0]));
+        pull(bags * below * bag, [0.0, -0.3, 1.4]);
+        let groove = self.place(self.lower_lid, [-3.0, -13.5, 0.0]);
+        let groove = bump(point, groove, millimeters([12.0, 3.6, 16.0]));
+        pull(bags * below * groove, [0.0, 0.0, -0.6]);
+
+        let fold = lerp3(self.nostril, self.mouth_corner, 0.45);
+        let crest = self.place(fold, [10.0, 0.0, 0.0]);
+        let crest = bump(point, crest, millimeters([8.0, 14.0, 16.0]));
+        pull(sag * crest, [0.6, -1.6, 1.9]);
+        let crease = self.place(fold, [2.5, -1.0, 0.0]);
+        let crease = bump(point, crease, millimeters([3.6, 13.0, 14.0]));
+        pull(sag * crease, [0.0, 0.0, -1.0]);
+
+        let hollow = self.place(self.mouth_corner, [15.0, 14.0, -8.0]);
+        let hollow = bump(point, hollow, millimeters([12.0, 14.0, 18.0]));
+        pull(sag * hollow, [-1.6, 0.0, -0.8]);
+        let jowl = lerp3(self.jaw_edge, self.mouth_corner, 0.35);
+        let jowl = bump(point, jowl, millimeters([15.0, 13.0, 20.0]));
+        pull(sag * jowl, [2.0, -3.4, 0.8]);
+        let corner = bump(point, self.mouth_corner, millimeters([8.0, 6.0, 12.0]));
+        pull(sag * corner, [0.0, -1.3, 0.0]);
+        moved
+    }
+
+    fn fullness(&self, point: Vec3, full: f64) -> Vec3 {
+        let cheek = lerp3(self.cheek_edge, self.mouth_corner, 0.45);
+        let cheek = bump(point, cheek, millimeters([24.0, 22.0, 32.0]));
+        let edge = bump(point, self.jaw_edge, millimeters([18.0, 20.0, 34.0]));
+        let strength = full * if full < 0.0 { 0.65 } else { 1.0 };
+        let push = add(
+            scale([4.2, -0.4, 2.4], cheek * strength),
+            scale([3.4, -1.0, 0.6], edge * strength),
+        );
+        self.push(push)
+    }
+}
+
+/// Random differences between both halves (mm).
+struct Asymmetry {
+    eyes: f64,
+    brows: f64,
+    corners: [f64; 2],
+    nose: [f64; 2],
+    mouth: f64,
+    chin: f64,
+    jaw: f64,
+    cheeks: f64,
+    ears: f64,
+}
+
+impl Asymmetry {
+    fn of(seed: u32, amount: f64) -> Self {
+        let mut random = Randomizer::new(hash_seed(&format!("{seed}:asymmetry")));
+        let mut next = |limit: f64| (random.next_f64() * 2.0 - 1.0) * limit * amount;
+        Self {
+            eyes: next(2.2),
+            brows: next(4.0),
+            corners: [next(2.2), next(2.2)],
+            nose: [next(4.0), next(1.0)],
+            mouth: next(2.8),
+            chin: next(4.5),
+            jaw: next(4.5),
+            cheeks: next(2.6),
+            ears: next(5.0),
+        }
+    }
+
+    fn side(&self, side: &Side, point: Vec3) -> Vec3 {
+        let half = side.sign * 0.5;
+        let mut moved = [0.0; 3];
+        let mut pull = |mask: f64, push: Vec3| moved = add(moved, scale(push, mask));
+        // The eyeball moves with its lids.
+        let eye = plateau(point, side.eye, millimeters([34.0, 27.0, 60.0]));
+        pull(eye, [0.0, self.eyes * half, 0.0]);
+        let brow = bump(point, side.brow, millimeters([22.0, 7.0, 24.0]));
+        let clear = smoothstep(4.0 * MM, 10.0 * MM, point[1] - side.upper_lid[1]);
+        pull(brow * clear, [0.0, self.brows * half, 0.0]);
+        let corner = bump(point, side.mouth_corner, millimeters([12.0, 9.0, 18.0]));
+        let lift = self.corners[usize::from(side.sign > 0.0)];
+        pull(corner, [0.0, lift, 0.0]);
+        let jaw = bump(point, side.jaw_edge, millimeters([22.0, 24.0, 36.0]));
+        pull(jaw, [self.jaw * 0.5, 0.0, 0.0]);
+        let cheek = lerp3(side.cheek_edge, side.nostril, 0.5);
+        let cheek = bump(point, cheek, millimeters([20.0, 18.0, 28.0]));
+        pull(cheek, [self.cheeks * 0.5, 0.0, self.cheeks * half]);
+        let ear = plateau(point, side.ear, millimeters([32.0, 52.0, 46.0]));
+        pull(ear, [0.0, self.ears * half, 0.0]);
+        moved
+    }
+}
+
+/// Move the vertices of a head to the age and build of the player.
+pub(crate) fn reshape(
+    profile: &Profile,
+    template: &[Vec3],
+    landmarks: &[Vec3],
+    positions: &mut [Vec3],
+) {
+    let Some(variation) = profile.variation() else {
+        return;
+    };
+    let years = ((f64::from(profile.age()) - 24.0) / 36.0).clamp(0.0, 1.0);
+    let sag = years * lerp(0.3, 1.5, variation.amount(Trait::Sagging));
+    let bags = sag * 0.8 + variation.amount(Trait::DarkCircles) * 0.35;
+    let full = variation.offset(Trait::Fullness);
+    let under_chin = 0.55 * sag + full.max(0.0);
+    let uneven = Asymmetry::of(profile.seed(), variation.amount(Trait::Asymmetry));
+
+    let sides = [false, true].map(|left| Side::new(landmarks, left));
+    let [chin, nose, mouth] = [8, 30, 66].map(|index| landmarks[index]);
+    let throat = add(chin, millimeters([0.0, -9.0, -26.0]));
+    for (position, &point) in positions.iter_mut().zip(template) {
+        let mut moved = [0.0; 3];
+        for side in &sides {
+            // Both halves meet softly in the middle.
+            let own = smoothstep(-6.0 * MM, 6.0 * MM, point[0] * side.sign);
+            if own > 0.0 {
+                let push = add(
+                    add(side.age(point, sag, bags), side.fullness(point, full)),
+                    uneven.side(side, point),
+                );
+                moved = add(moved, scale(push, own));
+            }
+        }
+        let throat = bump(point, throat, millimeters([30.0, 15.0, 26.0]));
+        moved = add(moved, scale([0.0, -6.5, 1.5], throat * under_chin));
+        let tip = bump(point, nose, millimeters([16.0, 18.0, 24.0]));
+        let nose = [uneven.nose[0], uneven.nose[1] - 1.3 * sag, 0.0];
+        moved = add(moved, scale(nose, tip));
+        let lips = bump(point, mouth, millimeters([30.0, 16.0, 30.0]));
+        moved = add(moved, scale([uneven.mouth, 0.0, 0.0], lips));
+        let chin = bump(point, chin, millimeters([24.0, 20.0, 34.0]));
+        moved = add(moved, scale([uneven.chin, 0.0, 0.0], chin));
+        *position = add(*position, millimeters(moved));
+    }
+}

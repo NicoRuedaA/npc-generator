@@ -514,6 +514,11 @@ impl Model {
         if let Some((preset, weight)) = expression.preset() {
             self.add_vector(&mut positions, self.presets[preset], weight);
         }
+        if profile.variation().is_some() {
+            let template: Vec<Vec3> = self.template.iter().map(|&p| wide(p)).collect();
+            let landmarks = self.landmarks(&template);
+            crate::aging::reshape(profile, &template, &landmarks, &mut positions);
+        }
         positions
     }
 }

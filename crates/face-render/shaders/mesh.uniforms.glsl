@@ -39,6 +39,8 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uSkinRegions; // redness, periorbital, beard shadow, oiliness
   float uSkinLightness;
   vec3 uSkinMottleOffset; // per-seed offset of the template-space mottling
+  vec4 uSkinDetail; // pores, blemishes, moles, veins
+  vec4 uSkinDetail2; // age spots, dark circles, detail on, unused
   vec3 uRegionAnchors[8]; // template space: nose tip, alae R/L, lower lids R/L, mouth, chin, brow center
   vec2 uCollarPlane;
   vec3 uAgeAnchors[9];

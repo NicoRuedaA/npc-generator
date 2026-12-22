@@ -27,8 +27,8 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 use face_core::{Detail, Face, FaceGenerator};
 use face_render::{FaceModel, Readback, Renderer, View};
 
-pub use face_core::{self, Expression, Feature, Kit, Presentation, Profile, Rgb};
-pub use face_render::{self, Camera};
+pub use face_core::{self, Expression, Feature, Kit, Presentation, Profile, Rgb, Trait, Variation};
+pub use face_render::{self, Camera, Lighting};
 
 /// Faces generated at the same time.
 const PARALLEL: usize = 4;
@@ -50,6 +50,7 @@ pub struct Portrait {
     pub profile: Profile,
     pub expression: Expression,
     pub camera: Camera,
+    pub lighting: Lighting,
     /// Pixels.
     pub width: u32,
     pub height: u32,
@@ -62,6 +63,7 @@ impl Portrait {
             profile,
             expression: Expression::of(&profile),
             camera: Camera::default(),
+            lighting: Lighting::default(),
             width: 512,
             height: 512,
         }
@@ -79,6 +81,11 @@ impl Portrait {
     #[must_use]
     pub fn from_camera(self, camera: Camera) -> Self {
         Self { camera, ..self }
+    }
+
+    #[must_use]
+    pub fn in_light(self, lighting: Lighting) -> Self {
+        Self { lighting, ..self }
     }
 
     #[must_use]
@@ -249,6 +256,7 @@ impl Job {
         };
         let view = View {
             camera: portrait.camera,
+            lighting: portrait.lighting,
             width: portrait.width.max(1),
             height: portrait.height.max(1),
         };

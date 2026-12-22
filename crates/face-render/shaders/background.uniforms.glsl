@@ -2,4 +2,6 @@
 layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec3 uPaper; // linear paper tint (kit colour family)
   float uAspect;
+  vec2 uPan; // camera yaw and pitch: the place turns with the camera
+  int uPlace; // see Lighting in lighting.rs
 };

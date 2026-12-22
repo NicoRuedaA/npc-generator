@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
 
-use crate::appearance::{HAIR_COLORS, color};
+use crate::Profile;
+use crate::appearance::hair_color;
 use crate::math::{
     Vec3, add, cross, dot, length, lerp, lerp3, linear_to_srgb, luminance, normalize_or,
     orthogonal, round_to, scale, smoothstep, srgb_to_linear, sub, wide,
@@ -11,7 +12,6 @@ use crate::math::{
 use crate::mesh::Mesh;
 use crate::model::Model;
 use crate::random::{Randomizer, hash_seed};
-use crate::{Feature, Profile};
 
 /// Lid contact angles per eye.
 pub const CONTACT_SAMPLES: usize = 32;
@@ -840,7 +840,7 @@ impl Eyes {
         for root in lashes.roots.iter_mut().chain(&mut tear_line.roots) {
             *root = representative[*root as usize];
         }
-        let hair = color(HAIR_COLORS[profile.get(Feature::HairColor) as usize]).map(srgb_to_linear);
+        let hair = hair_color(profile).map(srgb_to_linear);
         let light = smoothstep(0.02, 0.3, luminance(hair));
         let shade = |factor: f64, floor: f64| {
             hair.map(|value| round_to(linear_to_srgb((value * factor).max(floor)), 4))

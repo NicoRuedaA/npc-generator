@@ -1,5 +1,5 @@
-//! The photo studio: a key and a rim light, soft surroundings, and how light
-//! spreads under the skin.
+//! Where portraits are taken: a key and a rim light and soft surroundings for
+//! each place, and how light spreads under the skin.
 
 use std::f64::consts::PI;
 
@@ -10,58 +10,217 @@ use crate::uniforms::Uniforms;
 /// Sphere that holds everything that casts shadows (m).
 pub const VOLUME_CENTER: DVec3 = DVec3::new(0.0, 0.2, 0.0);
 pub const VOLUME_RADIUS: f64 = 0.36;
-/// Apparent size of the key light (tangent of its radius).
-pub const KEY_SIZE: f64 = 0.14;
 
-const KEY: DVec3 = DVec3::new(-0.45, 0.62, 0.64);
-const KEY_COLOR: [f64; 3] = [1.28, 1.2, 1.1];
-const RIM: DVec3 = DVec3::new(0.35, 0.55, -0.76);
-const RIM_COLOR: [f64; 3] = [0.52, 0.55, 0.58];
-const AMBIENT: [f64; 3] = [0.02, 0.021, 0.025];
+/// Where the portrait is taken: lights, surroundings and backdrop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Lighting {
+    /// Dark studio with paper in the color of the jersey.
+    #[default]
+    Studio,
+    /// Even light and a pale wall, like on an identity card.
+    Passport,
+    /// Floodlights at night.
+    Stadium,
+    /// Sunny day.
+    Daylight,
+    /// Soft light under clouds.
+    Overcast,
+    /// Low, warm sun.
+    Sunset,
+}
+
+impl Lighting {
+    pub const ALL: [Self; 6] = [
+        Self::Studio,
+        Self::Passport,
+        Self::Stadium,
+        Self::Daylight,
+        Self::Overcast,
+        Self::Sunset,
+    ];
+
+    /// Stable textual key.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Studio => "studio",
+            Self::Passport => "passport",
+            Self::Stadium => "stadium",
+            Self::Daylight => "daylight",
+            Self::Overcast => "overcast",
+            Self::Sunset => "sunset",
+        }
+    }
+
+    pub(crate) const fn setup(self) -> &'static Setup {
+        &SETUPS[self as usize]
+    }
+}
+
+impl std::str::FromStr for Lighting {
+    type Err = String;
+
+    fn from_str(key: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|lighting| lighting.key() == key)
+            .ok_or_else(|| {
+                let keys = Self::ALL.map(Self::key).join(", ");
+                format!("unknown lighting {key}; choose one of {keys}")
+            })
+    }
+}
 
 /// Soft light source: direction, sharpness and color.
 struct Lobe(DVec3, f64, [f64; 3]);
 
-const LOBES: [Lobe; 5] = [
-    // Fill softbox
-    Lobe(DVec3::new(0.78, 0.1, 0.62), 4.5, [0.7, 0.74, 0.84]),
-    // Ceiling
-    Lobe(DVec3::new(0.0, 1.0, 0.2), 1.6, [0.16, 0.165, 0.18]),
-    // Light bounced off the floor
-    Lobe(DVec3::new(0.0, -1.0, 0.45), 2.2, [0.12, 0.095, 0.075]),
-    // Rim strips, left and right
-    Lobe(DVec3::new(-0.8, 0.25, -0.55), 9.0, [0.3, 0.315, 0.34]),
-    Lobe(DVec3::new(0.82, 0.3, -0.5), 9.0, [0.3, 0.315, 0.34]),
+/// Lights of one place. Directions are relative to the camera.
+pub(crate) struct Setup {
+    key: DVec3,
+    key_color: [f64; 3],
+    /// Apparent size of the key light (tangent of its radius).
+    pub key_size: f64,
+    rim: DVec3,
+    rim_color: [f64; 3],
+    ambient: [f64; 3],
+    /// The first one is also the second reflection in the eyes.
+    lobes: [Lobe; 5],
+}
+
+/// In the order of [`Lighting::ALL`].
+static SETUPS: [Setup; 6] = [
+    Setup {
+        key: DVec3::new(-0.45, 0.62, 0.64),
+        key_color: [1.28, 1.2, 1.1],
+        key_size: 0.14,
+        rim: DVec3::new(0.35, 0.55, -0.76),
+        rim_color: [0.52, 0.55, 0.58],
+        ambient: [0.02, 0.021, 0.025],
+        lobes: [
+            // Fill softbox
+            Lobe(DVec3::new(0.78, 0.1, 0.62), 4.5, [0.7, 0.74, 0.84]),
+            // Ceiling
+            Lobe(DVec3::new(0.0, 1.0, 0.2), 1.6, [0.16, 0.165, 0.18]),
+            // Light bounced off the floor
+            Lobe(DVec3::new(0.0, -1.0, 0.45), 2.2, [0.12, 0.095, 0.075]),
+            // Rim strips, left and right
+            Lobe(DVec3::new(-0.8, 0.25, -0.55), 9.0, [0.3, 0.315, 0.34]),
+            Lobe(DVec3::new(0.82, 0.3, -0.5), 9.0, [0.3, 0.315, 0.34]),
+        ],
+    },
+    Setup {
+        key: DVec3::new(-0.3, 0.4, 0.86),
+        key_color: [0.72, 0.71, 0.7],
+        key_size: 0.24,
+        rim: DVec3::new(0.3, 0.7, -0.64),
+        rim_color: [0.16, 0.16, 0.17],
+        ambient: [0.13, 0.13, 0.132],
+        lobes: [
+            Lobe(DVec3::new(0.6, 0.25, 0.76), 3.0, [0.62, 0.62, 0.64]),
+            Lobe(DVec3::new(0.0, 1.0, 0.3), 1.6, [0.24, 0.24, 0.25]),
+            Lobe(DVec3::new(0.0, -1.0, 0.5), 2.0, [0.17, 0.165, 0.16]),
+            Lobe(DVec3::new(-0.8, 0.1, -0.5), 3.0, [0.24, 0.24, 0.245]),
+            Lobe(DVec3::new(0.8, 0.1, -0.5), 3.0, [0.24, 0.24, 0.245]),
+        ],
+    },
+    Setup {
+        key: DVec3::new(-0.62, 0.6, 0.5),
+        key_color: [1.24, 1.28, 1.34],
+        key_size: 0.07,
+        rim: DVec3::new(0.62, 0.48, -0.62),
+        rim_color: [1.15, 1.2, 1.3],
+        ambient: [0.018, 0.022, 0.032],
+        lobes: [
+            // The floodlights on the other side of the pitch
+            Lobe(DVec3::new(0.72, 0.42, 0.55), 9.0, [0.95, 1.0, 1.08]),
+            Lobe(DVec3::new(0.0, 1.0, 0.1), 1.6, [0.05, 0.06, 0.09]),
+            // Grass
+            Lobe(DVec3::new(0.0, -1.0, 0.3), 1.8, [0.06, 0.1, 0.045]),
+            Lobe(DVec3::new(-0.75, 0.42, -0.5), 14.0, [0.8, 0.85, 0.95]),
+            Lobe(DVec3::new(0.2, 0.05, -1.0), 2.5, [0.06, 0.07, 0.1]),
+        ],
+    },
+    Setup {
+        key: DVec3::new(-0.52, 0.72, 0.46),
+        key_color: [1.62, 1.5, 1.3],
+        key_size: 0.045,
+        rim: DVec3::new(0.3, 0.6, -0.74),
+        rim_color: [0.3, 0.36, 0.46],
+        ambient: [0.05, 0.062, 0.085],
+        lobes: [
+            // Bright sky in front
+            Lobe(DVec3::new(0.55, 0.35, 0.76), 2.0, [0.36, 0.44, 0.58]),
+            Lobe(DVec3::new(0.0, 1.0, 0.1), 1.4, [0.26, 0.36, 0.56]),
+            Lobe(DVec3::new(0.0, -1.0, 0.4), 1.8, [0.17, 0.18, 0.1]),
+            Lobe(DVec3::new(-0.9, 0.15, -0.4), 3.0, [0.22, 0.26, 0.32]),
+            Lobe(DVec3::new(0.9, 0.15, -0.4), 3.0, [0.22, 0.26, 0.32]),
+        ],
+    },
+    Setup {
+        key: DVec3::new(-0.25, 0.86, 0.45),
+        key_color: [0.5, 0.52, 0.55],
+        key_size: 0.32,
+        rim: DVec3::new(0.2, 0.8, -0.56),
+        rim_color: [0.24, 0.25, 0.27],
+        ambient: [0.1, 0.105, 0.115],
+        lobes: [
+            Lobe(DVec3::new(0.25, 0.5, 0.83), 2.0, [0.42, 0.44, 0.48]),
+            Lobe(DVec3::new(0.0, 1.0, 0.1), 1.3, [0.56, 0.59, 0.65]),
+            Lobe(DVec3::new(0.0, -1.0, 0.4), 1.8, [0.09, 0.095, 0.07]),
+            Lobe(DVec3::new(-0.9, 0.2, -0.4), 2.5, [0.22, 0.23, 0.25]),
+            Lobe(DVec3::new(0.9, 0.2, -0.4), 2.5, [0.22, 0.23, 0.25]),
+        ],
+    },
+    Setup {
+        key: DVec3::new(-0.8, 0.24, 0.55),
+        key_color: [1.75, 1.12, 0.62],
+        key_size: 0.06,
+        rim: DVec3::new(0.7, 0.3, -0.64),
+        rim_color: [0.72, 0.42, 0.3],
+        ambient: [0.05, 0.045, 0.062],
+        lobes: [
+            // Blue dusk opposite the sun
+            Lobe(DVec3::new(0.7, 0.3, 0.65), 2.2, [0.34, 0.33, 0.48]),
+            Lobe(DVec3::new(0.0, 1.0, 0.1), 1.4, [0.2, 0.2, 0.32]),
+            Lobe(DVec3::new(0.0, -1.0, 0.4), 1.8, [0.13, 0.09, 0.06]),
+            Lobe(DVec3::new(-0.95, 0.1, -0.2), 3.0, [0.6, 0.34, 0.2]),
+            Lobe(DVec3::new(0.6, 0.1, -0.8), 2.5, [0.26, 0.17, 0.2]),
+        ],
+    },
 ];
 
-/// Direction towards the key light, relative to the camera.
-pub fn key_direction() -> DVec3 {
-    KEY.normalize()
-}
+impl Setup {
+    /// Direction towards the key light, relative to the camera.
+    pub fn key_direction(&self) -> DVec3 {
+        self.key.normalize()
+    }
 
-/// Direction towards the rim light, relative to the camera.
-pub fn rim_direction() -> DVec3 {
-    RIM.normalize()
-}
+    /// Direction towards the rim light, relative to the camera.
+    pub fn rim_direction(&self) -> DVec3 {
+        self.rim.normalize()
+    }
 
-/// Set the direct lights and the diffuse surroundings.
-pub fn set_lights(uniforms: &mut Uniforms, diffuse: &[f64; 27]) {
-    uniforms
-        .set("uKeyDirection", &key_direction().to_array())
-        .set("uKeyColor", &KEY_COLOR)
-        .set("uRimDirection", &rim_direction().to_array())
-        .set("uRimColor", &RIM_COLOR)
-        .set("uShDiffuse", diffuse);
-}
+    /// Set the direct lights and the diffuse surroundings.
+    pub fn set_lights(&self, uniforms: &mut Uniforms, diffuse: &[f64; 27]) {
+        uniforms
+            .set("uKeyDirection", &self.key_direction().to_array())
+            .set("uKeyColor", &self.key_color)
+            .set("uRimDirection", &self.rim_direction().to_array())
+            .set("uRimColor", &self.rim_color)
+            .set("uShDiffuse", diffuse);
+    }
 
-/// Set the surroundings that glossy surfaces reflect.
-pub fn set_environment(uniforms: &mut Uniforms) {
-    let axes = LOBES.map(|Lobe(axis, sharpness, _)| axis.normalize().extend(sharpness).to_array());
-    let colors = LOBES.map(|Lobe(_, _, color)| color);
-    uniforms
-        .set("uEnvLobes", axes.as_flattened())
-        .set("uEnvLobeColors", colors.as_flattened())
-        .set("uEnvAmbient", &AMBIENT);
+    /// Set the surroundings that glossy surfaces reflect.
+    pub fn set_environment(&self, uniforms: &mut Uniforms) {
+        let axes = self
+            .lobes
+            .each_ref()
+            .map(|Lobe(axis, sharpness, _)| axis.normalize().extend(*sharpness).to_array());
+        let colors = self.lobes.each_ref().map(|Lobe(_, _, color)| *color);
+        uniforms
+            .set("uEnvLobes", axes.as_flattened())
+            .set("uEnvLobeColors", colors.as_flattened())
+            .set("uEnvAmbient", &self.ambient);
+    }
 }
 
 /// Evenly spread unit directions (spherical Fibonacci lattice).
@@ -77,16 +236,19 @@ pub fn directions(count: usize) -> impl Iterator<Item = DVec3> {
 
 /// Diffuse light from the surroundings as spherical harmonics, in the order
 /// and scale the shaders evaluate them.
-pub fn diffuse_harmonics() -> [f64; 27] {
+fn diffuse_harmonics(setup: &Setup) -> [f64; 27] {
     const SAMPLES: usize = 8192;
     const BASIS: [f64; 9] = [
         0.282095, 0.488603, 0.488603, 0.488603, 1.092548, 1.092548, 0.315392, 1.092548, 0.546274,
     ];
-    let lobes = LOBES.map(|Lobe(axis, sharpness, color)| (axis.normalize(), sharpness, color));
+    let lobes = setup
+        .lobes
+        .each_ref()
+        .map(|Lobe(axis, sharpness, color)| (axis.normalize(), *sharpness, *color));
     let mut sums = [0.0; 27];
     for direction in directions(SAMPLES) {
         let DVec3 { x, y, z } = direction;
-        let mut radiance = DVec3::from(AMBIENT);
+        let mut radiance = DVec3::from(setup.ambient);
         for (axis, sharpness, color) in lobes {
             radiance += DVec3::from(color) * (sharpness * (axis.dot(direction) - 1.0)).exp();
         }
@@ -110,6 +272,11 @@ pub fn diffuse_harmonics() -> [f64; 27] {
         let spread = [1.0, 2.0 / 3.0, 0.25][[0, 1, 1, 1, 2, 2, 2, 2, 2][k / 3]];
         sums[k] * 4.0 * PI / SAMPLES as f64 * BASIS[k / 3].powi(2) * spread
     })
+}
+
+/// [`diffuse_harmonics`] of every place.
+pub fn all_harmonics() -> [[f64; 27]; Lighting::ALL.len()] {
+    Lighting::ALL.map(|lighting| diffuse_harmonics(lighting.setup()))
 }
 
 /// Matrix of a parallel light that covers the whole volume.

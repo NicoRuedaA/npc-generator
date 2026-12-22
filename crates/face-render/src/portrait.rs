@@ -5,11 +5,10 @@ use glam::DVec3;
 use wgpu::{BindingResource, Color, LoadOp, StoreOp, TextureFormat, TextureUsages, TextureView};
 
 use crate::PORTRAIT_FORMAT;
-use crate::camera::{Camera, FAR, FIELD_OF_VIEW, Lens, NEAR, View};
+use crate::camera::{Camera, FAR, Lens, NEAR, View};
 use crate::casters::{Casters, Draw, Stage, StrandCaster, solid};
 use crate::lighting::{
-    KEY_SIZE, SKIN_TABLE, VOLUME_RADIUS, diffuse_harmonics, key_direction, light_matrix,
-    rim_direction, set_environment, set_lights, skin_table,
+    Lighting, SKIN_TABLE, VOLUME_RADIUS, all_harmonics, light_matrix, skin_table,
 };
 use crate::model::{FaceData, Loader, StrandDetail, index_buffer, neighbor_buffer};
 use crate::occlusion::{color_pass, depth_attachment, shadow_pass};
@@ -128,7 +127,8 @@ pub struct Renderer {
     pub(crate) head_neighbors: wgpu::Buffer,
     pub(crate) occlusion_depths: wgpu::Texture,
     skin_table: TextureView,
-    diffuse: [f64; 27],
+    /// Diffuse surroundings of every [`Lighting`].
+    diffuse: [[f64; 27]; Lighting::ALL.len()],
     targets: Option<Targets>,
 }
 
@@ -155,7 +155,7 @@ impl Focus {
         let behind = ((eyes - center) / 0.05).clamp(0.0, 1.0);
         let behind = behind * behind * (3.0 - 2.0 * behind);
         let distance = eyes + (center - 0.06 - eyes) * behind;
-        let eye_pixel = 2.0 * distance * (FIELD_OF_VIEW / 2.0).tan() / f64::from(height);
+        let eye_pixel = 2.0 * distance * (lens.field_of_view / 2.0).tan() / f64::from(height);
         Self {
             distance,
             eye_pixel,
@@ -221,7 +221,7 @@ impl Renderer {
             head_neighbors: neighbor_buffer(device, &topology.neighbors),
             occlusion_depths: Self::occlusion_depths(device),
             skin_table: skin.create_view(&Default::default()),
-            diffuse: diffuse_harmonics(),
+            diffuse: all_harmonics(),
             targets: None,
             topology: topology.clone(),
             programs,
@@ -276,6 +276,7 @@ impl Renderer {
         let limit = self.device.limits().max_texture_dimension_2d;
         let view = View {
             camera: view.camera.clamped(),
+            lighting: view.lighting,
             width: view.width.clamp(1, limit),
             height: view.height.clamp(1, limit),
         };
@@ -298,11 +299,12 @@ impl Renderer {
     fn draw_into(&self, model: &FaceModel, view: View, targets: &Targets) -> wgpu::Texture {
         let FaceModel { face, occlusion } = model;
         let lens = Lens::new(&view);
+        let setup = view.lighting.setup();
         let focus = Focus::new(face, &lens, view.height);
         let lashes = focus.eye_pixel < LASH_PIXEL;
         let detail = StrandDetail::for_size(view.width, view.height);
-        let key = lens.to_world(key_direction());
-        let rim = lens.to_world(rim_direction());
+        let key = lens.to_world(setup.key_direction());
+        let rim = lens.to_world(setup.rim_direction());
 
         let mut arena = Arena::default();
         let stage = Stage {
@@ -361,7 +363,7 @@ impl Renderer {
                 &[
                     1.0,
                     1.0 / f64::from(key_size),
-                    KEY_SIZE,
+                    setup.key_size,
                     2.0 * VOLUME_RADIUS,
                 ],
             )
@@ -369,12 +371,15 @@ impl Renderer {
                 "uRimShadowParams",
                 &[1.0, 1.0 / f64::from(rim_size), 0.0, 2.0 * VOLUME_RADIUS],
             );
-        set_lights(&mut common, &self.diffuse);
+        setup.set_lights(&mut common, &self.diffuse[view.lighting as usize]);
+        setup.set_environment(&mut common);
 
         let mut paper = Uniforms::new(&self.programs.background.layout);
         paper
             .set("uPaper", &face.paper)
-            .set("uAspect", &[f64::from(view.width) / f64::from(view.height)]);
+            .set("uAspect", &[f64::from(view.width) / f64::from(view.height)])
+            .set("uPan", &[view.camera.yaw, view.camera.pitch])
+            .set_int("uPlace", &[view.lighting as i32]);
         let paper = arena.push(&paper);
 
         let draws = self.scene(&mut arena, face, &common, key, detail, lashes);
@@ -542,7 +547,6 @@ impl Renderer {
             .set("uStrandRootFactor", &[0.55])
             .set("uStrandMinPixels", &[0.75])
             .set("uSkinLutCurvature", &[1.0]);
-        set_environment(&mut look);
         let mut mesh = |component: i32, occlusion: i32| {
             look.set_int("uComponent", &[component])
                 .set_int("uAo", &[occlusion, 1])

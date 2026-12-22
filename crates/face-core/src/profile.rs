@@ -1,5 +1,6 @@
 use crate::feature::{Domain, Feature};
 use crate::random::{Randomizer, hash_seed};
+use crate::variation::{Trait, Variation, natural_values};
 
 pub const MIN_AGE: u8 = 16;
 pub const MAX_AGE: u8 = 60;
@@ -61,11 +62,24 @@ pub struct Profile {
     pub(crate) age: u8,
     pub(crate) presentation: Presentation,
     pub(crate) kit: Kit,
+    /// `None` for classic faces, which look like those of the original project.
+    pub(crate) variation: Option<Variation>,
 }
 
 impl Profile {
     /// Generate a face. Ages outside 16..=60 are clamped.
     pub fn new(seed: u32, age: u8, presentation: Presentation) -> Self {
+        let mut face = Self::classic(seed, age, presentation);
+        face.variation = Some(Variation::random(&face));
+        for (feature, value) in natural_values(&face) {
+            face.write(feature, value);
+        }
+        face.canonical()
+    }
+
+    /// Generate the face that the original project gives, without the
+    /// continuous [`Trait`]s.
+    pub fn classic(seed: u32, age: u8, presentation: Presentation) -> Self {
         let age = age.clamp(MIN_AGE, MAX_AGE);
         let kit = Randomizer::for_feature(seed, "profile", "kit").below(KITS.len() as u32);
         let (primary, secondary) = KITS[kit as usize];
@@ -79,6 +93,7 @@ impl Profile {
                 primary: Rgb(primary),
                 secondary: Rgb(secondary),
             },
+            variation: None,
         }
         .canonical()
     }
@@ -86,6 +101,26 @@ impl Profile {
     /// Generate a face from any text, such as a player's name.
     pub fn from_text(seed: &str, age: u8, presentation: Presentation) -> Self {
         Self::new(hash_seed(seed), age, presentation)
+    }
+
+    /// Add believable [`Trait`]s to a classic face. Other faces stay the same.
+    #[must_use]
+    pub fn enriched(mut self) -> Self {
+        self.variation.get_or_insert(Variation::random(&self));
+        self
+    }
+
+    /// Levels of the continuous traits; `None` for classic faces.
+    pub fn variation(&self) -> Option<&Variation> {
+        self.variation.as_ref()
+    }
+
+    /// Set a continuous trait. A classic face gets the neutral levels of the others.
+    #[must_use]
+    pub fn with_trait(mut self, item: Trait, level: u8) -> Self {
+        let variation = self.variation.unwrap_or(Variation::NEUTRAL);
+        self.variation = Some(variation.with(item, level));
+        self
     }
 
     pub fn seed(&self) -> u32 {
@@ -126,6 +161,18 @@ impl Profile {
         feature.assets()[self.get(feature) as usize]
     }
 
+    /// Asset ids that this face can choose from, one per value.
+    pub fn choices(&self, feature: Feature) -> &'static [&'static str] {
+        match self.variation {
+            Some(_) => feature.assets(),
+            None => &feature.assets()[..feature.classic_count() as usize],
+        }
+    }
+
+    fn count(&self, feature: Feature) -> u32 {
+        self.choices(feature).len() as u32
+    }
+
     /// Whether the feature has any effect on this face.
     pub fn is_active(&self, feature: Feature) -> bool {
         let hair = self.get(Feature::HairVisible) == 1;
@@ -148,7 +195,10 @@ impl Profile {
     #[must_use]
     pub fn cycled(self, feature: Feature, delta: i32) -> Self {
         let value = i64::from(self.get(feature)) + i64::from(delta);
-        self.with(feature, value.rem_euclid(i64::from(feature.count())) as u32)
+        self.with(
+            feature,
+            value.rem_euclid(i64::from(self.count(feature))) as u32,
+        )
     }
 
     /// Change age only; ages outside 16..=60 are clamped.
@@ -163,6 +213,13 @@ impl Profile {
     pub fn with_presentation(mut self, presentation: Presentation) -> Self {
         self.presentation = presentation;
         self.appearance = random_appearance(self.seed, self.age, presentation);
+        if self.variation.is_some() {
+            for (feature, value) in natural_values(&self) {
+                if feature.spec().domain == Domain::Appearance {
+                    self.write(feature, value);
+                }
+            }
+        }
         self.canonical()
     }
 
@@ -173,19 +230,21 @@ impl Profile {
     }
 
     fn write(&mut self, feature: Feature, value: u32) {
+        let value = value.min(self.count(feature) - 1);
         let word = match feature.spec().domain {
             Domain::Identity => &mut self.identity,
             Domain::Appearance => &mut self.appearance,
         };
-        *word = feature.write(*word, value);
+        *word = feature.store(*word, value);
     }
 
     pub(crate) fn canonical(mut self) -> Self {
         self.age = self.age.clamp(MIN_AGE, MAX_AGE);
         for &feature in Feature::ALL {
             let raw = self.get(feature);
-            if raw >= feature.count() {
-                self.write(feature, raw * feature.count() / (feature.mask() + 1));
+            let count = self.count(feature);
+            if raw >= count {
+                self.write(feature, raw * count / (feature.mask() + 1));
             }
         }
         if self.age < 18 {
@@ -206,7 +265,7 @@ pub(crate) fn random_identity(seed: u32) -> u32 {
         .filter(|feature| feature.spec().domain == Domain::Identity)
         .fold(0, |bits, &feature| {
             let mut random = Randomizer::for_feature(seed, "identity", feature.key());
-            let mut value = random.below(feature.count());
+            let mut value = random.below(feature.classic_count());
             if feature == Feature::Freckles {
                 // Second draw from the same stream: part of the frozen sequence.
                 value = random.chance(0.24).into();
@@ -225,7 +284,7 @@ pub(crate) fn random_appearance(seed: u32, age: u8, presentation: Presentation) 
     let visible = stream(Feature::HairVisible).chance(if age > 42 { 0.78 } else { 0.96 });
 
     let mut random = Randomizer::for_feature(seed, &namespace, Feature::Hair.key());
-    let mut hair = random.below(Feature::Hair.count());
+    let mut hair = random.below(Feature::Hair.classic_count());
     if presentation == Feminine {
         hair = random.weighted(&[
             (0, 0.04),
@@ -266,7 +325,7 @@ pub(crate) fn random_appearance(seed: u32, age: u8, presentation: Presentation) 
         Randomizer::for_feature(seed, &format!("{namespace}:{stage}"), Feature::Beard.key())
             .weighted(beard_weights);
 
-    let hair_color = stream(Feature::HairColor).below(Feature::HairColor.count());
+    let hair_color = stream(Feature::HairColor).below(Feature::HairColor.classic_count());
     let glasses_chance = 0.08 + f64::from(age.saturating_sub(25)) * 0.006;
     let glasses = stream(Feature::Glasses).chance(glasses_chance);
     let scar = stream(Feature::Scar).chance(0.07);

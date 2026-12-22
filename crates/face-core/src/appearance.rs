@@ -1,14 +1,14 @@
 //! Colors and styles derived from a [`Profile`].
 
-use crate::math::{Vec3, luminance, round_to, srgb_to_linear};
+use crate::math::{Vec3, lerp, luminance, round_to, srgb_to_linear};
 use crate::random::{Randomizer, hash_seed};
-use crate::{Feature, Presentation, Profile, Rgb};
+use crate::{Feature, Presentation, Profile, Rgb, Trait, Variation};
 
-pub(crate) const SKIN_TONES: [u32; 8] = [
+const SKIN_TONES: [u32; 8] = [
     0xe6bc9e, 0xdba684, 0xcc9570, 0xb67e5e, 0x9b6546, 0x7c4c33, 0x5e3a27, 0x44291d,
 ];
 const IRIS_COLORS: [u32; 4] = [0x4a2c1a, 0x7a5a31, 0x4b7fae, 0x4e7c55];
-pub(crate) const HAIR_COLORS: [u32; 8] = [
+const HAIR_COLORS: [u32; 8] = [
     0x1b1612, 0x33231a, 0x4f3524, 0x7a5a3e, 0xbca076, 0xa47b48, 0x743a27, 0x8c8984,
 ];
 const GREY_HAIR: u32 = 0xbdbab3;
@@ -18,6 +18,70 @@ pub(crate) fn color(hex: u32) -> Vec3 {
     Rgb(hex)
         .channels()
         .map(|channel| f64::from(channel) / 255.0)
+}
+
+/// Color of a ramp at `position`, which may lie between two entries or
+/// slightly beyond the ends.
+fn ramp(colors: &[u32], position: f64) -> Vec3 {
+    let first = (position.floor().max(0.0) as usize).min(colors.len() - 2);
+    let t = position - first as f64;
+    let (a, b) = (color(colors[first]), color(colors[first + 1]));
+    [0, 1, 2].map(|k| lerp(a[k], b[k], t).clamp(0.0, 1.0))
+}
+
+/// Change the brightness and add a tint that keeps it.
+fn shaded(base: Vec3, brightness: f64, tint: Vec3) -> Vec3 {
+    [0, 1, 2].map(|k| (base[k] * brightness * (1.0 + tint[k])).clamp(0.0, 1.0))
+}
+
+/// Skin before the small variation that every seed has.
+fn skin_tone(profile: &Profile) -> Vec3 {
+    let tone = profile.get(Feature::Skin);
+    let Some(variation) = profile.variation() else {
+        return color(SKIN_TONES[tone as usize]);
+    };
+    let position = f64::from(tone) + variation.offset(Trait::SkinShade) * 0.5;
+    let golden = variation.offset(Trait::SkinUndertone);
+    let tint = [-0.008, 0.006, -0.032].map(|channel| channel * golden);
+    shaded(ramp(&SKIN_TONES, position.max(-0.15)), 1.0, tint)
+}
+
+fn iris_color(profile: &Profile) -> Vec3 {
+    let base = color(IRIS_COLORS[profile.get(Feature::EyeColor) as usize]);
+    let Some(variation) = profile.variation() else {
+        return base;
+    };
+    let brightness = 1.45f64.powf(variation.offset(Trait::EyeShade));
+    let warmth = variation.offset(Trait::EyeWarmth);
+    let grey = luminance(base);
+    let target = if warmth < 0.0 {
+        [grey * 0.92, grey, grey * 1.1]
+    } else {
+        [grey * 1.45, grey * 0.98, grey * 0.4]
+    };
+    let mixed = [0, 1, 2].map(|k| lerp(base[k], target[k], warmth.abs() * 0.55));
+    shaded(mixed, brightness, [0.0; 3])
+}
+
+/// Hair pigment without any grey strands.
+pub(crate) fn hair_color(profile: &Profile) -> Vec3 {
+    let index = profile.get(Feature::HairColor) as usize;
+    let Some(variation) = profile.variation() else {
+        return color(HAIR_COLORS[index]);
+    };
+    let shade = variation.offset(Trait::HairShade);
+    let base = if index < 5 {
+        // Black to blond is one natural scale.
+        ramp(&HAIR_COLORS[..5], (index as f64 + shade * 0.5).max(-0.2))
+    } else {
+        shaded(color(HAIR_COLORS[index]), 1.25f64.powf(shade), [0.0; 3])
+    };
+    let warmth = variation.offset(Trait::HairWarmth);
+    shaded(
+        base,
+        1.0,
+        [0.12, 0.0, -0.16].map(|channel| channel * warmth),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +106,13 @@ pub struct HairStyle {
     pub back: f64,
     pub texture: f64,
     pub pattern: HairPattern,
+    /// Length and volume compared with the catalog.
+    pub(crate) length_scale: f64,
+    pub(crate) volume_scale: f64,
+    /// Untidiness, 0..1.
+    pub(crate) mess: f64,
+    /// Styled by continuous traits, not as in the original project.
+    pub(crate) varied: bool,
 }
 
 impl HairStyle {
@@ -61,6 +132,10 @@ impl HairStyle {
             ([0.0, 1.5, 19.0, 1.0, 4.0, 0.3], Plain),
             ([-1.0, 6.0, 4.0, 0.0, -16.0, 0.5], Braids),
             ([-1.0, 4.0, 3.0, 0.0, -6.0, 0.3], Bun),
+            ([-1.0, 22.0, 17.0, 0.0, -6.0, 1.0], Curly),
+            ([0.0, 5.0, 9.0, 0.0, -10.0, 0.2], Plain),
+            ([-2.0, 4.0, 11.0, 0.45, -34.0, 0.4], Plain),
+            ([-4.0, 13.0, 14.0, 0.0, -34.0, 0.5], CenterPart),
         ][index];
         let [hairline, thickness, top, fade, back, texture] = values;
         Self {
@@ -72,7 +147,20 @@ impl HairStyle {
             back,
             texture,
             pattern,
+            length_scale: 1.0,
+            volume_scale: 1.0,
+            mess: 0.0,
+            varied: false,
         }
+    }
+
+    fn vary(&mut self, variation: &Variation) {
+        self.length_scale = 1.6f64.powf(variation.offset(Trait::HairLength));
+        self.volume_scale = 1.5f64.powf(variation.offset(Trait::HairVolume));
+        self.varied = true;
+        self.mess = variation.amount(Trait::HairMess);
+        self.thickness *= self.volume_scale;
+        self.top *= self.volume_scale;
     }
 }
 
@@ -116,6 +204,18 @@ impl BrowStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BeardStyle {
+    /// Catalog value of [`Feature::Beard`].
+    pub index: usize,
+    /// Length compared with the catalog.
+    pub length_scale: f64,
+    /// 0..1.
+    pub patchiness: f64,
+    /// Places the bare patches.
+    pub seed: u32,
+}
+
 /// Hair pigment; aging replaces a fraction of the strands with grey ones.
 #[derive(Clone, Copy, Debug)]
 pub struct Pigment {
@@ -141,7 +241,7 @@ pub struct Appearance {
     pub beard: Pigment,
     pub brow: Pigment,
     pub hair_style: Option<HairStyle>,
-    pub(crate) beard_style: usize,
+    pub(crate) beard_style: BeardStyle,
     pub(crate) brow_style: BrowStyle,
     pub freckles: bool,
     pub scar: bool,
@@ -162,7 +262,7 @@ impl Appearance {
         let mut random = Randomizer::new(hash_seed(&format!("gnm-player:skin:{tone}:{seed}")));
         let tint = 1.0 + (random.next_f64() - 0.5) * 0.06;
         let warmth = (random.next_f64() - 0.5) * 0.04;
-        let base = color(SKIN_TONES[tone]);
+        let base = skin_tone(profile);
         let skin = [
             base[0] * tint + warmth,
             base[1] * tint,
@@ -170,7 +270,8 @@ impl Appearance {
         ]
         .map(|channel| channel.clamp(0.0, 1.0));
 
-        let hair = color(HAIR_COLORS[get(Feature::HairColor)]);
+        let variation = profile.variation();
+        let hair = hair_color(profile);
         let pigment = |shade: f64, start: f64, years: f64, limit: f64| Pigment {
             base: hair.map(|channel| channel * shade),
             grey: color(GREY_HAIR),
@@ -180,23 +281,35 @@ impl Appearance {
             let mut style = HairStyle::catalog(get(Feature::Hair));
             let recession = if seed.is_multiple_of(3) { 9.0 } else { 3.0 };
             style.hairline += ((age - 30.0) / 30.0).clamp(0.0, 1.0) * recession;
+            if let Some(variation) = variation {
+                style.vary(variation);
+            }
             style
         });
         const LIP: Vec3 = [0.62, 0.30, 0.30];
         Self {
             skin,
             lip: [0, 1, 2].map(|k| skin[k] + (LIP[k] - skin[k]) * 0.38),
-            iris: color(IRIS_COLORS[get(Feature::EyeColor)]),
+            iris: iris_color(profile),
             hair: pigment(1.0, 34.0, 30.0, 0.75),
             beard: pigment(0.86, 30.0, 32.0, 0.8),
             brow: pigment(0.68, 46.0, 30.0, 0.5),
             hair_style,
-            beard_style: get(Feature::Beard),
+            beard_style: BeardStyle {
+                index: get(Feature::Beard),
+                length_scale: variation.map_or(1.0, |variation| {
+                    1.8f64.powf(variation.offset(Trait::BeardLength))
+                }),
+                patchiness: variation
+                    .map_or(0.0, |variation| variation.amount(Trait::BeardPatchiness)),
+                seed,
+            },
             brow_style: BrowStyle::catalog(get(Feature::Brows)),
             freckles: get(Feature::Freckles) == 1,
             scar: get(Feature::Scar) == 1,
             glasses: get(Feature::Glasses) == 1,
-            age_shading: ((age - 28.0) / 32.0).clamp(0.0, 1.0),
+            age_shading: ((age - 28.0) / 32.0).clamp(0.0, 1.0)
+                * variation.map_or(1.0, |variation| 2.0 * variation.amount(Trait::Wrinkles)),
             kit_primary: color(profile.kit().primary.0),
             kit_secondary: color(profile.kit().secondary.0),
         }
@@ -212,11 +325,25 @@ pub struct SkinRegions {
     pub beard_shadow: f64,
     pub oiliness: f64,
     pub mottle_offset: Vec3,
+    /// `None` for classic faces.
+    pub detail: Option<SkinDetail>,
+}
+
+/// Amounts (0..1) of the finer skin detail.
+#[derive(Clone, Copy, Debug)]
+pub struct SkinDetail {
+    pub pores: f64,
+    pub blemishes: f64,
+    pub moles: f64,
+    pub veins: f64,
+    /// Brown spots that come with age.
+    pub age_spots: f64,
+    pub dark_circles: f64,
 }
 
 impl SkinRegions {
     pub fn of(profile: &Profile) -> Self {
-        let tone = color(SKIN_TONES[profile.get(Feature::Skin) as usize]).map(srgb_to_linear);
+        let tone = skin_tone(profile).map(srgb_to_linear);
         let lightness = ((luminance(tone).cbrt() - 0.28) / (0.8 - 0.28)).clamp(0.0, 1.0);
         let mut random = Randomizer::new(hash_seed(&format!(
             "gnm-player:skin-regions:{}",
@@ -232,6 +359,16 @@ impl SkinRegions {
             0.0
         };
         let level = |value: f64, limit: f64| round_to(value.clamp(0.0, limit), 4);
+        let variation = profile.variation();
+        let detail = variation.map(|variation| SkinDetail {
+            pores: variation.amount(Trait::Pores),
+            blemishes: variation.amount(Trait::Blemishes),
+            moles: variation.amount(Trait::Moles),
+            veins: variation.amount(Trait::Redness),
+            age_spots: ((f64::from(profile.age()) - 34.0) / 26.0).clamp(0.0, 1.0),
+            dark_circles: variation.amount(Trait::DarkCircles),
+        });
+        let shine = variation.map_or(0.0, |variation| variation.offset(Trait::Shine));
         Self {
             lightness: round_to(lightness, 4),
             redness: level(
@@ -240,8 +377,9 @@ impl SkinRegions {
             ),
             periorbital: level(0.55 + 0.15 * periorbital + 0.3 * age, 1.0),
             beard_shadow: level(beard_shadow, 1.0),
-            oiliness: level(0.55 + 0.3 * oil - 0.2 * age, 1.0),
+            oiliness: level(0.55 + 0.3 * oil - 0.2 * age + 0.6 * shine, 1.0),
             mottle_offset,
+            detail,
         }
     }
 }
