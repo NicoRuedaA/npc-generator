@@ -652,6 +652,15 @@ impl Model {
             crate::aging::move_brows(expression.brows(), &landmarks, &template, &mut positions);
             crate::aging::drop_lids(expression.lids(), &landmarks, &template, &mut positions);
             crate::aging::raise_cheeks(expression.cheeks(), &landmarks, &template, &mut positions);
+            if profile.broad {
+                // A smile may stretch the mouth further.
+                let most = match expression {
+                    Expression::Smile => 1.3,
+                    _ => 1.12,
+                };
+                let own = self.landmarks(&positions);
+                crate::aging::limit_mouth(most, &own, &landmarks, &template, &mut positions);
+            }
             if expression == Expression::Smile {
                 self.hide_lower_teeth(&mut positions);
             }

@@ -239,6 +239,30 @@ pub(crate) fn drop_lids(drop: f64, landmarks: &[Vec3], template: &[Vec3], positi
     }
 }
 
+/// Keep the mouth within `most` times the width of the average one: a wide
+/// mouth and an expression that stretches it add up.
+pub(crate) fn limit_mouth(
+    most: f64,
+    own: &[Vec3],
+    landmarks: &[Vec3],
+    template: &[Vec3],
+    positions: &mut [Vec3],
+) {
+    let width = |points: &[Vec3]| (points[54][0] - points[48][0]).abs();
+    let shrink = most * width(landmarks) / width(own).max(1e-6);
+    if shrink >= 1.0 {
+        return;
+    }
+    let middle = (own[48][0] + own[54][0]) / 2.0;
+    let line = landmarks[62];
+    for (position, &[x, y, z]) in positions.iter_mut().zip(template) {
+        let near = (1.0 - smoothstep(26.0 * MM, 58.0 * MM, x.abs()))
+            * (1.0 - smoothstep(12.0 * MM, 32.0 * MM, (y - line[1]).abs()))
+            * smoothstep(-60.0 * MM, -35.0 * MM, z - line[2]);
+        position[0] += (position[0] - middle) * (shrink - 1.0) * near;
+    }
+}
+
 /// A smile that reaches the eyes: the cheeks bunch up under them.
 pub(crate) fn raise_cheeks(
     amount: f64,

@@ -266,8 +266,8 @@ static DESIGNS: [Design; 5] = [
         width: 0.9,
         height: 0.92,
         corners: [2.0, 2.0],
-        rim: 0.0011,
-        color: [0.42, 0.27, 0.12],
+        rim: 0.0014,
+        color: [0.3, 0.17, 0.06],
         metal: 1.0,
     },
     // Thick black plastic
@@ -293,8 +293,8 @@ static DESIGNS: [Design; 5] = [
         width: 1.0,
         height: 0.56,
         corners: [5.0, 4.0],
-        rim: 0.0011,
-        color: [0.3, 0.31, 0.33],
+        rim: 0.0014,
+        color: [0.1, 0.105, 0.115],
         metal: 1.0,
     },
 ];

@@ -1062,8 +1062,12 @@ void main() {
       float sleeve = abs(abs(vObject.x) - 0.155 - 0.10 * (uCollarPlane.x - 0.05 - vObject.y));
       float line = min(vUv.y < 0.7 ? top : 1.0, sleeve);
       float width = max(0.0007, fwidth(line));
-      float seam = (1.0 - smoothstep(width * 0.6, width * 1.6, line)) * (1.0 - smoothstep(0.0009, 0.0015, width)) * loose;
-      float pucker = exp(-line / 0.006) * (noise3(vObject * 210.0) - 0.5) * (1.0 - smoothstep(0.0009, 0.0015, width)) * loose;
+      // Size of a pixel, the same all over the shirt: where the seam gets too
+      // thin to draw, it goes away as a whole instead of in dashes.
+      float pixel = -2.0 * vViewPosition.z / (uProjection[1][1] * uViewport.y);
+      float seen = 1.0 - smoothstep(0.0006, 0.001, pixel);
+      float seam = (1.0 - smoothstep(width * 0.6, width * 1.6, line)) * seen * loose;
+      float pucker = exp(-line / 0.006) * (noise3(vObject * 210.0) - 0.5) * seen * loose;
       float height = ((drape - 0.5) * 0.062 - crease * drape * 0.007) * loose - seam * 0.0006 + pucker * 0.0012;
       albedo *= 1.0 - 0.35 * seam;
       vec3 px = dFdx(vViewPosition), py = dFdy(vViewPosition);
