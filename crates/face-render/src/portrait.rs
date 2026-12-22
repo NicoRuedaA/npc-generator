@@ -46,7 +46,14 @@ const LASH_PIXEL: f64 = 0.0009;
 
 /// How far (pixels) each take of a picture is moved. Thin hairs only ever
 /// cover the first samples of a pixel, so these have to reach all of it.
-const TAKES: [[f64; 2]; 4] = [[-0.36, -0.12], [0.12, -0.36], [0.36, 0.12], [-0.12, 0.36]];
+// Off the quarter grid of the four samples in a pixel, so that all sixteen lie
+// in different columns and rows.
+const TAKES: [[f64; 2]; 4] = [
+    [-0.34375, -0.03125],
+    [0.09375, -0.34375],
+    [0.28125, 0.09375],
+    [-0.03125, 0.28125],
+];
 
 pub(crate) struct Samplers {
     pub nearest: wgpu::Sampler,

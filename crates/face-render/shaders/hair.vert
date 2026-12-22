@@ -19,7 +19,9 @@ void main() {
   // coverage holds at every resolution.
   float boost = 1.0 + aNormal.w * 4.0;
   float trueWidth = aSurface.x * uStrandWidthScale * boost;
-  float halfWidth = max(trueWidth, 0.5 * uStrandMinPixels * pixel * boost);
+  // Several takes catch thinner hairs than one, which then keep apart.
+  float thinnest = uStrandDither > 0.0 && uTake.x >= 0.0 ? 0.5 * uStrandMinPixels : uStrandMinPixels;
+  float halfWidth = max(trueWidth, 0.5 * thinnest * pixel * boost);
   vec3 position = aPosition + side * halfWidth * (aUv.x * 2.0 - 1.0);
   vec4 view = uView * vec4(position, 1.0);
   vObject = position;

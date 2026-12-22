@@ -197,6 +197,8 @@ float keyShadow(vec3 worldNormal, float nl, float wrap, float minPenumbraTexels,
   vec2 pixel = floor(gl_FragCoord.xy);
   vec2 parity = mod(pixel, 2.0);
   float angle = (interleavedNoise(floor(pixel * 0.5)) + (parity.x + 2.0 * parity.y) * 0.25) * 6.2831853;
+  // The takes differ by quarter turns, like the pixels of a square already do.
+  angle += uTake.y * 0.25 * 6.2831853;
   mat2 rotation = mat2(cos(angle), sin(angle), -sin(angle), cos(angle));
   float lit = 0.0;
   if (penumbra < texel * 4.0) {
@@ -716,6 +718,8 @@ void main() {
       float shaved = max(1.0 - smoothstep(0.212, 0.226, vTemplate.y), smoothstep(0.232, 0.236, vTemplate.y) * (1.0 - smoothstep(0.246, 0.252, vTemplate.y)) * (1.0 - smoothstep(0.022, 0.034, abs(vTemplate.x))));
       float scanned = scan.z;
       scan.z *= 1.0 - 0.9 * shaved * (1.0 - vA.x);
+      // From afar the pores are too small to see but still spread the shine.
+      roughness += 0.1 * smoothstep(0.00025, 0.0009, footprint) * (1.0 - lip);
       float base = skinRelief(p, footprint, oily, lip);
       float dx = skinRelief(p + along, footprint, oily, lip) - base;
       float dy = skinRelief(p + down, footprint, oily, lip) - base;
@@ -1209,8 +1213,10 @@ void main() {
   // coverage over a wider kernel (still the 16-tap path): millimetres below
   // its blockers the penumbra is tiny and the dither would show as blotches.
   float strandCover = skin ? clamp(max(vFacialHair.x, vFacialHair.y) * 2.0, 0.0, 1.0) : 0.0;
-  float rawShadow = keyShadow(worldNormal, nlKeyGeometric, skin ? 0.3 : wrap, eyeball ? EYE_SHADOW_TEXELS : mix(1.25, 3.9, strandCover), eyeball ? 0.0 : 1.0);
+  float rawShadow = keyShadow(worldNormal, nlKeyGeometric, skin ? 0.3 : wrap, eyeball ? EYE_SHADOW_TEXELS : uComponent == 2 && uSkinDetail2.z > 0.5 ? 3.9 : mix(1.25, 3.9, strandCover), eyeball ? 0.0 : 1.0);
   float shadow = quadAverage(rawShadow);
+  // Squares of pixels would show as steps on the teeth; the takes smooth them.
+  if ((uComponent == 2 || uComponent == 3) && uTake.x >= 0.0) shadow = rawShadow;
   // At the lid junction a 2x2 quad straddles the lid edge: its hidden pixels
   // (lid skin rolling into the socket, eyeball under the lid) lie in shadow
   // and would stamp dark dashes along the junction. Use the pixel's own
@@ -1231,6 +1237,9 @@ void main() {
     rimVisibility *= mix(1.0, 0.5 * hollow, face);
     rimShine = mix(0.6, 0.25, face);
     glancing = 1.0 - 0.85 * face * pow(1.0 - nv, 2.0);
+    // The cheek stands behind the wing of the nose, not the bright studio.
+    float side = smoothstep(0.1, 0.5, max(gaussian3(vTemplate, uRegionAnchors[1], wing), gaussian3(vTemplate, uRegionAnchors[2], wing)));
+    glancing *= 1.0 - 0.85 * side * smoothstep(0.9, 0.5, nv);
   }
   vec3 diffuseLight;
   if (skin) {
