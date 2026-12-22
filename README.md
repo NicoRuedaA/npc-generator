@@ -4,6 +4,10 @@ Player faces from short codes: a Bevy 0.20 plugin, an editor, and a command that
 
 ![Portraits of 28 generated players](docs/faces.jpg)
 
+Up close, with skin detail from a scanned head:
+
+![Close-ups of six generated players](docs/closeups.jpg)
+
 ## The program
 
 ```sh
@@ -11,6 +15,7 @@ cargo run -p face-app                       # editor and gallery
 cargo run -p face-app -- batch --count 1000 --size 256 --output portraits
 cargo run -p face-app -- batch --codes codes.txt
 cargo run -p face-app -- batch --lighting stadium --turn 0 --lens 1.5
+cargo run -p face-app -- batch --expression smile --gaze left
 ```
 
 The editor changes every trait, and the gallery offers new faces to start from:
@@ -25,7 +30,17 @@ New faces have an `SF3` code. On top of the catalog (head, nose, hairstyle, ...)
 
 `SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names.
 
-The place and the lens belong to the picture, not to the face:
+There are 16 hairstyles, and each player wears them with a different length, volume and hairline:
+
+![The 16 hairstyles](docs/hairstyles.jpg)
+
+Masculine, feminine and neutral `SF3` faces also differ in shape: jaw, chin, brows, nose, lips, neck and shoulders.
+
+The expression (`Expression::ALL`) and the direction of the eyes (`Gaze::ALL`) belong to the picture. Without a choice, each player has its usual ones:
+
+![Neutral, alert, soft, focused, smile, angry, sad and tired](docs/expressions.jpg)
+
+The place and the lens also belong to the picture, not to the face:
 
 ![The six places: studio, passport, stadium, daylight, overcast and sunset](docs/places.jpg)
 
@@ -42,7 +57,9 @@ app.add_plugins((DefaultPlugins, FacePlugin));
 fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: ResMut<Assets<Image>>) {
     let profile = Profile::from_text("Player name", 24, Presentation::Neutral);
     let code = profile.to_string(); // save this; `code.parse()` loads it back
-    let portrait = Portrait::new(profile).in_light(Lighting::Stadium); // studio by default
+    let portrait = Portrait::new(profile)
+        .in_light(Lighting::Stadium) // studio by default
+        .looking(Gaze::Left); // mostly ahead by default
     let image = portraits.request(&mut images, portrait);
     commands.spawn(Sprite::from_image(image)); // the picture appears shortly after
 }
@@ -66,11 +83,18 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 
 ## Checks
 
-- `cargo test` compares identity, geometry, and pictures of classic faces with recordings of the original, and checks the codes and extremes of the finer traits. The picture test needs a graphics card.
+- `cargo test` compares identity, geometry, and pictures of classic faces with recordings of the original, and checks the codes and extremes of the finer traits, the expressions, and the gazes. The picture test needs a graphics card.
 - `node reference/generate.mjs` and `node reference/meshes.mjs` record identity and geometry again.
 - `uv run reference/capture.py` takes the 50 pictures in `reference/images` again (about 4 minutes; `--part 1/10` takes five).
 
 Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that project in `/mnt/dev/face-generator`; another path can be given as an argument.
+
+- `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources.
+
+## Credits
+
+- Fine skin detail: "Infinite, 3D Head Scan" by Lee Perry-Smith, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), modified. Keep this credit in anything that includes the generator; details in `crates/face-render/data/LICENSE-SCAN.txt`.
+- Head model and expressions: Google GNM Head, Apache-2.0; see `crates/face-core/data/LICENSE-GNM.txt`.
 
 ## License
 
