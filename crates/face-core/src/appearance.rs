@@ -201,6 +201,10 @@ impl HairStyle {
         self.recession = (recession + older * age) * (0.5 + random.next_f64());
         self.peak = 5.0 * random.next_f64().powi(2);
         self.waviness = random.next_f64();
+        if matches!(self.index, 8 | 15) {
+            // Wavy cuts of the catalog.
+            self.waviness = 0.5 + 0.5 * self.waviness;
+        }
         self.length_scale = 1.6f64.powf(variation.offset(Trait::HairLength));
         self.volume_scale = 1.5f64.powf(variation.offset(Trait::HairVolume));
         self.varied = true;

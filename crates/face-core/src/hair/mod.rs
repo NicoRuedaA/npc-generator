@@ -657,7 +657,13 @@ impl<'a> Stylist<'a> {
 
         // Finer, shorter hairs soften the hairline.
         let hairline = 1.0 - smoothstep(0.5, 6.0 * groom.hairline_softness, self.above(root));
-        let baby = hairline > 0.35 && baby_draw < groom.baby * hairline;
+        let share = if self.style.varied && groom.part != Parting::None {
+            // Single long hairs would draw lines across the forehead.
+            (1.7 * hairline).min(1.0)
+        } else {
+            groom.baby * hairline
+        };
+        let baby = hairline > 0.35 && baby_draw < share;
         // Strays rooted next to the face would hang across it.
         let by_face = self.style.varied && self.above(root) < 14.0;
         let flyaway = !baby && !by_face && flyaway_draw < groom.flyaway;
@@ -831,19 +837,35 @@ impl<'a> Stylist<'a> {
                 TAU / wavelength,
             )
         });
+        // Cells of about 12 mm with uneven borders.
+        let cell = root.position.map(|value| {
+            let border = value_noise(root.position.map(|p| p * 150.0), self.seed ^ 5) - 0.5;
+            ((value + 0.004 * border) / 0.012).floor() as i32 as u32
+        });
+        let cell = cell[0]
+            .wrapping_mul(0x9e37_79b1)
+            .wrapping_add(cell[1].wrapping_mul(0x85eb_ca77))
+            .wrapping_add(cell[2].wrapping_mul(0xc2b2_ae3d));
+        let lock = |salt: u32| hash_unit(self.seed, cell, self.salt ^ salt);
         // Broad waves that neighbouring locks share, but not quite.
         let ripple = (self.style.varied && groom.hang > 0.0 && groom.curl.is_none()).then(|| {
             let place = |scale: f64, salt: u32| {
                 value_noise(root.position.map(|value| value * scale), self.seed ^ salt)
             };
+            // Every thick lock of wavy hair swings on its own, so that they cross.
             let waviness = self.style.waviness;
-            let amplitude = lerp(0.0015, 0.010, waviness) * (0.55 + 0.9 * place(70.0, 1));
-            let wavelength = lerp(0.14, 0.075, waviness) * (0.8 + 0.4 * place(40.0, 2));
-            let phase = (1.3 * place(38.0, 3) + 0.12 * shared(0x35a1_7c0d)) * TAU;
+            let amplitude = lerp(0.0015, 0.012, waviness) * (0.7 + 0.6 * lock(0x7d1e_44a9));
+            let wavelength = lerp(0.14, 0.074, waviness) * (0.85 + 0.3 * lock(0x2be3_90c5));
+            let own = lerp(0.1, 0.5, waviness);
+            let phase = (1.1 * place(30.0, 3) + own * lock(0x35a1_7c0d)) * TAU;
             (amplitude, phase, TAU / wavelength)
         });
         let volume = self.map.volume(&self.map.lookup(from_center));
-        let layer = (layer_draw - 0.6) * 0.35 * volume;
+        let mut layer = (layer_draw - 0.6) * 0.35 * volume;
+        if ripple.is_some() {
+            // Some locks lie over others.
+            layer += (lock(0x51f0_c86b) - 0.3) * 0.6 * volume * self.style.waviness;
+        }
         let margin =
             0.006 + (-layer).max(0.0) + curl.map_or(0.0, |(radius, ..)| radius) + frizz * 1.5;
         let mut boost = vec![0f32; segments + 1];
@@ -871,7 +893,7 @@ impl<'a> Stylist<'a> {
                 let (sin, cos) = (phase + s * rate).sin_cos();
                 let grown = amplitude * smoothstep(0.015, 0.09, s);
                 across += grown * sin;
-                rise += 0.55 * grown * cos;
+                rise += lerp(0.55, 0.85, self.style.waviness) * grown * cos;
             }
             rise += layer * smoothstep(0.0, 0.012, s);
             let mut point = add(points[p], add(scale(sideways, across), scale(up, rise)));

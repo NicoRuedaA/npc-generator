@@ -56,7 +56,11 @@ fn profiles(options: &Options) -> Result<Vec<Profile>, Box<dyn Error>> {
     }
 }
 
-/// Generate on all cores but two, draw on this thread, save on two more.
+/// Faces prepared at once. More only wait for the graphics card, and each takes
+/// about a hundred megabytes with long hair.
+const MOST_WORKERS: usize = 4;
+
+/// Generate on a few cores, draw on this thread, save on two more.
 pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let profiles = profiles(options)?;
     std::fs::create_dir_all(&options.output)?;
@@ -77,7 +81,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let workers = std::thread::available_parallelism()?
         .get()
         .saturating_sub(2)
-        .max(1);
+        .clamp(1, MOST_WORKERS);
     let start = Instant::now();
 
     let next = AtomicUsize::new(0);

@@ -91,7 +91,7 @@ pub(super) fn groom(style: &BrowStyle) -> Groom {
 /// Root tint of the skin under the eyebrows.
 pub(crate) fn underlay(style: &BrowStyle) -> f64 {
     if style.varied {
-        0.42
+        0.58
     } else {
         groom(style).underlay
     }

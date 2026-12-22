@@ -664,6 +664,7 @@ fn inverse_density(density: impl Fn(f64) -> f64) -> impl Fn(f64) -> f64 {
     }
 }
 
+#[derive(Clone, Copy)]
 struct LashStyle {
     name: &'static str,
     lower: bool,
@@ -675,6 +676,8 @@ struct LashStyle {
     splay_deg: [f64; 2],
     half_width_mm: f64,
     root_depth: [f64; 2],
+    /// How far the tips of a clump come together, 0..1.
+    pull: f64,
 }
 
 const UPPER_LASHES: LashStyle = LashStyle {
@@ -688,6 +691,7 @@ const UPPER_LASHES: LashStyle = LashStyle {
     splay_deg: [-3.0, 22.0],
     half_width_mm: 0.068,
     root_depth: [-1.15, -0.65],
+    pull: LASH_CLUMP_PULL,
 };
 
 const LOWER_LASHES: LashStyle = LashStyle {
@@ -701,9 +705,20 @@ const LOWER_LASHES: LashStyle = LashStyle {
     splay_deg: [-2.0, 14.0],
     half_width_mm: 0.03,
     root_depth: [-1.15, -0.7],
+    pull: LASH_CLUMP_PULL,
 };
 
 impl LashStyle {
+    /// Lashes of new faces: more of them, thinner and less stuck together.
+    fn finer(self) -> Self {
+        Self {
+            count: self.count * 3 / 2,
+            half_width_mm: self.half_width_mm * if self.lower { 0.8 } else { 0.66 },
+            pull: 0.55,
+            ..self
+        }
+    }
+
     /// Sparse at the inner corner, densest over the outer two thirds.
     fn density(&self, t: f64) -> f64 {
         if self.lower {
@@ -857,7 +872,12 @@ impl Eyes {
         let (mut lashes, mut tear_line) = (Mesh::default(), Mesh::default());
         for (eye, fitted) in topology.eyes.iter().zip(&fitted) {
             for (lid, style) in [(&eye.upper, &UPPER_LASHES), (&eye.lower, &LOWER_LASHES)] {
-                add_lashes(&mut lashes, eye, fitted, lid, style, profile.seed());
+                let style = if profile.variation().is_some() {
+                    style.finer()
+                } else {
+                    *style
+                };
+                add_lashes(&mut lashes, eye, fitted, lid, &style, profile.seed());
                 add_tear_line(&mut tear_line, eye, fitted, lid, style.lower);
             }
         }
@@ -917,7 +937,7 @@ fn add_lashes(
             let offset = sub(tip, lash.points[LASH_SEGMENTS]);
             for (index, point) in lash.points.iter_mut().enumerate() {
                 let u = index as f64 / LASH_SEGMENTS as f64;
-                *point = add(*point, scale(offset, LASH_CLUMP_PULL * u * u));
+                *point = add(*point, scale(offset, style.pull * u * u));
             }
         }
     }

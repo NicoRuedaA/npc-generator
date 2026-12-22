@@ -245,8 +245,9 @@ pub(super) fn groom(style: &BeardStyle) -> Option<Groom> {
     groom.patches = style.seed;
     if style.varied {
         // More, finer hairs that thin out towards an uneven edge.
-        groom.fill = (groom.fill * 1.55).min(1.0);
-        groom.width *= 0.78;
+        groom.fill = (groom.fill * if groom.stubble { 1.7 } else { 2.5 }).min(1.0);
+        groom.width *= if groom.stubble { 0.72 } else { 0.62 };
+        groom.underlay = (groom.underlay * 1.25).min(0.6);
         groom.edge_jitter *= 1.7;
         groom.fine += 0.14;
         if !groom.stubble {

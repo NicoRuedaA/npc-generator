@@ -167,6 +167,7 @@ float ageCreases() {
 // receivers pass a wider minimum kernel: eyelashes are thinner than their
 // penumbra, so their stochastic shadow-map coverage must average into soft
 // partial streaks.
+float skinSoftness() { return uComponent == 0 ? uSkinDetail2.z : 0.0; }
 float keyShadow(vec3 worldNormal, float nl, float wrap, float minPenumbraTexels, float selfBias) {
   if (uShadowParams.x < 0.5) return 1.0;
   // Facing away beyond the diffuse wrap: no light reaches it, skip the map.
@@ -181,7 +182,9 @@ float keyShadow(vec3 worldNormal, float nl, float wrap, float minPenumbraTexels,
   vec3 coord = (uKeyLightMatrix * vec4(position, 1.0)).xyz * 0.5 + 0.5;
   if (coord.x < 0.001 || coord.y < 0.001 || coord.x > 0.999 || coord.y > 0.999 || coord.z >= 1.0) return 1.0;
   float receiver = coord.z - texel * 1.5 - mix(0.0006, 0.005, smoothstep(0.3, -0.05, nl)) / diameter * selfBias;
-  float search = 0.009 / diameter;
+  // New faces stand by a larger softbox.
+  float soft = skinSoftness();
+  float search = mix(0.009, 0.015, soft) / diameter;
   float blockerSum = 0.0;
   float blockerCount = 0.0;
   for (int i = 0; i < 8; ++i) {
@@ -189,7 +192,7 @@ float keyShadow(vec3 worldNormal, float nl, float wrap, float minPenumbraTexels,
     if (depth < receiver) { blockerSum += depth; blockerCount += 1.0; }
   }
   if (blockerCount < 0.5) return 1.0;
-  float penumbra = clamp((receiver - blockerSum / blockerCount) * uShadowParams.z, texel * minPenumbraTexels, 0.007 / diameter);
+  float penumbra = clamp((receiver - blockerSum / blockerCount) * uShadowParams.z * mix(1.0, 2.0, soft), texel * minPenumbraTexels, mix(0.007, 0.014, soft) / diameter);
   vec2 pixel = floor(gl_FragCoord.xy);
   vec2 parity = mod(pixel, 2.0);
   float angle = (interleavedNoise(floor(pixel * 0.5)) + (parity.x + 2.0 * parity.y) * 0.25) * 6.2831853;
@@ -678,7 +681,7 @@ void main() {
       dx *= 1.0 - 0.7 * scan.z;
       dy *= 1.0 - 0.7 * scan.z;
       float scanBase = textureGrad(uSkinRelief, scan.xy, scanX, scanY).r;
-      float relief = uSkinScan.y * scan.z * mix(1.0, 0.3, lip);
+      float relief = 1.55 * uSkinScan.y * scan.z * mix(1.0, 0.2, lip);
       dx += (textureGrad(uSkinRelief, scan.xy + scanX, scanX, scanY).r - scanBase) * relief;
       dy += (textureGrad(uSkinRelief, scan.xy + scanY, scanX, scanY).r - scanBase) * relief;
       vec3 tone = (textureGrad(uSkinTone, scan.xy, scanX, scanY).rgb - 128.0 / 255.0) * 2.0 * scan.z;
@@ -708,7 +711,7 @@ void main() {
       // Spread of the color over the face at that age.
       albedo *= mix(vec3(1.0), ageTone(scan.xy, scanX, scanY), scan.z);
       // Pores collect shade and pigment.
-      albedo *= 1.0 + vec3(0.7, 1.0, 1.0) * clamp((scanBase - 128.0 / 255.0) * 2.0, -0.6, 0.3) * 0.16 * scan.z * uSkinScan.z;
+      albedo *= 1.0 + vec3(0.7, 1.0, 1.0) * clamp((scanBase - 128.0 / 255.0) * 2.0, -0.6, 0.3) * 0.3 * scan.z * uSkinScan.z;
       roughness -= tone.b * 0.22 * uSkinScan.w;
       // Uneven pigment and dark pores up close.
       float speckle = (noise3(p * 760.0 + 2.0) - 0.5) * (1.0 - smoothstep(0.0006, 0.0016, footprint));
@@ -1126,7 +1129,7 @@ void main() {
   float rimVisibility = rimShadow(worldNormal, dot(geometricNormal, uRimDirection), skin ? 0.3 : wrap) * mix(1.0, bakedOcclusion, 0.5);
   vec3 diffuseLight;
   if (skin) {
-    float curvature = vSurface.y * mix(SCATTER_SCALE, 5.5, uSkinDetail2.z) + 0.05 * uSkinDetail2.z;
+    float curvature = vSurface.y * mix(SCATTER_SCALE, 5.5, uSkinDetail2.z) + 0.12 * uSkinDetail2.z;
     diffuseLight = uKeyColor * skinDiffuse(nlKeyGeometric, nlKey, curvature) * skinShadow(shadow, uHairStyle2.w * smoothstep(-16.0, 0.0, vC.x)) * microShadow
       + uRimColor * skinDiffuse(dot(geometricNormal, uRimDirection), dot(normal, uRimDirection), curvature) * rimVisibility;
     // Thin ears transmit the rim light from behind as a red glow.

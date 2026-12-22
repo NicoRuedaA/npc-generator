@@ -1,6 +1,7 @@
 //! How each catalog hairstyle is cut and combed.
 
 use crate::appearance::HairStyle;
+use crate::math::lerp;
 
 /// Direction field that strands follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +154,9 @@ impl Groom {
             if groom.hang > 0.0 && groom.curl.is_none() {
                 // Hanging hair closes in front of the neck and the collar.
                 groom.count = groom.count * 7 / 5;
-                groom.segments += 3;
+                groom.frizz *= lerp(1.0, 0.55, style.waviness);
+                groom.segments += if style.waviness > 0.35 { 6 } else { 3 };
+                groom.clump = groom.clump.max(lerp(0.3, 0.6, style.waviness));
                 groom.hang *= 1.12;
                 let [_, _, side, _, nape] = groom.length;
                 if side > nape {

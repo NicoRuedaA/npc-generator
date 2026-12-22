@@ -5,7 +5,8 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use face_core::{
     CONTACT_SAMPLES, EyeRig, FIELD_COUNT, Face, HairPattern, HeadTopology, Mesh, NEIGHBORS,
-    Parting, Pigment, Presentation, REDUCED_FRACTION, StrandMesh, bust_neighbors, srgb_to_linear,
+    Parting, Pigment, Presentation, REDUCED_FRACTION, StrandMesh, StrandVertex, bust_neighbors,
+    srgb_to_linear,
 };
 use glam::DVec3;
 use wgpu::util::DeviceExt;
@@ -27,6 +28,51 @@ pub struct MeshVertex {
     /// Lashes and tear line: head vertex they grow from.
     pub root: f32,
     pub facial_density: [f32; 2],
+}
+
+/// Hair vertex, packed: a head of hair has about a million of them.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct PackedStrand {
+    pub position: [f32; 3],
+    /// Unit direction from root to tip; extra width of hanging hair over four.
+    pub tangent: [i16; 4],
+    /// Ribbon side and distance along the strand.
+    pub uv: [u16; 2],
+    /// Half-width (m) and per-strand random, as 16-bit floats.
+    pub shape: [u16; 2],
+    /// Head vertex under the root (21 bits), kind (3 bits) and visibility
+    /// inside the volume (8 bits).
+    pub root: u32,
+}
+
+impl From<&StrandVertex> for PackedStrand {
+    fn from(vertex: &StrandVertex) -> Self {
+        let signed = |value: f32| (value.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let unsigned = |value: f32| (value.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let [x, y, z] = vertex.tangent;
+        let [side, along, boost] = vertex.uv;
+        let [half_width, random, visibility, kind] = vertex.surface;
+        let visibility = (visibility.clamp(0.0, 1.0) * 255.0).round() as u32;
+        Self {
+            position: vertex.position,
+            tangent: [x, y, z, boost / 4.0].map(signed),
+            uv: [side, along].map(unsigned),
+            shape: [half_width, random].map(half_float),
+            root: vertex.root | (kind as u32) << 21 | visibility << 24,
+        }
+    }
+}
+
+/// Nearest 16-bit float of a number from 0 to 1.
+fn half_float(value: f32) -> u16 {
+    const SMALLEST_NORMAL: f32 = 1.0 / 16384.0;
+    if value < SMALLEST_NORMAL {
+        return (value * 16_777_216.0).round() as u16;
+    }
+    let bits = value.to_bits();
+    let rounded = (bits + 0x0fff + ((bits >> 13) & 1)) >> 13;
+    (rounded - (112 << 10)) as u16
 }
 
 fn buffer(device: &wgpu::Device, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -281,7 +327,7 @@ impl Loader<'_> {
                     opacity: [0.66, 0.3],
                     min_pixels: 0.5,
                     block: 0,
-                    dither: if varied { 1.0 } else { 0.0 },
+                    dither: if varied { 0.6 } else { 0.0 },
                     real: 0.0,
                 },
             ),
@@ -293,7 +339,7 @@ impl Loader<'_> {
                     opacity: if varied { [0.62, 0.25] } else { [0.7, 0.3] },
                     min_pixels: 0.55,
                     block: 0,
-                    dither: if varied { 0.4 } else { 0.0 },
+                    dither: if varied { 0.22 } else { 0.0 },
                     real: 0.0,
                 },
             ),
@@ -352,8 +398,9 @@ impl Loader<'_> {
             .set("uStrandOpacity", &style.opacity)
             .set("uStrandMinPixels", &[style.min_pixels])
             .set_int("uAoBase", &[style.block as i32]);
+        let vertices: Vec<_> = mesh.vertices.iter().map(PackedStrand::from).collect();
         Strands {
-            vertices: vertex_buffer(self.device, &mesh.vertices),
+            vertices: vertex_buffer(self.device, &vertices),
             indices: index_buffer(self.device, &mesh.indices),
             full: mesh.indices.len() as u32,
             reduced: mesh.reduced_indices as u32,

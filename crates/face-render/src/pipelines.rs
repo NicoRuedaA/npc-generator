@@ -2,7 +2,6 @@
 
 use std::mem::{offset_of, size_of};
 
-use face_core::StrandVertex;
 use wgpu::{
     BindingType, BlendComponent, BlendFactor, BlendState, CompareFunction, DepthBiasState,
     PrimitiveTopology, SamplerBindingType, TextureFormat, TextureSampleType, TextureViewDimension,
@@ -10,7 +9,7 @@ use wgpu::{
 };
 
 use crate::PORTRAIT_FORMAT;
-use crate::model::MeshVertex;
+use crate::model::{MeshVertex, PackedStrand};
 use crate::shaders::{Program, Programs, depth_copy};
 
 pub const SCENE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
@@ -68,26 +67,22 @@ const MESH_VERTEX: VertexBufferLayout = VertexBufferLayout {
 };
 
 const HAIR_VERTEX: VertexBufferLayout = VertexBufferLayout {
-    array_stride: size_of::<StrandVertex>() as u64,
+    array_stride: size_of::<PackedStrand>() as u64,
     step_mode: VertexStepMode::Vertex,
     attributes: &[
         attribute(
             0,
             VertexFormat::Float32x3,
-            offset_of!(StrandVertex, position),
+            offset_of!(PackedStrand, position),
         ),
         attribute(
             1,
-            VertexFormat::Float32x3,
-            offset_of!(StrandVertex, tangent),
+            VertexFormat::Snorm16x4,
+            offset_of!(PackedStrand, tangent),
         ),
-        attribute(2, VertexFormat::Float32x3, offset_of!(StrandVertex, uv)),
-        attribute(3, VertexFormat::Uint32, offset_of!(StrandVertex, root)),
-        attribute(
-            4,
-            VertexFormat::Float32x4,
-            offset_of!(StrandVertex, surface),
-        ),
+        attribute(2, VertexFormat::Unorm16x2, offset_of!(PackedStrand, uv)),
+        attribute(3, VertexFormat::Uint32, offset_of!(PackedStrand, root)),
+        attribute(4, VertexFormat::Float16x2, offset_of!(PackedStrand, shape)),
     ],
 };
 
@@ -107,18 +102,10 @@ const SHADOW_HAIR: VertexBufferLayout = VertexBufferLayout {
     attributes: &[
         HAIR_VERTEX.attributes[0],
         HAIR_VERTEX.attributes[1],
-        attribute(2, VertexFormat::Float32x2, offset_of!(StrandVertex, uv)),
+        HAIR_VERTEX.attributes[2],
         // Not read for strands.
-        attribute(
-            4,
-            VertexFormat::Float32x4,
-            offset_of!(StrandVertex, surface),
-        ),
-        attribute(
-            8,
-            VertexFormat::Float32x4,
-            offset_of!(StrandVertex, surface),
-        ),
+        HAIR_VERTEX.attributes[4],
+        attribute(8, VertexFormat::Float16x2, offset_of!(PackedStrand, shape)),
     ],
     ..HAIR_VERTEX
 };
