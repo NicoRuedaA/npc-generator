@@ -1,0 +1,252 @@
+//! Eyebrows modelled hair by hair, moved to the brow of each face.
+
+use std::sync::OnceLock;
+
+use super::{
+    BrowSpot, CLEARANCE, FacialHair, Skin, Walker, Zone, brow::Axes, draws, walker::smooth,
+};
+use crate::appearance::BrowStyle;
+use crate::math::{Vec3, add, lerp, scale, smoothstep};
+use crate::mesh::{Detail, REDUCED_FRACTION, StrandBuilder, StrandLook, StrandMesh, Taper};
+use crate::random::hash_seed;
+
+const DATA: &[u8] = include_bytes!("../../data/brows.bin");
+/// Points of a hair after its root.
+const POINTS: usize = 4;
+/// Cells of the density map across and along the brow, and what they span.
+const MAP: [usize; 2] = [16, 32];
+const ALONG: [f64; 2] = [-0.25, 1.35];
+const ACROSS: [f64; 2] = [-9.0, 9.0];
+/// Largest gap (mm) between a hair and the follicle where it grows.
+const REACH: f64 = 1.5;
+/// Length (mm) of the brow that `t` counts.
+const LENGTH: f64 = 43.8;
+
+struct Hair {
+    left: bool,
+    /// Along the brow (0..1) and across it (mm).
+    t: f64,
+    d: f64,
+    /// From the root (mm): along, across and height over the skin.
+    points: [Vec3; POINTS],
+}
+
+struct Model {
+    density: &'static [u8],
+    hairs: Vec<Hair>,
+}
+
+fn models() -> &'static [Model] {
+    static MODELS: OnceLock<Vec<Model>> = OnceLock::new();
+    MODELS.get_or_init(|| {
+        let mut data = DATA;
+        let mut take = |count: usize| {
+            let (taken, rest) = data.split_at(count);
+            data = rest;
+            taken
+        };
+        let word = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let short = |bytes: &[u8]| f64::from(i16::from_le_bytes([bytes[0], bytes[1]]));
+        (0..word(take(4)))
+            .map(|_| {
+                let count = word(take(4));
+                Model {
+                    density: take(MAP[0] * MAP[1]),
+                    hairs: (0..count)
+                        .map(|_| Hair {
+                            left: take(1)[0] == 1,
+                            t: short(take(2)) / 10_000.0,
+                            d: short(take(2)) / 1000.0,
+                            points: std::array::from_fn(|_| {
+                                std::array::from_fn(|_| short(take(2)) / 1000.0)
+                            }),
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    })
+}
+
+/// Follicles by their place in the brow, right and left.
+pub(super) struct Places {
+    cells: [Vec<Vec<u32>>; 2],
+}
+
+const COLUMNS: usize = 80;
+const ROWS: usize = 40;
+
+fn cell(t: f64, d: f64) -> [f64; 2] {
+    let share = |value: f64, [low, high]: [f64; 2]| (value - low) / (high - low);
+    [
+        share(t, ALONG) * COLUMNS as f64,
+        share(d, ACROSS) * ROWS as f64,
+    ]
+}
+
+impl Places {
+    /// `x` is the side of every follicle.
+    pub fn new(zone: &Zone<BrowSpot>, x: impl Fn(usize) -> f64) -> Self {
+        let mut cells = [(); 2].map(|()| vec![Vec::new(); COLUMNS * ROWS]);
+        for (index, follicle) in zone.follicles.iter().enumerate() {
+            let [column, row] = cell(follicle.spot.t, follicle.spot.d);
+            if (0.0..COLUMNS as f64).contains(&column) && (0.0..ROWS as f64).contains(&row) {
+                let side = usize::from(x(index) > 0.0);
+                cells[side][row as usize * COLUMNS + column as usize].push(index as u32);
+            }
+        }
+        Self { cells }
+    }
+
+    fn nearest(&self, zone: &Zone<BrowSpot>, left: bool, t: f64, d: f64) -> Option<usize> {
+        let [column, row] = cell(t, d).map(|place| place.floor() as i64);
+        let gap = |&index: &u32| {
+            let spot = &zone.follicles[index as usize].spot;
+            ((spot.t - t) * LENGTH).hypot(spot.d - d)
+        };
+        let around = (row - 2..=row + 2)
+            .filter(|row| (0..ROWS as i64).contains(row))
+            .flat_map(|row| (column - 2..=column + 2).map(move |column| (row, column)))
+            .filter(|(_, column)| (0..COLUMNS as i64).contains(column));
+        around
+            .flat_map(|(row, column)| {
+                &self.cells[usize::from(left)][row as usize * COLUMNS + column as usize]
+            })
+            .min_by(|a, b| gap(a).total_cmp(&gap(b)))
+            .filter(|index| gap(index) < REACH)
+            .map(|&index| index as usize)
+    }
+}
+
+/// How one player wears a modelled brow.
+struct Wear {
+    length: f64,
+    width: f64,
+}
+
+impl Wear {
+    fn of(style: &BrowStyle) -> Self {
+        Self {
+            length: style.length,
+            width: (style.thickness / 5.2).clamp(0.78, 1.15),
+        }
+    }
+
+    /// Extra height (mm) of the arch.
+    fn arch(style: &BrowStyle, t: f64) -> f64 {
+        let u = (t - style.peak) / 0.55;
+        style.offset + style.lift * (1.0 - u * u).max(-0.6)
+    }
+}
+
+/// Density of the hair at a spot, 0..1.
+pub(super) fn density_at(style: &BrowStyle, spot: &BrowSpot) -> f64 {
+    let wear = Wear::of(style);
+    let t = spot.t / wear.length;
+    let d = (spot.d - Wear::arch(style, t)) / wear.width;
+    let share = |value: f64, [low, high]: [f64; 2], cells: usize| {
+        (value - low) / (high - low) * cells as f64 - 0.5
+    };
+    let (row, column) = (share(d, ACROSS, MAP[0]), share(t, ALONG, MAP[1]));
+    let model = &models()[style.model];
+    let read = |row: f64, column: f64| {
+        let inside = (0.0..MAP[0] as f64).contains(&row) && (0.0..MAP[1] as f64).contains(&column);
+        if inside {
+            f64::from(model.density[row as usize * MAP[1] + column as usize]) / 255.0
+        } else {
+            0.0
+        }
+    };
+    let (r, c) = (row.floor(), column.floor());
+    let across = |r: f64| lerp(read(r, c), read(r, c + 1.0), column - c);
+    lerp(across(r), across(r + 1.0), row - r) * style.density
+}
+
+impl FacialHair {
+    pub(super) fn modelled_brows(&self, style: &BrowStyle, skin: &Skin) -> StrandMesh {
+        let wear = Wear::of(style);
+        let hairs = &models()[style.model].hairs;
+        let salt = hash_seed("modelled brows");
+        let (brow_t, brow_d) = (&self.fields.brow_t[..], &self.fields.brow_d[..]);
+        let mut strands = StrandBuilder::default();
+        let reduced = (hairs.len() as f64 * REDUCED_FRACTION).round() as usize;
+        let count = match skin.detail {
+            Detail::Full => hairs.len(),
+            Detail::Reduced => reduced,
+        };
+        for (slot, hair) in hairs[..count].iter().enumerate() {
+            let [keep, width, turn, stretch, random, layer]: [f64; 6] =
+                draws(skin.seed, slot, salt);
+            // Sparse towards the nose, so that both brows stay apart.
+            let apart = smoothstep(-0.1, 0.12, hair.t);
+            if keep > lerp(0.55, 1.0, style.density) * apart {
+                continue;
+            }
+            let t = hair.t * wear.length;
+            let d = hair.d * wear.width + Wear::arch(style, hair.t);
+            let Some(follicle) = self.brow_places.nearest(&self.brow, hair.left, t, d) else {
+                continue;
+            };
+            let follicle = &self.brow.follicles[follicle];
+            let mut walker = skin.walker(&self.brow, follicle);
+            // Walks (mm) along and across the brow.
+            let walk = |walker: &mut Walker, along: f64, across: f64| {
+                let distance = along.hypot(across);
+                if distance < 1e-4 {
+                    return true;
+                }
+                match Axes::at(walker, brow_t, brow_d) {
+                    Some(axes) => {
+                        walker.head_along(axes.direction(along, across))
+                            && walker.step(distance / 1000.0)
+                    }
+                    None => false,
+                }
+            };
+            walk(
+                &mut walker,
+                (t - follicle.spot.t) * LENGTH,
+                d - follicle.spot.d,
+            );
+            // Every player has hairs of their own.
+            let (sin, cos) = ((turn - 0.5) * 0.24).sin_cos();
+            let stretch = 0.88 + 0.24 * stretch;
+            let mut path = vec![[0.0; 3]];
+            path.extend(hair.points.map(|[along, across, height]| {
+                [
+                    (along * cos - across * sin) * stretch,
+                    (along * sin + across * cos) * stretch,
+                    height,
+                ]
+            }));
+            let mut points = Vec::with_capacity(path.len());
+            for (index, &[along, across, height]) in path.iter().enumerate() {
+                if index > 0 {
+                    let [a, b, _] = path[index - 1];
+                    if !walk(&mut walker, along - a, across - b) {
+                        break;
+                    }
+                }
+                let (point, normal) = walker.point();
+                // The hairs of the models stand out a little too much.
+                let height = (height * 0.7 / 1000.0).max(CLEARANCE * index.min(1) as f64);
+                points.push(add(point, scale(normal, height)));
+            }
+            if points.len() < 3 {
+                continue;
+            }
+            smooth(&mut points);
+            let inner = 1.0 - smoothstep(0.0, 0.2, hair.t);
+            let look = StrandLook {
+                root: self.brow.vertex(follicle),
+                random,
+                kind: super::KIND_TERMINAL,
+                half_width: 0.000_036 * (0.75 + 0.5 * width) * lerp(1.0, 0.85, inner),
+                taper: Taper::Quadratic(0.85),
+                shade: [0.6 + 0.25 * layer, 0.85 + 0.15 * layer],
+            };
+            strands.add(slot < reduced, &points, look, None);
+        }
+        strands.finish(0.6, 0.19)
+    }
+}

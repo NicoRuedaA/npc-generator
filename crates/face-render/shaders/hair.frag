@@ -103,9 +103,17 @@ void main() {
   float shift = 0.052 + 0.03 * (fract(random * 5.3) - 0.5);
   float roughness = uHairFibre.z;
   float keyLit = hairShadow(vObject, 3.2);
-  if (uStrandDither > 0.0) {
+  if (uStrandDither > 0.0 && uStrandReal < 0.5) {
     // Short hairs reach out of the skin's own shade; they must not glow there.
     keyLit *= smoothstep(-0.05, 0.4, dot(volumeView, uKeyDirection));
+  }
+  if (uStrandReal > 0.5) {
+    // Light seeps through the outer locks: soft tips, dark depths.
+    float depth = 1.0 - vAmbient;
+    pigment *= mix(1.22, 0.72, smoothstep(0.1, 0.75, depth));
+    tt = mix(tt, sqrt(pigment), 0.55);
+    trt = mix(trt, pigment, 0.35);
+    keyLit = mix(keyLit, 1.0, 0.12);
   }
   float rimLit = dot(volumeView, uRimDirection) < -0.6 ? 0.0 : rimVisibility(vObject, volumeWorld);
   vec3 radiance = uKeyColor * keyLit * hairFibre(tangent, viewDirection, uKeyDirection, pigment, tt, trt, volumeView, shift, roughness)

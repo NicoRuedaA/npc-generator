@@ -153,6 +153,7 @@ impl Groom {
             if groom.hang > 0.0 && groom.curl.is_none() {
                 // Hanging hair closes in front of the neck and the collar.
                 groom.count = groom.count * 7 / 5;
+                groom.segments += 3;
                 groom.hang *= 1.12;
                 let [_, _, side, _, nape] = groom.length;
                 if side > nape {

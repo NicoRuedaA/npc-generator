@@ -30,6 +30,9 @@ use crate::mesh::{
 use crate::outfit::{Bun, Bust};
 use crate::random::{RandomStream, hash_unit, value_noise};
 
+/// Finer strands around each one in large pictures of new faces.
+const FINER: usize = 2;
+
 const KIND_SCALP: u8 = 0;
 const KIND_FLYAWAY: u8 = 1;
 const KIND_BABY: u8 = 2;
@@ -180,6 +183,8 @@ struct Stylist<'a> {
     whorl: Vec3,
     part_shift: f64,
     rows: Vec<BraidRow>,
+    /// Split every strand into finer ones.
+    fine: bool,
 }
 
 /// Grow the scalp hair of one head.
@@ -192,7 +197,15 @@ pub(crate) fn grow(
 ) -> (StrandMesh, Part) {
     let groom = &Groom::of(style);
     let salt = crate::random::hash_seed(crate::Feature::Hair.assets()[style.index]);
-    let stylist = Stylist::new(scalp, style, groom, head, seed, salt);
+    let stylist = Stylist::new(
+        scalp,
+        style,
+        groom,
+        head,
+        seed,
+        salt,
+        detail == Detail::Reduced,
+    );
     let reduced = (groom.count as f64 * REDUCED_FRACTION).round() as usize;
     let wanted = if detail == Detail::Reduced {
         reduced
@@ -238,7 +251,9 @@ impl<'a> Stylist<'a> {
         head: &'a Head<'a>,
         seed: u32,
         salt: u32,
+        reduced: bool,
     ) -> Self {
+        let longest = groom.length.iter().copied().fold(0.0, f64::max);
         let jitter = |index| hash_unit(seed, index, salt ^ 0x51_ed27) - 0.5;
         let volume = |[x, y, z]: Vec3| {
             // Height above the average hairline, by azimuth around the ears.
@@ -276,6 +291,7 @@ impl<'a> Stylist<'a> {
                 .braids
                 .as_ref()
                 .map_or_else(Vec::new, |braids| BraidRow::layout(braids, seed, salt)),
+            fine: style.varied && !reduced && longest > 12.0,
             scalp,
             style,
             groom,
@@ -376,7 +392,12 @@ impl<'a> Stylist<'a> {
         let low = 1.0 - smoothstep(0.0, 45.0, above);
         density *= 1.0 - 0.82 * self.style.fade * root.region.off_front * low;
         // Bare line along the parting.
-        let gap = self.part_distance(root.position);
+        let mut gap = self.part_distance(root.position);
+        if self.style.varied {
+            // Never a ruled line: it wanders, and roots grow on it.
+            let wander = value_noise(root.position.map(|value| value * 240.0), self.seed ^ 7);
+            gap += 0.001_1 * smoothstep(0.35, 0.75, wander);
+        }
         match groom.part {
             Parting::None => {}
             Parting::Side => {
@@ -660,7 +681,7 @@ impl<'a> Stylist<'a> {
 
         if baby && self.style.varied {
             // Wisps that escape the comb.
-            wanted = wanted.min(lerp(0.006, 0.024, baby_length));
+            wanted = wanted.min(lerp(0.004, 0.015, baby_length));
         }
         if flyaway && self.style.varied {
             // Long strays would cross the face.
@@ -810,6 +831,17 @@ impl<'a> Stylist<'a> {
                 TAU / wavelength,
             )
         });
+        // Broad waves that neighbouring locks share, but not quite.
+        let ripple = (self.style.varied && groom.hang > 0.0 && groom.curl.is_none()).then(|| {
+            let place = |scale: f64, salt: u32| {
+                value_noise(root.position.map(|value| value * scale), self.seed ^ salt)
+            };
+            let waviness = self.style.waviness;
+            let amplitude = lerp(0.0015, 0.010, waviness) * (0.55 + 0.9 * place(70.0, 1));
+            let wavelength = lerp(0.14, 0.075, waviness) * (0.8 + 0.4 * place(40.0, 2));
+            let phase = (1.3 * place(38.0, 3) + 0.12 * shared(0x35a1_7c0d)) * TAU;
+            (amplitude, phase, TAU / wavelength)
+        });
         let volume = self.map.volume(&self.map.lookup(from_center));
         let layer = (layer_draw - 0.6) * 0.35 * volume;
         let margin =
@@ -834,6 +866,12 @@ impl<'a> Stylist<'a> {
             }
             if let Some((amplitude, phase, rate)) = wave {
                 across += amplitude * smoothstep(0.03, 0.09, s) * (phase + s * rate).sin();
+            }
+            if let Some((amplitude, phase, rate)) = ripple {
+                let (sin, cos) = (phase + s * rate).sin_cos();
+                let grown = amplitude * smoothstep(0.015, 0.09, s);
+                across += grown * sin;
+                rise += 0.55 * grown * cos;
             }
             rise += layer * smoothstep(0.0, 0.012, s);
             let mut point = add(points[p], add(scale(sideways, across), scale(up, rise)));
@@ -887,7 +925,52 @@ impl<'a> Stylist<'a> {
             taper: Taper::Quadratic(0.82),
             shade: [0.5 + 0.3 * layer_draw, 0.62 + 0.38 * layer_draw],
         };
-        strands.add(reduced, &points, look, (hang > 0.0).then_some(&boost));
+        let boost = (hang > 0.0).then_some(&boost[..]);
+        if !self.fine {
+            strands.add(reduced, &points, look, boost);
+            return;
+        }
+        // One lock of real hair: thinner strands that start together, part and
+        // cross each other again.
+        let thin = StrandLook {
+            half_width: look.half_width * 0.62,
+            ..look
+        };
+        strands.add(reduced, &points, thin, boost);
+        let reach = (total_length * 0.022).clamp(0.000_35, 0.002_2);
+        for _ in 0..FINER {
+            let [x, y, turn, random_shade, shorter, width]: [f64; 6] =
+                std::array::from_fn(|_| random.next());
+            let (x, y) = ((x - 0.5) * 2.0, (y - 0.5) * 2.0);
+            let turn = (turn - 0.5) * 5.0;
+            // Whole points: the end of the strand is cut, not squeezed.
+            let kept = lerp(0.74, 1.0, shorter);
+            let mut own = Vec::with_capacity(segments + 1);
+            for p in 0..=segments {
+                let u = p as f64 / segments as f64 * kept;
+                let at = u * segments as f64;
+                let k = (at as usize).min(segments - 1);
+                let along = sub(points[k + 1], points[k]);
+                let place = add(points[k], scale(along, at - k as f64));
+                let out = normalize_or(sub(place, HEAD_CENTER), up);
+                let sideways = normalize_or(cross(normalize_or(along, up), out), [1.0, 0.0, 0.0]);
+                let (sin, cos) = (turn * u).sin_cos();
+                let spread = 0.000_25 + reach * smoothstep(0.0, 0.5, u);
+                let (a, b) = (x * cos - y * sin, x * sin + y * cos);
+                // Not into the skin.
+                let b = if heights[k] < 0.004 { b.abs() * 0.5 } else { b };
+                own.push(add(
+                    place,
+                    add(scale(sideways, a * spread), scale(out, b * spread)),
+                ));
+            }
+            let look = StrandLook {
+                random: random_shade,
+                half_width: thin.half_width * (0.7 + 0.5 * width),
+                ..thin
+            };
+            strands.add(false, &own, look, boost);
+        }
     }
 }
 

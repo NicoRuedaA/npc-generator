@@ -2,6 +2,7 @@
 
 mod beard;
 mod brow;
+mod modelled;
 mod walker;
 
 pub(crate) use beard::underlay as beard_underlay;
@@ -80,6 +81,7 @@ struct Zone<S> {
 pub(crate) struct FacialHair {
     fields: FacialFields,
     brow: Zone<BrowSpot>,
+    brow_places: modelled::Places,
     beard: Zone<BeardSpot>,
     /// Follicles whose hair the beard clumps around, and the nearest one of each follicle.
     clump_seeds: Vec<usize>,
@@ -188,6 +190,10 @@ impl FacialHair {
         let brow = shape.zone(&in_brow, 5.0, 0x6a09_e667, brow_spot);
         let beard = shape.zone(&in_beard, 1.0, 0xbb67_ae85, beard_spot);
 
+        let brow_places = modelled::Places::new(&brow, |index| {
+            shape.place(&brow.patch, &brow.follicles[index])[0]
+        });
+
         const CLUMP_SPACING: f64 = 0.0042;
         let places: Vec<Vec3> = beard
             .follicles
@@ -216,6 +222,7 @@ impl FacialHair {
         Self {
             fields,
             brow,
+            brow_places,
             beard,
             clump_seeds,
             clump_of,

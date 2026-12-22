@@ -870,6 +870,10 @@ void main() {
       albedo = mix(albedo, mix(vec3(dot(albedo, vec3(0.299, 0.587, 0.114))), albedo, 0.3) * 0.55, parting * 0.9);
       roughness = mix(roughness, 0.62, max(density, parting));
       // ...deep in the shade of the hair walls on both sides of it.
+      if (uSkinDetail2.z > 0.5) {
+        // Roots on both sides cover most of it.
+        albedo = mix(albedo, roots, parting * 0.6);
+      }
       occlusion *= 1.0 - 0.8 * parting;
     }
 

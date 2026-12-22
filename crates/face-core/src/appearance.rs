@@ -142,6 +142,8 @@ pub struct HairStyle {
     /// middle comes forward.
     pub(crate) recession: f64,
     pub(crate) peak: f64,
+    /// From straight to wavy, 0..1.
+    pub(crate) waviness: f64,
     /// Styled by continuous traits, not as in the original project.
     pub(crate) varied: bool,
 }
@@ -183,6 +185,7 @@ impl HairStyle {
             mess: 0.0,
             recession: 0.0,
             peak: 0.0,
+            waviness: 0.0,
             varied: false,
         }
     }
@@ -197,6 +200,7 @@ impl HairStyle {
         let age = ((f64::from(profile.age()) - 22.0) / 25.0).clamp(0.0, 1.0);
         self.recession = (recession + older * age) * (0.5 + random.next_f64());
         self.peak = 5.0 * random.next_f64().powi(2);
+        self.waviness = random.next_f64();
         self.length_scale = 1.6f64.powf(variation.offset(Trait::HairLength));
         self.volume_scale = 1.5f64.powf(variation.offset(Trait::HairVolume));
         self.varied = true;
@@ -217,8 +221,9 @@ pub(crate) struct BrowStyle {
     pub density: f64,
     pub offset: f64,
     pub angular: bool,
-    /// Drop of the inner end compared with the outer one.
-    pub inner: f64,
+    /// Modelled eyebrow of new faces, and the height (mm) added to its arch.
+    pub model: usize,
+    pub lift: f64,
     /// Groomed like a real brow, not as in the original project.
     pub varied: bool,
 }
@@ -246,7 +251,8 @@ impl BrowStyle {
             density,
             offset,
             angular,
-            inner: 1.0,
+            model: 0,
+            lift: 0.0,
             varied: false,
         }
     }
@@ -267,9 +273,27 @@ impl BrowStyle {
         self.length *= 1.0 + around(0.09);
         self.density = (self.density * (0.95 + around(0.25))).min(1.0);
         self.offset = self.offset * 0.7 + around(1.2);
-        self.angular = false;
-        // From flat over the nose to an even arch.
-        self.inner = 0.3 + around(0.45);
+        self.lift = around(1.1);
+        // Modelled eyebrows (from 0) that look like each catalog value.
+        const MODELS: [&[usize]; 8] = [
+            &[3, 11, 2, 8],
+            &[3, 2, 7, 4],
+            &[8, 11, 0, 10],
+            &[4, 6, 10, 13, 5],
+            &[2, 11, 3],
+            &[9, 8, 10],
+            &[5, 7, 12, 3],
+            &[1, 8, 11],
+        ];
+        let choices = MODELS[self.index];
+        let model = choices[random.next_u32() as usize % choices.len()];
+        self.model = match (profile.presentation(), model) {
+            // Bushy ones for men, thin ones for women.
+            (Presentation::Feminine, 4 | 6) => 13,
+            (Presentation::Feminine, 7 | 12) => 11,
+            (Presentation::Masculine, 0 | 1) => 11,
+            (_, model) => model,
+        };
     }
 }
 
@@ -385,7 +409,7 @@ impl Appearance {
             beard: pigment(0.86, 30.0, 32.0, 0.8),
             brow: match variation {
                 Some(_) => Pigment {
-                    base: brow_color(profile, hair, skin).map(|channel| channel * 0.7),
+                    base: brow_color(profile, hair, skin).map(|channel| channel * 0.86),
                     ..pigment(1.0, 46.0, 30.0, 0.5)
                 },
                 None => pigment(0.68, 46.0, 30.0, 0.5),

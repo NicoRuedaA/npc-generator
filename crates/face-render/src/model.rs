@@ -176,6 +176,19 @@ fn living_skin(tone: [f64; 3], lightness: f64) -> [f64; 3] {
     muted.map(|value| value * scale)
 }
 
+/// Hair (sRGB) as it scatters light: hundreds of strands on top of each other
+/// turn the catalog browns olive, unlike black, fair and grey hair.
+fn living_hair(color: [f64; 3]) -> [f64; 3] {
+    let level = luminance(color);
+    let [low, high] = [f64::min, f64::max].map(|pick| color.into_iter().reduce(pick).unwrap());
+    let step = |from: f64, to: f64, value: f64| ((value - from) / (to - from)).clamp(0.0, 1.0);
+    let brown = step(0.08, 0.2, level)
+        * (1.0 - step(0.55, 0.8, level))
+        * step(0.1, 0.3, (high - low) / high.max(1e-6));
+    let shift = [0.03, -0.035, 0.0];
+    [0, 1, 2].map(|k| color[k] * (1.0 + shift[k] * brown))
+}
+
 /// Studio paper in a muted shade of the jersey color.
 fn paper(kit: [f64; 3]) -> [f64; 3] {
     let kit = linear(kit);
@@ -196,6 +209,8 @@ struct StrandStyle {
     block: u32,
     /// Close the edges of dense hair; classic faces keep their haze.
     dither: f64,
+    /// 1 for the softer light of new faces.
+    real: f64,
 }
 
 /// Static inputs shared by every face.
@@ -251,10 +266,11 @@ impl Loader<'_> {
                 &appearance.hair,
                 StrandStyle {
                     tip_lightening: 0.45,
-                    opacity: [0.9, 0.35],
+                    opacity: if varied { [0.86, 0.35] } else { [0.9, 0.35] },
                     min_pixels: 0.6,
                     block: blocks.envelope,
-                    dither: 0.0,
+                    dither: if varied { 0.5 } else { 0.0 },
+                    real: if varied { 1.0 } else { 0.0 },
                 },
             ),
             beard: strands(
@@ -266,6 +282,7 @@ impl Loader<'_> {
                     min_pixels: 0.5,
                     block: 0,
                     dither: if varied { 1.0 } else { 0.0 },
+                    real: 0.0,
                 },
             ),
             brows: strands(
@@ -273,10 +290,11 @@ impl Loader<'_> {
                 &appearance.brow,
                 StrandStyle {
                     tip_lightening: 0.12,
-                    opacity: if varied { [0.5, 0.25] } else { [0.7, 0.3] },
+                    opacity: if varied { [0.62, 0.25] } else { [0.7, 0.3] },
                     min_pixels: 0.55,
                     block: 0,
-                    dither: if varied { 0.35 } else { 0.0 },
+                    dither: if varied { 0.4 } else { 0.0 },
+                    real: 0.0,
                 },
             ),
             look: self.look(face),
@@ -313,7 +331,11 @@ impl Loader<'_> {
     }
 
     fn strands(&self, mesh: &StrandMesh, pigment: &Pigment, style: StrandStyle) -> Strands {
-        let base = linear(pigment.base);
+        let base = linear(if style.real > 0.5 {
+            living_hair(pigment.base)
+        } else {
+            pigment.base
+        });
         // The sun bleaches the tips of light hair.
         let light = ((luminance(base) - 0.02) / 0.23).clamp(0.0, 1.0);
         let tips = style.tip_lightening * light * light * (3.0 - 2.0 * light);
@@ -325,6 +347,7 @@ impl Loader<'_> {
                 &[tips, pigment.grey_fraction, mesh.roughness, mesh.tip_fade],
             )
             .set("uHairCenter", &face_core::HEAD_CENTER)
+            .set("uStrandReal", &[style.real])
             .set("uStrandDither", &[style.dither])
             .set("uStrandOpacity", &style.opacity)
             .set("uStrandMinPixels", &[style.min_pixels])

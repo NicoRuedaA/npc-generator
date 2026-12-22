@@ -151,6 +151,7 @@ impl StrandBuilder {
         let reduced_strands = self.reduced.points.len();
         let occluders = (reduced_strands as f64 / 3.0).round() as usize;
         let mut vertices = self.reduced.vertices;
+        vertices.reserve_exact(self.rest.vertices.len());
         vertices.extend(self.rest.vertices);
         let counts = [self.reduced.points, self.rest.points].concat();
         let index_count = |strands: usize| {

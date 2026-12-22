@@ -81,8 +81,9 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
 
     let next = AtomicUsize::new(0);
-    // Short queues: a face takes megabytes.
-    let (face_sender, faces) = mpsc::sync_channel(workers);
+    // Every worker already holds a finished face, of tens of megabytes when it
+    // has long hair: none wait in between.
+    let (face_sender, faces) = mpsc::sync_channel(0);
     let (picture_sender, pictures) = mpsc::sync_channel::<(usize, Vec<u8>)>(workers);
     let pictures = Mutex::new(pictures);
     let failures = Mutex::new(Vec::new());
@@ -127,9 +128,11 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         let faces = faces;
         for (done, face) in faces.iter().enumerate() {
             let model = renderer.load(&face);
+            let index = positions[&face.profile];
+            drop(face);
             let portrait = renderer.draw(&model, view);
             let pixels = renderer.read(&portrait).wait(&device)?;
-            pictures.send((positions[&face.profile], pixels))?;
+            pictures.send((index, pixels))?;
             if (done + 1) % 100 == 0 {
                 println!("{} of {}", done + 1, profiles.len());
             }

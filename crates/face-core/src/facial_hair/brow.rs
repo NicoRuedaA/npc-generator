@@ -1,6 +1,6 @@
 use super::{
     BrowSpot, CLEARANCE, FacialHair, KIND_FINE, KIND_STRAY, KIND_TERMINAL, Skin, Walker, draws,
-    walker::{resample, smooth},
+    modelled, walker::resample,
 };
 use crate::appearance::BrowStyle;
 use crate::math::{Vec3, add, cross, dot, length, lerp, orthogonal, scale, smoothstep};
@@ -85,31 +85,24 @@ static GROOMS: [Groom; 8] = [
 ];
 
 pub(super) fn groom(style: &BrowStyle) -> Groom {
-    let mut groom = GROOMS[style.index];
-    if style.varied {
-        // More, finer and less regular hairs over a soft shade.
-        groom.fill = 1.0;
-        groom.width *= 0.68;
-        groom.edge_jitter += 0.5;
-        groom.fine += 0.14;
-        groom.underlay = 0.36;
-        groom.tail_length *= 0.88;
-    }
-    groom
+    GROOMS[style.index]
 }
 
 /// Root tint of the skin under the eyebrows.
 pub(crate) fn underlay(style: &BrowStyle) -> f64 {
-    groom(style).underlay
+    if style.varied {
+        0.42
+    } else {
+        groom(style).underlay
+    }
 }
 
 /// Center line (mm), half-thickness (mm) and slope of the brow at `t`.
 fn shape(style: &BrowStyle, t: f64) -> (f64, f64, f64) {
     let span = style.peak.max(1.0 - style.peak);
     let u = (t - style.peak) / span;
-    let side = if u < 0.0 { style.inner } else { 1.0 };
-    let drop = side * if style.angular { u.abs() } else { u * u };
-    let slope = side * if style.angular { u.signum() } else { 2.0 * u };
+    let drop = if style.angular { u.abs() } else { u * u };
+    let slope = if style.angular { u.signum() } else { 2.0 * u };
     (
         style.arch * (1.0 - drop) - 0.6 + style.offset,
         style.thickness
@@ -123,6 +116,9 @@ fn shape(style: &BrowStyle, t: f64) -> (f64, f64, f64) {
 impl Groom {
     /// Hair density, 0..1.
     pub fn density_at(&self, style: &BrowStyle, spot: &BrowSpot) -> f64 {
+        if style.varied {
+            return modelled::density_at(style, spot);
+        }
         const CORE: f64 = 0.82;
         let BrowSpot { t, d, noise } = *spot;
         if t < -0.2 || t > style.length + 0.05 {
@@ -143,7 +139,7 @@ impl Groom {
 }
 
 /// Directions along and up the brow on one triangle.
-struct Axes {
+pub(super) struct Axes {
     along: Vec3,
     up: Vec3,
     /// Slope factor from brow coordinates to the surface.
@@ -153,7 +149,7 @@ struct Axes {
 }
 
 impl Axes {
-    fn at(walker: &Walker, brow_t: &[f32], brow_d: &[f32]) -> Option<Self> {
+    pub fn at(walker: &Walker, brow_t: &[f32], brow_d: &[f32]) -> Option<Self> {
         let along = walker.gradient(brow_t);
         let t_scale = length(along);
         if t_scale <= 1e-6 {
@@ -177,7 +173,7 @@ impl Axes {
         })
     }
 
-    fn direction(&self, along: f64, up: f64) -> Vec3 {
+    pub fn direction(&self, along: f64, up: f64) -> Vec3 {
         add(scale(self.along, along), scale(self.up, up))
     }
 
@@ -204,6 +200,9 @@ fn ends(style: &BrowStyle, t: f64, head_end: f64) -> (f64, f64) {
 
 impl FacialHair {
     pub fn brows(&self, style: &BrowStyle, skin: &Skin) -> StrandMesh {
+        if style.varied {
+            return self.modelled_brows(style, skin);
+        }
         let groom = groom(style);
         // The same follicles whatever the style.
         let salt = hash_seed("brows");
@@ -237,8 +236,7 @@ impl FacialHair {
                     + 0.4 * smoothstep(0.7, 1.2, edge)
                     + 0.2 * (1.0 - smoothstep(0.02, 0.14, t));
             let stray = !fine && stray_draw < 0.02;
-            let spread = if style.varied { 9.0 } else { ANGLE_JITTER };
-            let jitter = ((angle - 0.5) * 2.0 * spread + (noise - 0.5) * 10.0).to_radians()
+            let jitter = ((angle - 0.5) * 2.0 * ANGLE_JITTER + (noise - 0.5) * 10.0).to_radians()
                 * if stray { 3.5 } else { 1.0 };
             let (head, tail) = ends(style, t, 0.2);
             let length_mm = lerp(
@@ -290,9 +288,6 @@ impl FacialHair {
                 points.push(add(root, scale(normal, CLEARANCE * 2.0)));
             }
             resample(&mut points, SEGMENTS + 1);
-            if style.varied {
-                smooth(&mut points);
-            }
             let (kind, width_scale) = match (fine, stray) {
                 (true, _) => (KIND_FINE, 0.6),
                 (_, true) => (KIND_STRAY, 0.8),
