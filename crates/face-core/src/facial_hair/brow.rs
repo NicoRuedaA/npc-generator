@@ -89,7 +89,7 @@ pub(super) fn groom(style: &BrowStyle) -> Groom {
     if style.varied {
         // More, finer and less regular hairs over a soft shade.
         groom.fill = 1.0;
-        groom.width *= 0.56;
+        groom.width *= 0.68;
         groom.edge_jitter += 0.5;
         groom.fine += 0.14;
         groom.underlay = 0.36;
@@ -107,8 +107,9 @@ pub(crate) fn underlay(style: &BrowStyle) -> f64 {
 fn shape(style: &BrowStyle, t: f64) -> (f64, f64, f64) {
     let span = style.peak.max(1.0 - style.peak);
     let u = (t - style.peak) / span;
-    let drop = if style.angular { u.abs() } else { u * u };
-    let slope = if style.angular { u.signum() } else { 2.0 * u };
+    let side = if u < 0.0 { style.inner } else { 1.0 };
+    let drop = side * if style.angular { u.abs() } else { u * u };
+    let slope = side * if style.angular { u.signum() } else { 2.0 * u };
     (
         style.arch * (1.0 - drop) - 0.6 + style.offset,
         style.thickness

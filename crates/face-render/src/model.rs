@@ -383,12 +383,22 @@ impl Loader<'_> {
             )
             .set(
                 "uSkinDetail2",
-                &detail.map_or([0.0; 4], |d| [d.age_spots, d.dark_circles, 1.0, 0.0]),
+                &detail.map_or([0.0; 4], |d| {
+                    let closed = !face.expression.opens_mouth();
+                    [d.age_spots, d.dark_circles, 1.0, flag(closed)]
+                }),
             )
             .set(
                 "uLidCrease",
                 &detail.map_or([0.0; 4], |d| {
                     [d.lid.height * 0.001, d.lid.depth, d.lid.inner, d.lid.hood]
+                }),
+            )
+            .set(
+                "uFrame",
+                &face.glasses.as_ref().map_or([0.0; 4], |glasses| {
+                    let [r, g, b] = glasses.color;
+                    [r, g, b, glasses.metal]
                 }),
             )
             .set(

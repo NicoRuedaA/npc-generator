@@ -119,7 +119,10 @@ impl<'a> Stage<'a> {
         if let Some(envelope) = face.envelope.as_ref().filter(|_| casters.envelope) {
             head(envelope, &self.parts.envelope, uniforms);
         }
-        for mesh in [Some(&face.bust), face.bun.as_ref(), face.frames.as_ref()]
+        // Thin frames would draw hard lines over the cheeks; the soft
+        // occlusion under them is enough.
+        let frames = face.frames.as_ref().filter(|_| !face.varied);
+        for mesh in [Some(&face.bust), face.bun.as_ref(), frames]
             .into_iter()
             .flatten()
         {

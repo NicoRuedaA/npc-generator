@@ -231,16 +231,82 @@ fn tube(points: &[Vec3], radius: f64, closed: bool, sides: usize, reference: Vec
 pub struct Glasses {
     pub frames: Mesh,
     pub lenses: Mesh,
+    /// Linear color of the frame.
+    pub color: Vec3,
+    /// 1 for metal, 0 for plastic.
+    pub metal: f64,
 }
 
+/// A model of glasses.
+struct Design {
+    /// Size compared with the first one.
+    width: f64,
+    /// Height for its width.
+    height: f64,
+    /// 2 is an ellipse; more is squarer.
+    corners: [f64; 2],
+    /// Thickness of the rims (m).
+    rim: f64,
+    color: Vec3,
+    metal: f64,
+}
+
+/// The first one is that of the original project.
+static DESIGNS: [Design; 5] = [
+    Design {
+        width: 1.0,
+        height: 0.66,
+        corners: [3.2, 2.6],
+        rim: 0.0013,
+        color: [0.018, 0.016, 0.015],
+        metal: 0.0,
+    },
+    // Round, thin metal
+    Design {
+        width: 0.9,
+        height: 0.92,
+        corners: [2.0, 2.0],
+        rim: 0.0011,
+        color: [0.42, 0.27, 0.12],
+        metal: 1.0,
+    },
+    // Thick black plastic
+    Design {
+        width: 1.04,
+        height: 0.74,
+        corners: [4.5, 3.4],
+        rim: 0.0021,
+        color: [0.014, 0.013, 0.013],
+        metal: 0.0,
+    },
+    // Tortoiseshell
+    Design {
+        width: 0.98,
+        height: 0.82,
+        corners: [2.7, 2.4],
+        rim: 0.0018,
+        color: [0.075, 0.03, 0.012],
+        metal: 0.0,
+    },
+    // Low steel frame
+    Design {
+        width: 1.0,
+        height: 0.56,
+        corners: [5.0, 4.0],
+        rim: 0.0011,
+        color: [0.3, 0.31, 0.33],
+        metal: 1.0,
+    },
+];
+
 impl Glasses {
-    /// `clear_brow` keeps the rims in front of strong brows; classic faces
-    /// keep the place that the original gives them.
+    /// Classic faces keep the glasses that the original gives them; others
+    /// (`varied`, a random number) have their own, in front of strong brows.
     pub(crate) fn fit(
         model: &Model,
         positions: &[Vec3],
         landmarks: &[Vec3],
-        clear_brow: bool,
+        varied: Option<u32>,
     ) -> Self {
         const UP: Vec3 = [0.0, 1.0, 0.0];
         const OUTLINE: usize = 40;
@@ -253,7 +319,8 @@ impl Glasses {
         let (tilt_sin, tilt_cos) = 0.14f64.sin_cos();
         let plane = [0.0, tilt_sin, tilt_cos];
         let mut brow_front = landmarks[19][2].max(landmarks[24][2]);
-        if clear_brow {
+        let design = &DESIGNS[varied.map_or(0, |random| random as usize % DESIGNS.len())];
+        if varied.is_some() {
             let eye_width = (landmarks[45][0] - landmarks[42][0]).abs();
             let rim_top = (landmarks[37][1] + landmarks[44][1]) * 0.5 + eye_width * 0.6;
             brow_front = positions
@@ -267,8 +334,8 @@ impl Glasses {
                 add(sum, scale(landmarks[index], 1.0 / 6.0))
             });
             let width = (landmarks[outer][0] - landmarks[inner][0]).abs();
-            let half_width = width * 0.98 + 0.002;
-            let half_height = half_width * 0.66;
+            let half_width = (width * 0.98 + 0.002) * design.width;
+            let half_height = half_width * design.height;
             let center = [
                 eye[0] + side * 0.0025,
                 eye[1] + 0.0015,
@@ -277,15 +344,15 @@ impl Glasses {
             let outline: Vec<Vec3> = (0..OUTLINE)
                 .map(|index| {
                     let (s, c) = (index as f64 / OUTLINE as f64 * TAU).sin_cos();
-                    let x = half_width * c.signum() * c.abs().powf(2.0 / 3.2);
+                    let x = half_width * c.signum() * c.abs().powf(2.0 / design.corners[0]);
                     let y = half_height
                         * s.signum()
-                        * s.abs().powf(2.0 / 2.6)
+                        * s.abs().powf(2.0 / design.corners[1])
                         * if s < 0.0 { 0.92 } else { 1.0 };
                     add(center, [x, y * tilt_cos, -y * tilt_sin])
                 })
                 .collect();
-            frames.append(tube(&outline, 0.0013, true, 7, plane));
+            frames.append(tube(&outline, design.rim, true, 7, plane));
             let mut lens = Mesh::default();
             lens.push(center, plane, [0.5, 0.5]);
             for (index, &point) in outline.iter().enumerate() {
@@ -322,7 +389,7 @@ impl Glasses {
                 ]
             })
             .collect();
-        frames.append(tube(&bridge, 0.0012, false, 6, UP));
+        frames.append(tube(&bridge, design.rim - 0.0001, false, 6, UP));
         for rim in &rims {
             let (ear, contour) = if rim.side < 0.0 {
                 ("rightEarTop", 0)
@@ -347,9 +414,14 @@ impl Glasses {
                     hinge[2] + (end[2] - hinge[2]) * t,
                 ]
             }));
-            frames.append(tube(&path, 0.0011, false, 6, UP));
+            frames.append(tube(&path, design.rim - 0.0002, false, 6, UP));
         }
-        Self { frames, lenses }
+        Self {
+            frames,
+            lenses,
+            color: design.color,
+            metal: design.metal,
+        }
     }
 }
 

@@ -423,6 +423,8 @@ impl Renderer {
         setup.set_lights(
             &mut common,
             if face.varied { &around.diffuse } else { drawn },
+            // Less of a white line along the jaw.
+            if face.varied { 0.6 } else { 1.0 },
         );
         setup.set_environment(&mut common);
 

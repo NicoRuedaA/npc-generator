@@ -11,7 +11,7 @@ use crate::math::{Vec3, dot, length, normalize_or, scale, sub, wide};
 use crate::mesh::{Detail, Mesh, StrandMesh};
 use crate::model::{Model, smooth_normals};
 use crate::outfit::{BUST_SEGMENTS, Bun, Bust, Glasses};
-use crate::{Expression, Gaze, Profile};
+use crate::{Expression, Gaze, Profile, hash_seed};
 
 /// Neighbors averaged per vertex when smoothing ambient occlusion.
 pub const NEIGHBORS: usize = 8;
@@ -381,7 +381,9 @@ impl FaceGenerator {
                     &self.model,
                     &points,
                     &landmarks,
-                    profile.variation().is_some(),
+                    profile
+                        .variation()
+                        .map(|_| hash_seed(&format!("{}:glasses", profile.seed()))),
                 )
             }),
             eyes: Eyes::fit(

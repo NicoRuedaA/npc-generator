@@ -54,7 +54,24 @@ impl Expression {
     }
 
     /// Movements of the head model and their strength.
-    pub(crate) fn presets(self) -> &'static [(&'static str, f64)] {
+    pub(crate) fn presets(self, varied: bool) -> &'static [(&'static str, f64)] {
+        if !varied {
+            return self.classic_presets();
+        }
+        match self {
+            Self::Neutral => &[],
+            Self::Alert => &[("surprise", 0.6)],
+            Self::Soft => &[("happy", 0.42)],
+            Self::Focused => &[("squint", 0.8), ("snarl", 0.06)],
+            Self::Smile => &[("smile", 0.56), ("happy", 0.3), ("squint", 0.2)],
+            Self::Angry => &[("snarl", 0.42), ("squint", 0.65), ("surprise", -0.3)],
+            Self::Sad => &[("cornersDown", 1.6), ("squint", 0.08)],
+            Self::Tired => &[("surprise", -0.55), ("cornersDown", 0.45)],
+        }
+    }
+
+    /// Those of the original project, and of the later expressions.
+    fn classic_presets(self) -> &'static [(&'static str, f64)] {
         match self {
             Self::Neutral => &[],
             Self::Alert => &[("surprise", 0.35)],
@@ -70,10 +87,11 @@ impl Expression {
     /// Rise of the inner and outer half of the brows (mm).
     pub(crate) fn brows(self) -> [f64; 2] {
         match self {
-            Self::Angry => [-3.4, 0.8],
-            Self::Sad => [5.5, -2.8],
-            Self::Tired => [-0.6, -2.0],
-            Self::Focused => [-1.2, 0.0],
+            Self::Alert => [2.6, 3.2],
+            Self::Angry => [-5.0, 1.4],
+            Self::Sad => [6.5, -3.4],
+            Self::Tired => [0.4, -2.8],
+            Self::Focused => [-3.2, -0.6],
             _ => [0.0, 0.0],
         }
     }
@@ -82,12 +100,22 @@ impl Expression {
     pub(crate) fn lids(self) -> f64 {
         match self {
             Self::Tired => 2.3,
+            Self::Sad => 0.9,
+            _ => 0.0,
+        }
+    }
+
+    /// How far the cheeks rise, compared with a smile.
+    pub(crate) fn cheeks(self) -> f64 {
+        match self {
+            Self::Smile => 1.0,
+            Self::Soft => 0.45,
             _ => 0.0,
         }
     }
 
     /// Whether the lips part.
-    pub(crate) fn opens_mouth(self) -> bool {
+    pub fn opens_mouth(self) -> bool {
         matches!(self, Self::Alert | Self::Smile)
     }
 }

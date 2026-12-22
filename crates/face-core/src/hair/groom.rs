@@ -126,8 +126,8 @@ impl Groom {
             // Nobody's hair starts at a line.
             // Hair combed along it, away from a parting, must not cross the forehead.
             groom.hairline_softness *= match groom.part {
-                Parting::None => 3.0,
-                _ => 1.5,
+                Parting::None => 3.8,
+                _ => 1.8,
             };
             groom.baby += 0.32;
             let longest = groom.length.iter().copied().fold(0.0, f64::max);

@@ -240,7 +240,15 @@ pub(crate) fn drop_lids(drop: f64, landmarks: &[Vec3], template: &[Vec3], positi
 }
 
 /// A smile that reaches the eyes: the cheeks bunch up under them.
-pub(crate) fn raise_cheeks(landmarks: &[Vec3], template: &[Vec3], positions: &mut [Vec3]) {
+pub(crate) fn raise_cheeks(
+    amount: f64,
+    landmarks: &[Vec3],
+    template: &[Vec3],
+    positions: &mut [Vec3],
+) {
+    if amount == 0.0 {
+        return;
+    }
     let sides = [true, false].map(|left| Side::new(landmarks, left));
     for (position, &point) in positions.iter_mut().zip(template) {
         for side in &sides {
@@ -252,7 +260,7 @@ pub(crate) fn raise_cheeks(landmarks: &[Vec3], template: &[Vec3], positions: &mu
             let fold = side.place(fold, [4.0, 0.0, 0.0]);
             let fold = bump(point, fold, millimeters([4.5, 13.0, 16.0]));
             let push = add(scale([0.8, 2.4, 3.0], apple), scale([0.0, 0.0, -1.1], fold));
-            *position = add(*position, millimeters(side.push(push)));
+            *position = add(*position, millimeters(side.push(scale(push, amount))));
         }
     }
 }
@@ -307,7 +315,17 @@ pub(crate) fn reshape(
         Presentation::Feminine => -1.0,
         Presentation::Neutral => 0.0,
     };
-    let neck_width = 1.0 + 0.055 * sex + 0.05 * full.max(0.0);
+    let mut neck_width = 1.0 + 0.055 * sex + 0.05 * full.max(0.0);
+    if profile.broad {
+        // Half the width of the neck, compared with the average one.
+        let half = |points: &[Vec3]| {
+            let band = template.iter().zip(points);
+            band.filter(|(point, _)| (0.15..0.17).contains(&point[1]))
+                .fold(0.0, |most, (_, moved)| moved[0].abs().max(most))
+        };
+        let own = half(positions) / half(template).max(1e-6);
+        neck_width *= (0.95 / own.max(0.5)).max(1.0);
+    }
     let neck_z = landmarks[0][2] - 0.004;
     let uneven = Asymmetry::of(profile.seed(), variation.amount(Trait::Asymmetry));
 

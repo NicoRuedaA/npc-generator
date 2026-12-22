@@ -217,6 +217,8 @@ pub(crate) struct BrowStyle {
     pub density: f64,
     pub offset: f64,
     pub angular: bool,
+    /// Drop of the inner end compared with the outer one.
+    pub inner: f64,
     /// Groomed like a real brow, not as in the original project.
     pub varied: bool,
 }
@@ -244,6 +246,7 @@ impl BrowStyle {
             density,
             offset,
             angular,
+            inner: 1.0,
             varied: false,
         }
     }
@@ -265,6 +268,8 @@ impl BrowStyle {
         self.density = (self.density * (0.95 + around(0.25))).min(1.0);
         self.offset = self.offset * 0.7 + around(1.2);
         self.angular = false;
+        // From flat over the nose to an even arch.
+        self.inner = 0.3 + around(0.45);
     }
 }
 
@@ -380,7 +385,7 @@ impl Appearance {
             beard: pigment(0.86, 30.0, 32.0, 0.8),
             brow: match variation {
                 Some(_) => Pigment {
-                    base: brow_color(profile, hair, skin).map(|channel| channel * 0.92),
+                    base: brow_color(profile, hair, skin).map(|channel| channel * 0.7),
                     ..pigment(1.0, 46.0, 30.0, 0.5)
                 },
                 None => pigment(0.68, 46.0, 30.0, 0.5),

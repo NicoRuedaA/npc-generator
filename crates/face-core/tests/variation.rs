@@ -135,11 +135,20 @@ fn neutral_traits_leave_the_classic_shape_and_colors() {
     let generator = FaceGenerator::new();
     let classic = Profile::classic(11, 24, Presentation::Neutral);
     let neutral = classic.with_trait(Trait::Moles, 0);
-    // New faces close their lips, except in expressions that part them.
+    // New faces have stronger expressions, and close their lips without one.
     let [a, b] = [classic, neutral].map(|profile| {
-        generator.generate_with(&profile, Expression::Alert, Gaze::Ahead, Detail::Reduced)
+        generator.generate_with(&profile, Expression::Neutral, Gaze::Ahead, Detail::Reduced)
     });
-    assert_eq!(a.positions, b.positions);
+    let mouth = a.landmarks[62];
+    let mut compared = 0;
+    for (a, b) in a.positions.iter().zip(&b.positions) {
+        let [x, y, _] = [0, 1, 2].map(|axis| (f64::from(a[axis]) - mouth[axis]).abs());
+        if x > 0.04 || y > 0.03 {
+            assert_eq!(a, b);
+            compared += 1;
+        }
+    }
+    assert!(compared * 2 > a.positions.len());
     // Fair skin is rosier in new faces.
     for (a, b, tolerance) in [
         (a.appearance.skin, b.appearance.skin, 0.05),

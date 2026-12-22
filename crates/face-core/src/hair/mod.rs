@@ -75,7 +75,9 @@ impl HairStyle {
         let volume = self.thickness + self.top * smoothstep(18.0, 60.0, above);
         let sides = 1.0 - smoothstep(0.15, 0.85, front);
         let fade = 1.0 - self.fade * sides * (1.0 - smoothstep(8.0, 38.0, above));
-        volume * fade * smoothstep(0.0, 6.0, above)
+        // Real hair lies flat where it starts.
+        let ramp = if self.varied { 15.0 } else { 6.0 };
+        volume * fade * smoothstep(0.0, ramp, above)
     }
 
     /// Distance (mm) from the skin to the solid envelope that stands in for

@@ -306,10 +306,11 @@ vec3 skinDiffuse(float nlGeometric, float nlDetail, float curvature) {
   return falloff * falloff;
 }
 // Scattered light bleeds red into the key-light penumbra.
-vec3 skinShadow(float visibility) {
+vec3 skinShadow(float visibility, float hair) {
   if (uSkinDetail2.z > 0.5) {
     // Red travels furthest: its shadow starts later and ends softer.
-    vec3 reach = vec3(0.52, 0.82, 0.95);
+    // Not between the roots of the hair, where many small ones add up.
+    vec3 reach = mix(vec3(0.52, 0.82, 0.95), vec3(0.8, 0.86, 0.9), hair);
     return pow(vec3(clamp(visibility, 0.0, 1.0)), reach);
   }
   return clamp(vec3(visibility) + vec3(0.62, 0.16, 0.04) * visibility * (1.0 - visibility), 0.0, 1.0);
@@ -598,6 +599,7 @@ void main() {
   float cavity = 0.0;
   float specularWeight = 1.0;
   float aoFloor = 0.0;
+  float lipInside = 0.0; // where closed lips meet
   float upperLid = 0.0;
   vec4 regions = vec4(0.0);
   if (uComponent == 13) {
@@ -792,6 +794,14 @@ void main() {
       albedo = mix(albedo, vec3(0.36, 0.105, 0.095), vA.y);
       aoFloor = max(aoFloor, 0.4 * vA.y);
       specularWeight *= 1.0 - vA.y;
+      if (uSkinDetail2.w > 0.5) {
+        // Closed lips meet in a soft dark line, whatever lies behind it.
+        float inside = max(smoothstep(0.05, 0.5, vA.y), seam);
+        lipInside = inside;
+        albedo = mix(albedo, uLip * vec3(0.32, 0.22, 0.23), inside);
+        aoFloor = max(aoFloor, 0.6 * inside);
+        specularWeight *= 1.0 - inside;
+      }
       float nostril = nostrilMask();
       albedo = mix(albedo, albedo * vec3(0.16, 0.08, 0.07), nostril);
       occlusion *= 1.0 - 0.6 * nostril;
@@ -1019,9 +1029,18 @@ void main() {
     color = vec4(max(premultiplied, vec3(0.0)), a);
     return;
   } else if (uComponent == 7) {
-    albedo = vec3(0.018, 0.016, 0.015);
+    albedo = uFrame.rgb;
     roughness = 0.28;
     f0 = 0.05;
+    if (uSkinDetail2.z > 0.5) {
+      // Highlights thinner than a pixel would break the frame into dashes.
+      float small = smoothstep(0.0004, 0.0016, max(length(dFdx(vObject)), length(dFdy(vObject))));
+      roughness = mix(mix(0.3, 0.36, uFrame.w), 0.8, small);
+      f0 = mix(0.05, 0.3, uFrame.w) * (1.0 - 0.6 * small);
+      // Darker spots in the brown ones.
+      float spots = smoothstep(0.45, 0.7, noise3(vObject * 230.0)) * (1.0 - uFrame.w);
+      albedo *= mix(1.0, 0.25, spots * step(0.03, uFrame.r));
+    }
     wrap = 0.1;
   } else if (uComponent == 6) {
     float collarBand = 1.0 - smoothstep(0.105, 0.125, vUv.y);
@@ -1030,7 +1049,7 @@ void main() {
     albedo *= mix(1.0, rib, collarBand);
     if (uSkinDetail2.z > 0.5) {
       // Folds: soft creases that fall from the shoulders and the collar.
-      vec3 cloth = vec3(vObject.x * 9.0, vObject.y * 7.0 + sqrt(vObject.x * vObject.x + 0.0016) * 13.0, vObject.z * 9.0) + uSkinMottleOffset;
+      vec3 cloth = vec3(vObject.x * 8.0, vObject.y * 6.0 + sqrt(vObject.x * vObject.x + 0.0016) * 12.0, vObject.z * 8.0) + uSkinMottleOffset;
       cloth += 0.7 * noise3(cloth * 0.8 + 3.0);
       float loose = smoothstep(0.13, 0.4, vUv.y);
       // Broad drapes, and a few sharper creases on them.
@@ -1043,9 +1062,9 @@ void main() {
       float sleeve = abs(abs(vObject.x) - 0.155 - 0.10 * (uCollarPlane.x - 0.05 - vObject.y));
       float line = min(vUv.y < 0.7 ? top : 1.0, sleeve);
       float width = max(0.0007, fwidth(line));
-      float seam = (1.0 - smoothstep(width * 0.6, width * 1.6, line)) * min(1.0, 0.0011 / width) * loose;
-      float pucker = exp(-line / 0.006) * (noise3(vObject * 210.0) - 0.5) * loose;
-      float height = ((drape - 0.5) * 0.036 - crease * drape * 0.0035) * loose - seam * 0.0006 + pucker * 0.0012;
+      float seam = (1.0 - smoothstep(width * 0.6, width * 1.6, line)) * (1.0 - smoothstep(0.0009, 0.0015, width)) * loose;
+      float pucker = exp(-line / 0.006) * (noise3(vObject * 210.0) - 0.5) * (1.0 - smoothstep(0.0009, 0.0015, width)) * loose;
+      float height = ((drape - 0.5) * 0.062 - crease * drape * 0.007) * loose - seam * 0.0006 + pucker * 0.0012;
       albedo *= 1.0 - 0.35 * seam;
       vec3 px = dFdx(vViewPosition), py = dFdy(vViewPosition);
       vec3 rx = cross(py, normal), ry = cross(normal, px);
@@ -1062,8 +1081,16 @@ void main() {
     wrap = 0.3;
   }
   bool skin = uComponent == 0;
+  if (lipInside > 0.0) {
+    // The skin rolls in there; its own normals, creases and shade would draw
+    // the triangles of the mesh along the line.
+    vec3 outwards = normalize(mat3(uView) * vec3(vTemplate.x * 12.0, 0.0, 1.0));
+    normal = safeNormalize(mix(normal, outwards, lipInside), normal);
+    geometricNormal = safeNormalize(mix(geometricNormal, outwards, lipInside), geometricNormal);
+    cavity *= 1.0 - lipInside;
+  }
   float nv = max(dot(normal, viewDirection), 1e-3);
-  float bakedOcclusion = max(clamp(vSurface.z, 0.0, 1.0), aoFloor);
+  float bakedOcclusion = mix(max(clamp(vSurface.z, 0.0, 1.0), aoFloor), 0.6, lipInside);
   // Baked AO carries hair/ears/jaw/collar occlusion; the cavity adds creases
   // finer than the bake and a little micro-shadowing of direct light.
   float ambientVisibility = bakedOcclusion * (1.0 - cavity * 0.56);
@@ -1086,12 +1113,13 @@ void main() {
   // kernel there; the analytic lid occlusion covers that band.
   if (uComponent == 1) shadow = mix(rawShadow, shadow, smoothstep(0.0002, 0.0007, lidDistance(nearestEye(vObject), vObject).x));
   if (skin) shadow = mix(shadow, rawShadow, clamp(vEyeMask.y, 0.0, 1.0));
+  shadow = mix(shadow, 0.5, lipInside);
   // The rim light has its own shadow map; baked visibility softens crevices.
   float rimVisibility = rimShadow(worldNormal, dot(geometricNormal, uRimDirection), skin ? 0.3 : wrap) * mix(1.0, bakedOcclusion, 0.5);
   vec3 diffuseLight;
   if (skin) {
     float curvature = vSurface.y * mix(SCATTER_SCALE, 5.5, uSkinDetail2.z) + 0.05 * uSkinDetail2.z;
-    diffuseLight = uKeyColor * skinDiffuse(nlKeyGeometric, nlKey, curvature) * skinShadow(shadow) * microShadow
+    diffuseLight = uKeyColor * skinDiffuse(nlKeyGeometric, nlKey, curvature) * skinShadow(shadow, uHairStyle2.w * smoothstep(-16.0, 0.0, vC.x)) * microShadow
       + uRimColor * skinDiffuse(dot(geometricNormal, uRimDirection), dot(normal, uRimDirection), curvature) * rimVisibility;
     // Thin ears transmit the rim light from behind as a red glow.
     diffuseLight += uRimColor * vec3(1.0, 0.3, 0.16) * (mix(0.35, 0.2, uSkinDetail2.z) * vB.z * clamp(-dot(geometricNormal, uRimDirection) + 0.2, 0.0, 1.0)) * bakedOcclusion;

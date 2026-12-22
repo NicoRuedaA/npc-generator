@@ -200,13 +200,14 @@ impl Setup {
         self.rim.normalize()
     }
 
-    /// Set the direct lights and the diffuse surroundings.
-    pub fn set_lights(&self, uniforms: &mut Uniforms, diffuse: &[f64; 27]) {
+    /// Set the direct lights, the one behind at a fraction `rim` of its
+    /// strength, and the diffuse surroundings.
+    pub fn set_lights(&self, uniforms: &mut Uniforms, diffuse: &[f64; 27], rim: f64) {
         uniforms
             .set("uKeyDirection", &self.key_direction().to_array())
             .set("uKeyColor", &self.key_color)
             .set("uRimDirection", &self.rim_direction().to_array())
-            .set("uRimColor", &self.rim_color)
+            .set("uRimColor", &self.rim_color.map(|channel| channel * rim))
             .set("uShDiffuse", diffuse);
     }
 
@@ -299,7 +300,10 @@ pub fn place_harmonics(place: &Place, drawn: &[f64; 27]) -> ([f64; 27], f64) {
     });
     let level = |light: &[f64; 27]| 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
     let scale = level(drawn) / level(&real);
-    (real.map(|value| value * scale), scale)
+    // Photographers fill the shadows in: part of the drawn light, which
+    // reaches the side away from the key, stays.
+    let light = std::array::from_fn(|k| 0.55 * scale * real[k] + 0.7 * drawn[k]);
+    (light, scale)
 }
 
 /// Matrix of a parallel light that covers the whole volume.

@@ -22,6 +22,8 @@ const HEAD: &[u8] = include_bytes!("../data/gnm-official-head-render.glb");
 const TARGET_TAU: f64 = 0.3;
 const TARGET_LIMIT: f64 = 2.0;
 const PRIOR_LIMIT: f64 = 3.0;
+/// Largest z-score of a measured feature in `SF4` faces.
+const MEASURE_LIMIT: f64 = 1.9;
 
 type Targets = &'static [(&'static str, f64)];
 
@@ -512,6 +514,23 @@ impl Model {
                 *coefficient += weight * gradient;
             }
         }
+        if profile.broad {
+            // Chance and labels may add up to measures that hardly anyone has.
+            for _ in 0..4 {
+                for (row, weight) in feature_weights.iter_mut().enumerate() {
+                    let gradient = self.gradient(row);
+                    let measure = product(gradient, &coefficients);
+                    let excess = measure - measure.clamp(-MEASURE_LIMIT, MEASURE_LIMIT);
+                    if excess != 0.0 {
+                        let step = excess / product(gradient, gradient);
+                        *weight -= step;
+                        for (coefficient, slope) in coefficients.iter_mut().zip(gradient) {
+                            *coefficient -= step * slope;
+                        }
+                    }
+                }
+            }
+        }
         Identity {
             coefficients,
             feature_weights,
@@ -623,7 +642,7 @@ impl Model {
                 }
             }
         }
-        for &(preset, weight) in expression.presets() {
+        for &(preset, weight) in expression.presets(profile.variation().is_some()) {
             self.add_vector(&mut positions, self.presets[preset], weight);
         }
         if profile.variation().is_some() {
@@ -632,11 +651,13 @@ impl Model {
             crate::aging::reshape(profile, &template, &landmarks, &mut positions);
             crate::aging::move_brows(expression.brows(), &landmarks, &template, &mut positions);
             crate::aging::drop_lids(expression.lids(), &landmarks, &template, &mut positions);
+            crate::aging::raise_cheeks(expression.cheeks(), &landmarks, &template, &mut positions);
             if expression == Expression::Smile {
-                crate::aging::raise_cheeks(&landmarks, &template, &mut positions);
                 self.hide_lower_teeth(&mut positions);
             }
-            if !expression.opens_mouth() {
+            if expression.opens_mouth() {
+                self.even_teeth(&template, &mut positions);
+            } else {
                 self.close_mouth(&template, &landmarks, &mut positions);
             }
         }
@@ -660,19 +681,74 @@ impl Model {
         }
     }
 
+    /// Let the upper teeth end on one gentle curve instead of in steps.
+    fn even_teeth(&self, template: &[Vec3], positions: &mut [Vec3]) {
+        // Outer edge (m) of every tooth, from the middle, and how much
+        // higher than the first one it ends.
+        const TEETH: [[f64; 2]; 6] = [
+            [0.0084, 0.0],
+            [0.0146, 0.000_5],
+            [0.0204, 0.000_3],
+            [0.0239, 0.001],
+            [0.0274, 0.001_5],
+            [0.0309, 0.002],
+        ];
+        let parts = self.head.parts.iter();
+        let upper: HashSet<usize> = parts
+            .filter(|part| part.name == "upper_teeth_and_gums")
+            .flat_map(|part| &part.indices)
+            .map(|&vertex| self.head.sources[vertex as usize] as usize)
+            .filter(|&vertex| self.field("teeth", vertex) > 0.5)
+            .collect();
+        let tooth = |[x, _, _]: Vec3| {
+            let index = TEETH.iter().position(|[edge, _]| x.abs() < *edge)?;
+            Some((index, usize::from(x > 0.0)))
+        };
+        let mut ends = [[[f64::MAX, f64::MIN]; 2]; TEETH.len()];
+        for &vertex in &upper {
+            if let Some((index, side)) = tooth(template[vertex]) {
+                let [low, high] = &mut ends[index][side];
+                *low = low.min(template[vertex][1]);
+                *high = high.max(template[vertex][1]);
+            }
+        }
+        let first = ends[0][0][0].min(ends[0][1][0]);
+        for &vertex in &upper {
+            let Some((index, side)) = tooth(template[vertex]) else {
+                continue;
+            };
+            let [low, high] = ends[index][side];
+            let missing = (low - first - TEETH[index][1]).clamp(-0.001_5, 0.002_5);
+            // The neck of the tooth stays in the gum.
+            let depth = (high - template[vertex][1]) / (high - low).max(1e-6);
+            positions[vertex][1] -= missing * depth.clamp(0.0, 1.0);
+        }
+    }
+
     /// Bring the lips together where the shape of the face leaves them apart.
     fn close_mouth(&self, template: &[Vec3], landmarks: &[Vec3], positions: &mut [Vec3]) {
         // Closed lips press on the teeth, which would show through them.
         for (vertex, position) in positions.iter_mut().enumerate() {
-            position[2] -= 0.0035 * self.field("teeth", vertex);
+            position[2] -= 0.0055 * self.field("teeth", vertex);
         }
         // Pairs of points on the inner edges of the lips, from side to side.
         const PAIRS: [[usize; 2]; 3] = [[61, 67], [62, 66], [63, 65]];
-        const REST: f64 = 0.000_45;
+        const REST: f64 = 0.000_1;
         let knots: [Vec3; 5] = [[48, 48], [61, 67], [62, 66], [63, 65], [54, 54]].map(|[a, b]| {
             let (a, b) = (landmarks[a], landmarks[b]);
             crate::math::lerp3(a, b, 0.5)
         });
+        // Nor may the inside of one lip come out through the other.
+        for (position, &[x, y, z]) in positions.iter_mut().zip(template) {
+            let Some(next) = knots.iter().position(|knot| x < knot[0]).filter(|&k| k > 0) else {
+                continue;
+            };
+            let (left, right) = (knots[next - 1], knots[next]);
+            let line = crate::math::lerp3(left, right, (x - left[0]) / (right[0] - left[0]));
+            let near = (1.0 - smoothstep(0.014, 0.022, x.abs()))
+                * (1.0 - smoothstep(0.003, 0.007, (y - line[1]).abs()));
+            position[2] -= 0.003 * near * smoothstep(0.001, 0.003, line[2] - z);
+        }
         // The lips move less than the push where it already fades.
         for _ in 0..4 {
             let lips = self.landmarks(positions);
@@ -697,6 +773,10 @@ impl Model {
                     0.65 * (1.0 - smoothstep(0.006, 0.026, -height))
                 };
                 position[1] += open * push * deep;
+                if height <= 0.0 {
+                    // The lower lip comes up in front of the inside of the upper one.
+                    position[2] += 0.45 * open.max(0.0) * push * deep;
+                }
             }
         }
     }

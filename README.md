@@ -28,13 +28,13 @@ The editor changes every trait, and the gallery offers new faces to start from:
 
 New faces have an `SF4` code. On top of the catalog (head, nose, hairstyle, ...) it stores 22 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length and untidiness of the hair, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
 
-`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face, which keeps its head shape. `SF4` faces use the 170 head shapes of the model instead of the first 32; saved `SF3` codes still load and keep their head shape, with the newer skin, eyes, hair, light and smile. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names.
+`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face, which keeps its head shape. `SF4` faces use the 170 head shapes of the model instead of the first 32; saved `SF3` codes still load and keep their head shape, with the newer skin, eyes, hair, glasses, light and expressions. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names.
 
-There are 16 hairstyles, and each player wears them with a different length, volume and hairline:
+There are 16 hairstyles, here on the same face. Each player wears them with a different length, volume and hairline:
 
 ![The 16 hairstyles](docs/hairstyles.jpg)
 
-Masculine, feminine and neutral new faces also differ in shape: jaw, chin, brows, nose, lips, neck and shoulders.
+Masculine, feminine and neutral new faces also differ in shape: jaw, chin, brows, nose, lips, neck and shoulders. Their glasses come in five models, chosen by the seed.
 
 The expression (`Expression::ALL`) and the direction of the eyes (`Gaze::ALL`) belong to the picture. Without a choice, each player has its usual ones:
 
