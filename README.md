@@ -1,6 +1,6 @@
 # bevy-face
 
-Player faces from short codes: a Bevy 0.20 plugin, an editor, and a command that makes portraits in bulk. Ported from the JavaScript `face-generator` project.
+Player faces, and whole players, from short codes: a Bevy 0.20 plugin, an editor, and a command that makes portraits in bulk. Ported from the JavaScript `face-generator` project.
 
 ![Portraits of 28 generated players](docs/faces.jpg)
 
@@ -28,7 +28,11 @@ The editor changes every trait, and the gallery offers new faces to start from:
 
 ## Whole bodies
 
-The same heads also come on a whole body, always dressed. The colors of the kit are those of the face code:
+The same heads also come on a whole body, always dressed. Seven random players, up close and head to toe:
+
+![Seven random players: face and whole body](docs/players.jpg)
+
+The colors of the kit are those of the face code:
 
 ![Twelve players in their kit](docs/bodies.jpg)
 
