@@ -127,9 +127,14 @@ impl<'a> Stage<'a> {
         // Thin frames would draw hard lines over the cheeks; the soft
         // occlusion under them is enough.
         let frames = face.frames.as_ref().filter(|_| !face.varied);
-        for mesh in [Some(&face.bust), face.bun.as_ref(), frames]
-            .into_iter()
-            .flatten()
+        for mesh in [
+            Some(&face.bust),
+            face.bun.as_ref(),
+            frames,
+            face.hat.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             draws.push(solid(&pipelines.mesh, mesh, uniforms));
         }

@@ -44,6 +44,9 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uSkinDetail2; // age spots, dark circles, detail on, unused
   vec4 uSkinAge; // picture for light and for dark skin, age (0 to 2), strength
   vec4 uFrame; // color of the glasses, metal
+  vec3 uFrameTips; // ends of metal temples
+  vec4 uHat; // color, layer of its cloth
+  float uHatRibbon; // brightness compared with the rest
   vec4 uLidCrease; // height (m), depth, inner height, hood
   vec4 uSkinMicroAge; // two layers of the finest relief, share of the second, gain
   vec4 uSkinScan; // side (1 or -1: mirrored), relief, tone, shine

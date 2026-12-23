@@ -179,6 +179,7 @@ pub struct OcclusionBlocks {
     pub bust: u32,
     pub bun: u32,
     pub frames: u32,
+    pub hat: u32,
     pub total: u32,
 }
 
@@ -265,6 +266,7 @@ pub(crate) struct FaceData {
     pub standing: Option<Standing>,
     pub bun: Option<Solid>,
     pub frames: Option<Solid>,
+    pub hat: Option<Solid>,
     pub lenses: Option<Solid>,
     pub lashes: Solid,
     pub tear_line: Solid,
@@ -368,7 +370,9 @@ impl Loader<'_> {
             };
         blocks.bun = blocks.bust + bust.vertex_count;
         blocks.frames = blocks.bun + bun.as_ref().map_or(0, |mesh| mesh.vertex_count);
-        blocks.total = blocks.frames + frames.as_ref().map_or(0, |mesh| mesh.vertex_count);
+        blocks.hat = blocks.frames + frames.as_ref().map_or(0, |mesh| mesh.vertex_count);
+        let hat = face.hat.as_ref().map(|hat| solid(&hat.mesh));
+        blocks.total = blocks.hat + hat.as_ref().map_or(0, |mesh| mesh.vertex_count);
 
         let strands = |mesh: &StrandMesh, pigment: &Pigment, style: StrandStyle| {
             (mesh.strand_count > 0).then(|| self.strands(mesh, pigment, style))
@@ -436,6 +440,7 @@ impl Loader<'_> {
             bust,
             bun,
             frames,
+            hat,
             blocks,
         }
     }
@@ -554,6 +559,24 @@ impl Loader<'_> {
                     let [r, g, b] = glasses.color;
                     [r, g, b, glasses.metal]
                 }),
+            )
+            .set(
+                "uFrameTips",
+                &face
+                    .glasses
+                    .as_ref()
+                    .map_or([0.0; 3], |glasses| glasses.tips),
+            )
+            .set(
+                "uHat",
+                &face.hat.as_ref().map_or([0.0; 4], |hat| {
+                    let [r, g, b] = hat.color;
+                    [r, g, b, hat.cloth as f64]
+                }),
+            )
+            .set(
+                "uHatRibbon",
+                &[face.hat.as_ref().map_or(1.0, |hat| hat.ribbon)],
             )
             .set(
                 "uSkinAge",

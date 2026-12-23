@@ -90,7 +90,11 @@ impl Renderer {
         if face.standing.is_none() {
             upper.push(bust);
         }
-        for (mesh, base) in [(&face.bun, blocks.bun), (&face.frames, blocks.frames)] {
+        for (mesh, base) in [
+            (&face.bun, blocks.bun),
+            (&face.frames, blocks.frames),
+            (&face.hat, blocks.hat),
+        ] {
             if let Some(solid) = mesh {
                 upper.push((&solid.vertices, None, solid.vertex_count, base));
             }

@@ -114,8 +114,18 @@ impl Profile {
     /// Add believable [`Trait`]s to a classic face, which keeps its head shape.
     /// Other faces stay the same.
     #[must_use]
-    pub fn enriched(mut self) -> Self {
-        self.variation.get_or_insert(Variation::random(&self));
+    pub fn enriched(self) -> Self {
+        match self.variation {
+            Some(_) => self,
+            None => self.varied(Variation::random(&self)),
+        }
+    }
+
+    /// Give a classic face its first traits.
+    fn varied(mut self, variation: Variation) -> Self {
+        self.variation = Some(variation);
+        // Old codes can have anything where the hat goes.
+        self.write(Feature::Headwear, 0);
         self
     }
 
@@ -127,9 +137,13 @@ impl Profile {
     /// Set a continuous trait. A classic face gets the neutral levels of the others.
     #[must_use]
     pub fn with_trait(mut self, item: Trait, level: u8) -> Self {
-        let variation = self.variation.unwrap_or(Variation::NEUTRAL);
-        self.variation = Some(variation.with(item, level));
-        self
+        match self.variation {
+            Some(variation) => {
+                self.variation = Some(variation.with(item, level));
+                self
+            }
+            None => self.varied(Variation::NEUTRAL.with(item, level)),
+        }
     }
 
     /// Size and build of the body.
@@ -183,10 +197,19 @@ impl Profile {
     }
 
     pub fn get(&self, feature: Feature) -> u32 {
+        if !self.has(feature) {
+            return 0;
+        }
         feature.read(match feature.spec().domain {
             Domain::Identity => self.identity,
             Domain::Appearance => self.appearance,
         })
+    }
+
+    /// Classic faces have no hats: the original does not use those bits and
+    /// keeps them in its codes.
+    fn has(&self, feature: Feature) -> bool {
+        self.variation.is_some() || feature != Feature::Headwear
     }
 
     /// Stable logical asset id of the selected value.
@@ -263,6 +286,9 @@ impl Profile {
     }
 
     fn write(&mut self, feature: Feature, value: u32) {
+        if !self.has(feature) {
+            return;
+        }
         let value = value.min(self.count(feature) - 1);
         let word = match feature.spec().domain {
             Domain::Identity => &mut self.identity,

@@ -2,6 +2,7 @@
 //!
 //! Ported from the JavaScript `face-generator` project (GPL-2.0-only).
 
+mod accessories;
 mod aging;
 mod appearance;
 mod code;
@@ -20,6 +21,7 @@ mod profile;
 mod random;
 mod variation;
 
+pub use accessories::Hat;
 pub use appearance::{Appearance, HairPattern, HairStyle, Pigment, SkinDetail, SkinRegions};
 pub use code::{CodeError, STYLE};
 pub use expression::{Expression, Gaze};

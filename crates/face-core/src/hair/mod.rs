@@ -19,6 +19,7 @@ use scalp::Root;
 pub(crate) use scalp::{Scalp, ScalpFields, spaced};
 use structures::BraidRow;
 
+use crate::accessories::Cover;
 use crate::appearance::{HairPattern, HairStyle};
 use crate::facial_hair::smooth;
 use crate::math::{
@@ -147,6 +148,7 @@ pub(crate) struct Head<'a> {
     pub normals: &'a [[f32; 3]],
     pub bust: &'a Bust,
     pub bun: Option<Bun>,
+    pub cover: Option<&'a Cover>,
     /// Height (m) of the highest eyebrow landmark.
     pub brow_top: f64,
 }
@@ -222,6 +224,7 @@ pub(crate) fn grow(
 
     let mut guides: Vec<Option<Guide>> = scalp.guides.iter().map(|_| None).collect();
     let mut strands = StrandBuilder::default();
+    strands.cover = head.cover;
     for (order, &slot) in accepted.iter().enumerate() {
         for (guide, _) in scalp.roots[slot].guides {
             guides[guide].get_or_insert_with(|| stylist.grow_guide(guide));
