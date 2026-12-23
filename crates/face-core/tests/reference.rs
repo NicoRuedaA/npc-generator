@@ -39,7 +39,11 @@ fn matches_the_javascript_original() {
                 let profile =
                     Profile::classic(hash_seed(seed), age.parse().unwrap(), presentation(who));
                 let join = |read: &dyn Fn(Feature) -> String| {
-                    let all: Vec<_> = Feature::ALL.iter().map(|&item| read(item)).collect();
+                    // The original has no hats.
+                    let known = Feature::ALL
+                        .iter()
+                        .filter(|&&item| item != Feature::Headwear);
+                    let all: Vec<_> = known.map(|&item| read(item)).collect();
                     all.join(",")
                 };
                 assert_eq!(

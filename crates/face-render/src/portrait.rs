@@ -35,6 +35,7 @@ mod material {
     pub const BUN: i32 = 9;
     pub const LASH: i32 = 13;
     pub const TEAR_LINE: i32 = 14;
+    pub const HAT: i32 = 15;
 }
 
 /// Occlusion comes from the vertex under the root of the lash.
@@ -572,6 +573,7 @@ impl Renderer {
             view_of(&self.skin_scan.irises),
             view_of(&self.skin_scan.micro),
             BindingResource::Sampler(&self.samplers.tiles),
+            view_of(&self.skin_scan.hats),
         ];
         let programs = &self.programs;
         let [mesh_bindings, hair_bindings, paper_bindings] =
@@ -798,6 +800,7 @@ impl Renderer {
             (Some(&face.bust), material::JERSEY, blocks.bust),
             (face.bun.as_ref(), material::BUN, blocks.bun),
             (face.frames.as_ref(), material::FRAME, blocks.frames),
+            (face.hat.as_ref(), material::HAT, blocks.hat),
         ] {
             if let Some(part) = part {
                 draws.push(solid(&pipelines.mesh, part, mesh(component, block as i32)));

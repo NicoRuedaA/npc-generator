@@ -634,6 +634,8 @@ void main() {
   vec3 albedo = uSkin;
   float roughness = 0.57;
   float f0 = 0.024;
+  float metal = 0.0;
+  vec3 metalColor = vec3(0.0);
   float wrap = 0.22;
   float occlusion = 1.0;
   float sheen = 0.0;
@@ -1109,8 +1111,12 @@ void main() {
     }
     vec3 reflected = environmentRadiance(mirror) * clamp(vSurface.z * 1.4, 0.0, 1.0) * lidVisibility * veil
       + (uKeyColor * keyBox * keyVisibility + uEnvLobeColors[0] * fillBox * clamp(vSurface.z * 1.4, 0.0, 1.0)) * mix(1.0, lidVisibility, 0.5);
-    vec3 premultiplied = reflected * fresnel * mix(1.0, 0.9, lens) * lidFade + vec3(0.01, 0.012, 0.016) * lens;
-    float a = clamp(fresnel * mix(1.0, 0.7, lens) * lidFade + 0.06 * lens, 0.0, 1.0);
+    // Real lenses are clear: no haze, and less shine thanks to their coating.
+    float haze = lens * (1.0 - uSkinDetail2.z);
+    float coating = mix(1.0, 0.45, lens * uSkinDetail2.z);
+    fresnel *= coating;
+    vec3 premultiplied = reflected * fresnel * mix(1.0, 0.9, lens) * lidFade + vec3(0.01, 0.012, 0.016) * haze;
+    float a = clamp(fresnel * mix(1.0, 0.7, lens) * lidFade + 0.06 * haze + 0.012 * (lens - haze), 0.0, 1.0);
     if (tear > 0.5) {
       // The meniscus fills the lid/eyeball junction: a thin lit body of wet
       // conjunctiva (strongest in the corner of the fillet) under the water.
@@ -1125,16 +1131,44 @@ void main() {
     albedo = uFrame.rgb;
     roughness = 0.28;
     f0 = 0.05;
+    float kind = floor(vSurface.x + 0.5);
     if (uSkinDetail2.z > 0.5) {
       // Highlights thinner than a pixel would break the frame into dashes.
       float small = smoothstep(0.0004, 0.0016, max(length(dFdx(vObject)), length(dFdy(vObject))));
-      roughness = mix(mix(0.3, 0.36, uFrame.w), 0.8, small);
-      f0 = mix(0.05, 0.3, uFrame.w) * (1.0 - 0.6 * small);
+      if (kind < 0.5) {
+        // Metal has no color of its own: it tints what it reflects.
+        metal = 1.0;
+        metalColor = uFrame.w > 0.5 ? uFrame.rgb : vec3(0.6);
+        albedo = metalColor * 0.06;
+        roughness = mix(0.24, 0.6, small);
+      } else {
+        if (kind > 2.5) albedo = vec3(0.55, 0.5, 0.45);
+        else if (kind > 1.5) albedo = uFrameTips;
+        roughness = mix(kind > 2.5 ? 0.3 : 0.2, 0.7, small);
+        f0 = 0.045 * (1.0 - 0.5 * small);
+      }
       // Darker spots in the brown ones.
-      float spots = smoothstep(0.45, 0.7, noise3(vObject * 230.0)) * (1.0 - uFrame.w);
-      albedo *= mix(1.0, 0.25, spots * step(0.03, uFrame.r));
+      float spots = smoothstep(0.42, 0.62, noise3(vObject * 170.0 + 0.6 * noise3(vObject * 400.0)));
+      if (kind > 0.5 && kind < 2.5) albedo *= mix(1.0, 0.16, spots * step(0.07, albedo.r));
     }
     wrap = 0.1;
+  } else if (uComponent == 15) {
+    // Cloth of a hat: twill, knit, canvas or felt.
+    vec3 cloth = texture(uHats, vec3(vUv.x, 1.0 - vUv.y, uHat.w)).rgb;
+    albedo = uHat.rgb * (cloth.b / 0.72) * mix(1.0, uHatRibbon, step(0.5, vSurface.x));
+    if (dot(normal, viewDirection) < 0.0) normal = -normal;
+    vec3 px = dFdx(vViewPosition), py = dFdy(vViewPosition);
+    vec2 tx = dFdx(vUv), ty = dFdy(vUv);
+    vec3 rx = cross(py, normal), ry = cross(normal, px);
+    vec3 along = rx * tx.x + ry * ty.x, down = rx * tx.y + ry * ty.y;
+    float size = max(dot(along, along), dot(down, down));
+    vec2 slope = (cloth.rg - 0.5) * 2.0;
+    if (size > 0.0) normal = safeNormalize(normal + (along * slope.x + down * slope.y) * inversesqrt(size) * sign(dot(px, rx)), normal);
+    geometricNormal = normal;
+    roughness = 0.88;
+    f0 = 0.028;
+    wrap = 0.25;
+    sheen = 0.0;
   } else if (uComponent == 6) {
     float collarBand = 1.0 - smoothstep(0.105, 0.125, vUv.y);
     albedo = mix(uKitPrimary, uKitSecondary, collarBand);
@@ -1241,6 +1275,8 @@ void main() {
     float side = smoothstep(0.1, 0.5, max(gaussian3(vTemplate, uRegionAnchors[1], wing), gaussian3(vTemplate, uRegionAnchors[2], wing)));
     glancing *= 1.0 - 0.85 * side * smoothstep(0.9, 0.5, nv);
   }
+  // Nor a dotted one along the frame of the glasses.
+  if (uComponent == 7 && uSkinDetail2.z > 0.5) rimShine = 0.25;
   vec3 diffuseLight;
   if (skin) {
     float curvature = vSurface.y * mix(SCATTER_SCALE, 5.5, uSkinDetail2.z) + 0.12 * uSkinDetail2.z;
@@ -1260,8 +1296,8 @@ void main() {
   // lobe at their previous strength.
   vec2 lobeRoughness = skin ? vec2(roughness * 0.72, min(roughness * 1.3, 1.0)) : vec2(roughness);
   float broadWeight = skin ? 0.75 : 1.0;
-  float specularScale = skin ? mix(1.0, 1.25, uSkinDetail2.z) : 0.55;
-  vec3 f0Color = vec3(f0);
+  float specularScale = skin ? mix(1.0, 1.25, uSkinDetail2.z) : mix(0.55, 1.0, metal);
+  vec3 f0Color = mix(vec3(f0), metalColor, metal);
   vec3 lightDirections[2] = vec3[2](uKeyDirection, uRimDirection);
   vec3 lightColors[2] = vec3[2](uKeyColor * shadow * microShadow, uRimColor * rimVisibility * rimShine);
   // The key softbox's angular size widens its highlight (alpha' = alpha + size / 2).

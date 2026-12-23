@@ -2,6 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::accessories::Cover;
 use crate::math::{Vec3, length, narrow, normalize_or, sub, wide};
 
 /// Surface mesh in meters.
@@ -104,13 +105,26 @@ struct Tier {
 
 /// Collects strands into the reduced tier and the rest.
 #[derive(Default)]
-pub(crate) struct StrandBuilder {
+pub(crate) struct StrandBuilder<'a> {
     reduced: Tier,
     rest: Tier,
+    /// Hat that presses the hair down.
+    pub cover: Option<&'a Cover>,
 }
 
-impl StrandBuilder {
+impl StrandBuilder<'_> {
     pub fn add(&mut self, reduced: bool, points: &[Vec3], look: StrandLook, boost: Option<&[f32]>) {
+        let mut pressed = Vec::new();
+        let points = match self.cover {
+            Some(cover) => {
+                if points.iter().all(|&point| cover.hides(point)) {
+                    return;
+                }
+                pressed.extend(points.iter().map(|&point| cover.press(point)));
+                &pressed
+            }
+            None => points,
+        };
         let tier = if reduced {
             &mut self.reduced
         } else {

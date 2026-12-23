@@ -34,7 +34,11 @@ There are 16 hairstyles, here on the same face. Each player wears them with a di
 
 ![The 16 hairstyles](docs/hairstyles.jpg)
 
-Masculine, feminine and neutral new faces also differ in shape: jaw, chin, brows, nose, lips, neck and shoulders. Their glasses come in five models, chosen by the seed.
+Masculine, feminine and neutral new faces also differ in shape: jaw, chin, brows, nose, lips, neck and shoulders.
+
+Glasses come in five models, and new faces sometimes wear a cap, a knitted hat, a bucket hat or a trilby, with their hair pressed under it. The seed chooses the model of the glasses and the colors; faces with saved codes stay without a hat:
+
+![Five pairs of glasses and five ways to wear a hat](docs/accessories.jpg)
 
 The expression (`Expression::ALL`) and the direction of the eyes (`Gaze::ALL`) belong to the picture. Without a choice, each player has its usual ones:
 
@@ -89,7 +93,7 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 
 Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that project in `/mnt/dev/face-generator`; another path can be given as an argument.
 
-- `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_skin_ages.py` does it with the color of the skin at each age, `tools/build_irises.py` with the irises, `tools/build_places.py` with the photographs of places, `tools/build_brows.py` with the eyebrows, and `tools/build_identities.py` with the head shapes of `SF4`.
+- `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_skin_ages.py` does it with the color of the skin at each age, `tools/build_irises.py` with the irises, `tools/build_places.py` with the photographs of places, `tools/build_brows.py` with the eyebrows, `tools/build_accessories.py` (in Blender) with the glasses and hats, and `tools/build_identities.py` with the head shapes of `SF4`.
 - `tools/compare_realism.sh <face-app> <folder> [earlier folder]` takes the pictures of a fixed group of faces (`reference/realism-codes.txt`), next to earlier ones, and prints the time. It needs ImageMagick.
 
 ## Credits
@@ -98,6 +102,7 @@ Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that proje
 - Head model, head shapes and expressions: Google GNM Head, Apache-2.0; see `crates/face-core/data/LICENSE-GNM.txt`.
 - Color of the skin at each age: MakeHuman system assets, CC0; see `crates/face-render/data/LICENSE-AGES.txt`.
 - Eyebrows modelled hair by hair: Mindfront for MakeHuman, CC0; see `crates/face-core/data/LICENSE-BROWS.txt`.
+- Glasses and hats: models by Elvaerwyn, punkduck and Mindfront for MakeHuman, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified, and others that are CC0. Keep this credit too; details in `crates/face-core/data/LICENSE-ACCESSORIES.txt`.
 - Patterns of the irises: photographs by Thomas Tolkien, Iskra22, Lizapopova143 and Cristian Ibarra Santillan, [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified. Keep this credit too; details in `crates/face-render/data/LICENSE-IRISES.txt`.
 - Finest pores and lines of the lips: estimated from pictures made with an image generator (Google Gemini); see `crates/face-render/data/LICENSE-MICRO.txt`.
 - Photographs of places: [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/places/LICENSE.txt`.

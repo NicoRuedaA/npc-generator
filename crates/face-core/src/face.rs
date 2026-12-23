@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use crate::accessories::{Cover, Hat, Wearer, press_all};
 use crate::appearance::{Appearance, SkinRegions};
 use crate::eyes::{EyeTopology, EyeballVertices, Eyes};
 use crate::facial_hair::{FacialFields, FacialHair, Skin, beard_underlay, brow_underlay};
+use crate::feature::Feature;
 use crate::hair::{self, Part, Scalp, ScalpFields};
 use crate::math::{Vec3, dot, length, normalize_or, scale, sub, wide};
 use crate::mesh::{Detail, Mesh, StrandMesh};
@@ -85,6 +87,7 @@ pub struct Face {
     pub bust: Bust,
     pub bun: Option<Mesh>,
     pub glasses: Option<Glasses>,
+    pub hat: Option<Hat>,
     pub eyes: Eyes,
 }
 
@@ -96,6 +99,8 @@ pub struct FaceGenerator {
     all: Vec<[u32; 3]>,
     skin: Vec<[u32; 3]>,
     is_skin: Vec<bool>,
+    /// Model vertices of the ears.
+    is_ear: Vec<bool>,
     scalp_height: Vec<f32>,
     scalp_front: Vec<f32>,
     neck: Vec<usize>,
@@ -181,6 +186,10 @@ impl FaceGenerator {
             .flat_map(|part| to_sources(triangles(&part.indices)))
             .collect();
         let source_skin = to_sources(skin);
+        let mut is_ear = vec![false; model.vertex_count];
+        for (&source, &ear) in sources.iter().zip(&ear) {
+            is_ear[source as usize] |= ear > 0.3;
+        }
         let mut is_skin = vec![false; count];
         for &vertex in skin.as_flattened() {
             is_skin[vertex as usize] = true;
@@ -275,6 +284,7 @@ impl FaceGenerator {
             all,
             skin: source_skin,
             is_skin,
+            is_ear,
             scalp_height,
             scalp_front,
             representative,
@@ -320,8 +330,27 @@ impl FaceGenerator {
             .collect();
         let normals: Vec<[f32; 3]> = sources.iter().map(|&s| point_normals[s as usize]).collect();
 
+        let wearer = Wearer {
+            points: &points,
+            skin: &self.skin,
+            is_ear: &self.is_ear,
+            landmarks: &landmarks,
+            ear_tops: ["rightEarTop", "leftEarTop"]
+                .map(|name| points[self.model.fixed_vertex(name)]),
+        };
+        let choice = |name: &str| hash_seed(&format!("{}:{name}", profile.seed()));
+        let kind = profile.get(Feature::Headwear) as usize;
+        let (hat, cover) = (kind > 0)
+            .then(|| {
+                let kit = [appearance.kit_primary, appearance.kit_secondary]
+                    .map(|color| color.map(crate::math::srgb_to_linear));
+                let hairy = appearance.hair_style.is_some();
+                Hat::wear(&wearer, kind, choice("headwear"), kit, hairy)
+            })
+            .unzip();
+        let cover = cover.as_ref();
         let (envelope_positions, envelope_normals) =
-            self.envelope(&appearance, &points, &positions, &normals);
+            self.envelope(&appearance, &points, &positions, &normals, cover);
         let bust = Bust::fit(&self.neck, &points, &self.skin, profile);
         let skin = Skin {
             positions: &positions,
@@ -336,6 +365,8 @@ impl FaceGenerator {
         let bun = appearance
             .hair_style
             .filter(|style| style.has_bun())
+            // A hat takes its place.
+            .filter(|_| cover.is_none_or(|cover| !cover.hides(points[self.bun_anchor])))
             .map(|_| {
                 let normal = wide(point_normals[self.bun_anchor]);
                 let normal = normalize_or(normal, normal);
@@ -350,6 +381,7 @@ impl FaceGenerator {
             normals: &normals,
             bust: &bust,
             bun,
+            cover,
             brow_top: landmarks[17..27]
                 .iter()
                 .map(|p| p[1])
@@ -377,15 +409,13 @@ impl FaceGenerator {
                 brow_tint: brow_underlay(&appearance.brow_style),
             },
             glasses: appearance.glasses.then(|| {
-                Glasses::fit(
-                    &self.model,
-                    &points,
-                    &landmarks,
-                    profile
-                        .variation()
-                        .map(|_| hash_seed(&format!("{}:glasses", profile.seed()))),
-                )
+                if profile.variation().is_some() {
+                    Glasses::wear(&wearer, choice("glasses"))
+                } else {
+                    Glasses::fit(&self.model, &points, &landmarks)
+                }
             }),
+            hat,
             eyes: Eyes::fit(
                 &self.eyes,
                 profile,
@@ -415,6 +445,7 @@ impl FaceGenerator {
         points: &[Vec3],
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
+        cover: Option<&Cover>,
     ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
         let mut raised = positions.to_vec();
         if let Some(style) = &appearance.hair_style {
@@ -431,6 +462,9 @@ impl FaceGenerator {
                     }
                 }
             }
+        }
+        if let Some(cover) = cover {
+            press_all(cover, &mut raised);
         }
         // Vertices duplicated along texture seams share one normal.
         let sources = &self.model.head.sources;

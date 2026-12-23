@@ -17,6 +17,7 @@ layout(set = 0, binding = 13) uniform texture2D tSkinAges;
 layout(set = 0, binding = 14) uniform texture2D tIrises;
 layout(set = 0, binding = 15) uniform texture2DArray tSkinMicro;
 layout(set = 0, binding = 16) uniform sampler sTiles;
+layout(set = 0, binding = 17) uniform texture2DArray tHats;
 #define uAoTexture sampler2D(tOcclusion, sNearest)
 #define uShadowMap sampler2DShadow(tKeyShadow, sCompare)
 #define uShadowDepth sampler2D(tKeyDepth, sNearest)
@@ -25,6 +26,7 @@ layout(set = 0, binding = 16) uniform sampler sTiles;
 #define uSkinRelief sampler2D(tSkinRelief, sLinear)
 #define uSkinTone sampler2D(tSkinTone, sLinear)
 #define uSkinMicro sampler2DArray(tSkinMicro, sTiles)
+#define uHats sampler2DArray(tHats, sTiles)
 #define uIrises sampler2D(tIrises, sAround)
 #define uSkinAges sampler2D(tSkinAges, sLinear)
 #define uPlacePicture sampler2D(tPlace, sAround)

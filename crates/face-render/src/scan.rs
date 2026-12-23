@@ -15,6 +15,10 @@ const MICRO_AGES: [f64; 3] = [20.0, 40.0, 70.0];
 /// From photographs (CC BY); see `data/LICENSE-IRISES.txt`.
 const IRISES: &[u8] = include_bytes!("../data/irises.png");
 
+/// Cloth of the hats: slopes and tone, a layer for each; see
+/// `tools/build_accessories.py`.
+const HATS: &[u8] = include_bytes!("../data/hats.png");
+
 /// Height (one channel) and tone (brightness, redness, shine) of the skin.
 pub struct SkinScan {
     pub relief: TextureView,
@@ -26,6 +30,7 @@ pub struct SkinScan {
     pub micro: TextureView,
     /// Patterns of four irises.
     pub irises: TextureView,
+    pub hats: TextureView,
 }
 
 /// The two layers of `micro` next to an age, the share of the second and the
@@ -189,6 +194,13 @@ impl SkinScan {
                 .upload(device, queue, TextureFormat::Rgba8Unorm),
             micro: Pixels::upload_layers(
                 Pixels::decode(MICRO).layers(),
+                device,
+                queue,
+                TextureFormat::Rgba8Unorm,
+                TextureViewDimension::D2Array,
+            ),
+            hats: Pixels::upload_layers(
+                Pixels::decode(HATS).opaque().layers(),
                 device,
                 queue,
                 TextureFormat::Rgba8Unorm,

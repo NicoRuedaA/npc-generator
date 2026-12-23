@@ -267,3 +267,39 @@ fn codes_from_before_the_hair_traits_stay_the_same() {
         assert_eq!(changed.to_string().parse(), Ok(changed));
     }
 }
+
+#[test]
+fn only_new_faces_wear_hats() {
+    let generator = FaceGenerator::new();
+    let classic = Profile::classic(11, 24, Presentation::Neutral);
+    assert_eq!(classic.with(Feature::Headwear, 3), classic);
+    let plain = classic.enriched();
+    assert_eq!(plain.get(Feature::Headwear), 0);
+    for value in 1..plain.choices(Feature::Headwear).len() as u32 {
+        let profile = plain.with(Feature::Headwear, value);
+        assert_eq!(profile.to_string().parse(), Ok(profile));
+        let face = generator.generate(&profile, Detail::Reduced);
+        let hat = face.hat.expect("a hat").mesh;
+        assert!(
+            hat.positions
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+        );
+        // It sits on the head: over the eyes, and not higher than a top hat.
+        let eyes = face.landmarks[37][1] as f32;
+        let top = hat.positions.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+        assert!(
+            (0.08..0.2).contains(&(top - eyes)),
+            "{value}: {}",
+            top - eyes
+        );
+        // The hair stays under it.
+        assert!(
+            face.hair
+                .vertices
+                .iter()
+                .all(|vertex| vertex.position[1] < top + 0.002)
+        );
+    }
+}

@@ -254,6 +254,22 @@ pub(crate) fn natural_values(profile: &Profile) -> Vec<(Feature, u32)> {
         ];
         values.push((Feature::Hair, random.weighted(&chances)));
     }
+    let mut random = stream(Feature::Headwear);
+    // Hats do not go over an afro or a bun.
+    let hair = (values.iter().rev()).find(|(feature, _)| *feature == Feature::Hair);
+    let hair = hair.map_or(profile.get(Feature::Hair), |&(_, value)| value);
+    let fits = profile.get(Feature::HairVisible) == 0 || !matches!(hair, 11 | 12);
+    if random.chance(0.14) && fits {
+        let old = f64::from(profile.age().saturating_sub(16)) / 44.0;
+        let chances = [
+            (1, 0.34),
+            (2, 0.16 * (1.0 - old)),
+            (3, 0.3),
+            (4, 0.12),
+            (5, 0.04 + 0.12 * old),
+        ];
+        values.push((Feature::Headwear, random.weighted(&chances)));
+    }
     let beard = profile.get(Feature::Beard);
     let mut random = stream(Feature::Beard);
     if beard >= 3 && random.chance(0.3) {

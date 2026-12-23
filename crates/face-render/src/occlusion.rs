@@ -135,7 +135,11 @@ impl Renderer {
             bust.vertex_count,
             blocks.bust,
         );
-        for (mesh, base) in [(&face.bun, blocks.bun), (&face.frames, blocks.frames)] {
+        for (mesh, base) in [
+            (&face.bun, blocks.bun),
+            (&face.frames, blocks.frames),
+            (&face.hat, blocks.hat),
+        ] {
             if let Some(Solid {
                 vertices,
                 vertex_count,
