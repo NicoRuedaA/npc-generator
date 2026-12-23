@@ -14,6 +14,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "bevy_render",
     "multi_threaded",
 ] }
+body-core = { path = "../body-core" }
 face-core = { path = "../face-core" }
 face-render = { path = "../face-render" }
 

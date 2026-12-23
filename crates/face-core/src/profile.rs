@@ -1,4 +1,5 @@
 use crate::feature::{Domain, Feature};
+use crate::physique::Physique;
 use crate::random::{Randomizer, hash_seed};
 use crate::variation::{Trait, Variation, natural_values};
 
@@ -66,6 +67,8 @@ pub struct Profile {
     pub(crate) variation: Option<Variation>,
     /// Uses every shape of the head model (`SF4`) instead of the first ones.
     pub(crate) broad: bool,
+    /// `None` for the body that goes with the rest.
+    pub(crate) physique: Option<Physique>,
 }
 
 impl Profile {
@@ -98,6 +101,7 @@ impl Profile {
             },
             variation: None,
             broad: false,
+            physique: None,
         }
         .canonical()
     }
@@ -125,6 +129,30 @@ impl Profile {
     pub fn with_trait(mut self, item: Trait, level: u8) -> Self {
         let variation = self.variation.unwrap_or(Variation::NEUTRAL);
         self.variation = Some(variation.with(item, level));
+        self
+    }
+
+    /// Size and build of the body.
+    pub fn physique(&self) -> Physique {
+        self.physique.unwrap_or_else(|| Physique::of(self))
+    }
+
+    /// Choose the body, which the code then keeps (`SF5`). The face stays the same.
+    #[must_use]
+    pub fn with_physique(mut self, physique: Physique) -> Self {
+        self.physique = Some(physique);
+        self
+    }
+
+    /// Whether the body was chosen instead of the one that goes with the rest.
+    pub fn has_own_physique(&self) -> bool {
+        self.physique.is_some()
+    }
+
+    /// Back to the body that goes with the rest.
+    #[must_use]
+    pub fn with_usual_physique(mut self) -> Self {
+        self.physique = None;
         self
     }
 

@@ -1,6 +1,6 @@
 # Plan: cuerpo completo unido a la cabeza
 
-**Dónde:** rama `worktree-body-generator`. Hechos los pasos 0, 1 y 2, con la unión revisada y aprobada el 23-12-2026.
+**Dónde:** rama `worktree-body-generator`. Hechos los pasos 0 a 8. La unión (paso 2) se revisó y aprobó el 23-12-2026; las imágenes de los pasos 3 a 8 están pendientes de revisión.
 
 ## Índice
 1. Base elegida
@@ -11,6 +11,7 @@
 6. Riesgos
 7. Decisiones tomadas
 8. Fuentes
+9. Resultado
 
 ## 1. Base elegida
 El cuerpo sale de **GNM Body 4.0 (preview)**, de Google, con licencia Apache-2.0. Es de la misma familia que la cabeza actual (GNM Head 3.0). Medido sobre `gnm_body.npz` y `gnm-official-head-render.glb`:
@@ -51,12 +52,12 @@ Son 93 archivos (3,4 GB descomprimidos).
 0. **Imágenes de "antes"** con `reference/realism-codes.txt`, para comprobar que los retratos no cambian.
 1. **Datos.** (Hecho) `tools/build_body.py` extrae de GNM Body la malla y la tabla de equivalencias, y comprueba el SHA-256 del original. Las formas se añaden en el paso 3 y los huesos en el 7, cuando se usen.
 2. **Unión.** (Hecho) Cabeza actual sobre el cuerpo medio, con el cuello ajustado a cada cara y ropa provisional.
-3. **Complexión.** Altura, peso, músculo, hombros, cintura y piernas, según sexo y edad, calibrados con los cuerpos de los zip.
-4. **Ropa.** Generada sobre el cuerpo. Primero la deportiva (camiseta, pantalón, medias y botas), con los dos colores que ya guarda cada jugador; después la de calle.
-5. **Piel.** Brazos, manos y piernas con el mismo tono que la cara, sin salto en el cuello.
-6. **Programa.** Cámara de cuerpo entero (la actual está fija en la cara), controles en el editor, generación por lotes y `bevy_face`.
-7. **Posturas.** De pie, relajado, y otras posturas fijas tomadas de las animaciones de los zip.
-8. **Cierre.** Pruebas completas, README, licencias y créditos.
+3. **Complexión.** (Hecho) Altura, peso, músculo, hombros, cintura y piernas, según sexo y edad, calibrados con los cuerpos de los zip.
+4. **Ropa.** (Hecho) Generada sobre el cuerpo. Primero la deportiva (camiseta, pantalón, medias y botas), con los dos colores que ya guarda cada jugador; después la de calle.
+5. **Piel.** (Hecho) Brazos, manos y piernas con el mismo tono que la cara, sin salto en el cuello.
+6. **Programa.** (Hecho) Cámara de cuerpo entero (la actual está fija en la cara), controles en el editor, generación por lotes y `bevy_face`.
+7. **Posturas.** (Hecho) De pie, relajado, y otras posturas fijas tomadas de las animaciones de los zip.
+8. **Cierre.** (Hecho) Pruebas completas, README, licencias y créditos.
 
 ## 5. Cómo sabremos que funciona
 - Las pruebas actuales de identidad, geometría e imagen pasan sin tocar sus referencias.
@@ -80,3 +81,24 @@ Son 93 archivos (3,4 GB descomprimidos).
 - GNM Body: <https://huggingface.co/google/gnm-v4> y <https://github.com/google/GNM>. SHA-256 de `gnm_body.npz`: `262c7a3ff1a3b28926b3b251324a58c465eace7a8d1950c9da28f41db3556353`
 - Licencia de Meshy: <https://help.meshy.ai/en/articles/9992001-can-i-use-my-generated-assets-for-commercial-projects>
 - Zip, en `scans-raw/open-city/`: `open city-20261222T221832Z-1-001.zip` y `-002.zip`
+- Estatura media: NCD-RisC, *The Lancet* 396 (2020), 1511-1524
+- Perímetros y desviaciones: ANSUR II, Gordon et al. (2014), NATICK/TR-15/007
+- Tejido: Müller et al. (2007); Macklin et al. (2019); Kim et al. (2012). Referencia completa en el README
+
+## 9. Resultado
+| Paso | Cómo quedó |
+|---|---|
+| 3. Complexión | Seis medidas: altura (140 a 210 cm), peso, músculo, hombros, cintura y piernas. Formas obtenidas de los 10 cuerpos adultos (distancia mediana de 1,4 a 2,8 mm) y perímetros calibrados con ANSUR II. Código SF5: el de la cara más las seis medidas |
+| 4. Ropa | Deportiva y de calle, cortada sobre cada cuerpo y simulada hasta que reposa |
+| 5. Piel | Mismo tono y material que el cuello, con palmas, nudillos, uñas y venas |
+| 6. Programa | Editor, lotes (`--body`, `--clothes`, `--pose`) y `bevy_face` (`Portrait::standing`). Suelo con sombra |
+| 7. Posturas | Siete. `saludar` no levanta la mano en ningún instante: `waving` combina la postura de pie con un brazo de `manos_arriba` |
+| 8. Cierre | Pruebas, README, imágenes y créditos |
+
+| Comprobación | Resultado |
+|---|---|
+| Retratos de antes y de ahora | 96 imágenes, 0 píxeles distintos |
+| Altura | 10 cm más en el control dan entre 10,0 y 10,1 cm más en la figura |
+| Tela dentro del cuerpo, 28 jugadores en los extremos, 2 conjuntos, de pie | El 0,06 % de los puntos entra más de 2 mm; el peor, 28 mm |
+
+**Límites.** ANSUR II mide a personal del ejército de EE. UU. y no cubre los 16 años. No hay faldas ni vestidos. GNM Body no corrige la forma de las articulaciones al doblarlas. En la postura de correr, la camiseta de jugadores muy pesados puede arrugarse por detrás.

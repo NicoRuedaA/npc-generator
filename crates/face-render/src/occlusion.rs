@@ -87,7 +87,7 @@ impl Renderer {
             bust.vertex_count,
             blocks.bust,
         );
-        if !face.whole {
+        if face.standing.is_none() {
             upper.push(bust);
         }
         for (mesh, base) in [(&face.bun, blocks.bun), (&face.frames, blocks.frames)] {
@@ -98,8 +98,8 @@ impl Renderer {
         // A body takes maps of its own: over all of it they would be too
         // coarse for the face.
         let mut rounds = vec![(Volume::HEAD, upper)];
-        if face.whole {
-            rounds.push((Volume::FIGURE, vec![bust]));
+        if let Some(player) = &face.standing {
+            rounds.push((player.volume, vec![bust]));
         }
 
         let pipelines = &self.pipelines.occlusion_shadows;

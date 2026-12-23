@@ -11,8 +11,10 @@ pub struct Mesh {
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     /// Lashes: half-width (m), per-strand random, lower-lid flag, unused.
-    /// Bodies: only the third, distance to the collar (m).
+    /// Bodies: the material, and as third the distance under the collar (m).
     pub surface: Vec<[f32; 4]>,
+    /// Bodies: linear color of the clothes.
+    pub colors: Vec<[f32; 3]>,
     /// Lashes and tear line: head vertex whose ambient occlusion each vertex takes.
     pub roots: Vec<u32>,
     pub indices: Vec<u32>,
@@ -31,6 +33,7 @@ impl Mesh {
         self.normals.extend(other.normals);
         self.uvs.extend(other.uvs);
         self.surface.extend(other.surface);
+        self.colors.extend(other.colors);
         self.roots.extend(other.roots);
         self.indices
             .extend(other.indices.into_iter().map(|vertex| vertex + base));
@@ -67,7 +70,7 @@ pub struct StrandMesh {
     pub roughness: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Detail {
     Full,
     /// Under half of the strands, for thumbnails.

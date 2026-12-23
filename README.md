@@ -16,7 +16,8 @@ cargo run -p face-app -- batch --count 1000 --size 256 --output portraits
 cargo run -p face-app -- batch --codes codes.txt
 cargo run -p face-app -- batch --lighting stadium --turn 0 --lens 1.5
 cargo run -p face-app -- batch --expression smile --gaze left
-cargo run -p face-app -- batch --body yes      # head to toe, in progress
+cargo run -p face-app -- batch --body yes --size 1024      # head to toe
+cargo run -p face-app -- batch --body yes --clothes street --pose walking
 ```
 
 The editor changes every trait, and the gallery offers new faces to start from:
@@ -24,6 +25,37 @@ The editor changes every trait, and the gallery offers new faces to start from:
 ![Editor with a face and its traits](docs/editor.jpg)
 
 ![Gallery of random faces](docs/gallery.jpg)
+
+## Whole bodies
+
+The same heads also come on a whole body, always dressed. The colors of the kit are those of the face code:
+
+![Twelve players in their kit](docs/bodies.jpg)
+
+`--clothes street` dresses them in T-shirt or sweatshirt, trousers or shorts, and sneakers, chosen by the seed:
+
+![The same players in street clothes](docs/bodies-street.jpg)
+
+There are seven poses (`Pose::ALL`): standing, ready, waving, celebrating, talking, walking and running. The last six:
+
+![Six poses](docs/poses.jpg)
+
+"Whole body" in the editor shows the body, with its clothes, pose and measures:
+
+![Editor with a whole body](docs/editor-body.jpg)
+
+- **Measures** (`Measure::ALL`): height in centimeters (140 to 210), and weight, muscle, shoulders, waist and legs from 0 to 100 with the average at 50.
+- **Usual body.** Every code already has one, by seed, presentation and age. The mean stature is that of 19-year-olds in Spain: 176.1 cm for men and 162.0 cm for women [1]. Its spread, and the girths of chest, waist and buttocks, come from ANSUR II [2].
+- **Chosen body.** Changing a measure gives an `SF5` code: the code of the face plus the six measures. The face stays the same, and "Usual body" goes back to the shorter code.
+- **Cloth** falls on every body anew, by position based dynamics [3, 4, 5], and always the same way for the same player.
+
+Limits: ANSUR II measured US Army personnel, so it does not represent other populations or players of 16. There are no skirts or dresses. The hands are in one shape per pose. In the running pose, the shirt of very heavy players can bunch up at the back.
+
+1. NCD Risk Factor Collaboration, "Height and body-mass index trajectories of school-aged children and adolescents from 1985 to 2019", *The Lancet* 396 (2020), 1511-1524.
+2. C. C. Gordon et al., *2012 Anthropometric Survey of U.S. Army Personnel: Methods and Summary Statistics*, NATICK/TR-15/007 (2014).
+3. M. Müller et al., "Position Based Dynamics", *J. Vis. Commun. Image R.* 18 (2007).
+4. M. Macklin et al., "Small Steps in Physics Simulation", SCA 2019.
+5. T.-Y. Kim et al., "Long Range Attachments", SCA 2012.
 
 ## Codes and traits
 
@@ -66,6 +98,8 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 }
 ```
 
+`Portrait::new(profile).standing(Clothes::Kit, Pose::Waving)` shows the whole player instead.
+
 `request_live` and `update` change a portrait that is already on screen. `PortraitReady` tells when a picture has arrived. Try `cargo run -p bevy_face --example window`.
 
 ## Parts
@@ -73,7 +107,7 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 | Crate | Job |
 |---|---|
 | `face-core` | Codes, editing, and geometry; knows no engine |
-| `body-core` | Whole bodies under those heads; only programs that show them need it |
+| `body-core` | Whole bodies under those heads, their clothes and poses; knows no engine |
 | `face-render` | Draws portraits on any wgpu device |
 | `bevy_face` | The plugin |
 | `face-app` | The program |
@@ -92,14 +126,14 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that project in `/mnt/dev/face-generator`; another path can be given as an argument.
 
 - `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_skin_ages.py` does it with the color of the skin at each age, `tools/build_irises.py` with the irises, `tools/build_places.py` with the photographs of places, `tools/build_brows.py` with the eyebrows, and `tools/build_identities.py` with the head shapes of `SF4`.
-- `tools/build_body.py` builds the body from Google's GNM Body v4.0, whose head has the same mesh as the generated ones.
+- `tools/build_body.py` builds the body from Google's GNM Body v4.0, whose head has the same mesh as the generated ones. `tools/fit_body.py` finds the builds and poses that it uses (`tools/body-fits.json`) in ten reference bodies, which are not part of the repository; `tools/body-poses.json` lists the poses.
 - `tools/compare_realism.sh <face-app> <folder> [earlier folder]` takes the pictures of a fixed group of faces (`reference/realism-codes.txt`), next to earlier ones, and prints the time. It needs ImageMagick.
 
 ## Credits
 
 - Fine skin detail: "Infinite, 3D Head Scan" by Lee Perry-Smith, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), modified. Keep this credit in anything that includes the generator; details in `crates/face-render/data/LICENSE-SCAN.txt`.
 - Head model, head shapes and expressions: Google GNM Head, Apache-2.0; see `crates/face-core/data/LICENSE-GNM.txt`.
-- Body: Google GNM Body v4.0 (preview), Apache-2.0, modified; see `crates/body-core/data/LICENSE-GNM.txt`.
+- Body: Google GNM Body v4.0 (preview), Apache-2.0, modified; see `crates/body-core/data/LICENSE-GNM.txt`. Its builds and poses were fitted to ten bodies and their animations made with [Meshy](https://www.meshy.ai) on a paid plan; none of their meshes or textures are included.
 - Color of the skin at each age: MakeHuman system assets, CC0; see `crates/face-render/data/LICENSE-AGES.txt`.
 - Eyebrows modelled hair by hair: Mindfront for MakeHuman, CC0; see `crates/face-core/data/LICENSE-BROWS.txt`.
 - Patterns of the irises: photographs by Thomas Tolkien, Iskra22, Lizapopova143 and Cristian Ibarra Santillan, [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified. Keep this credit too; details in `crates/face-render/data/LICENSE-IRISES.txt`.

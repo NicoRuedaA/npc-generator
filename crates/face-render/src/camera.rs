@@ -22,13 +22,25 @@ pub enum Framing {
     Figure,
 }
 
+/// Heights (m) that the picture of a figure always shows: players keep their
+/// size compared with each other, up to 2.1 m tall.
+const FIGURE: [f64; 2] = [-1.69, 0.47];
+
 impl Framing {
     /// Point the camera looks at, and its distance (m) for each one of
-    /// [`Camera::distance`].
-    fn place(self) -> (DVec3, f64) {
+    /// [`Camera::distance`]. Raised arms make it step back.
+    fn place(self, heights: Option<[f64; 2]>) -> (DVec3, f64) {
         match self {
             Self::Portrait => (TARGET, 1.0),
-            Self::Figure => (DVec3::new(0.0, -0.42, 0.0), 4.75),
+            Self::Figure => {
+                let [low, high] = heights.unwrap_or(FIGURE);
+                let (low, high) = (low.min(FIGURE[0]), high.max(FIGURE[1]));
+                // With a margin above and below.
+                (
+                    DVec3::new(0.0, (low + high) / 2.0, 0.0),
+                    (high - low) * 2.65,
+                )
+            }
         }
     }
 
@@ -36,7 +48,7 @@ impl Framing {
     fn range(self) -> [f64; 2] {
         match self {
             Self::Portrait => [0.05, 5.0],
-            Self::Figure => [1.0, 20.0],
+            Self::Figure => [1.0, 30.0],
         }
     }
 }
@@ -126,7 +138,8 @@ pub(crate) struct Lens {
 }
 
 impl Lens {
-    pub fn new(view: &View) -> Self {
+    /// `heights` (m) are those of the ground and the top of a whole player.
+    pub fn new(view: &View, heights: Option<[f64; 2]>) -> Self {
         let Camera {
             yaw,
             pitch,
@@ -138,7 +151,7 @@ impl Lens {
             -pitch.sin(),
             yaw.cos() * pitch.cos(),
         );
-        let (target, unit) = view.framing.place();
+        let (target, unit) = view.framing.place(heights);
         let range = view.framing.range();
         let eye = target + direction * distance * unit * lens;
         let field_of_view = if lens == 1.0 {

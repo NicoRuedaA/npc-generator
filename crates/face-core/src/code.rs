@@ -1,9 +1,10 @@
-//! Text codes: `SF4`, `SF3` with fewer head shapes, `SF2` for classic faces, and the older `SF1` (read only).
+//! Text codes: `SF5` for faces with a chosen body, `SF4`, `SF3` with fewer head shapes, `SF2` for classic faces, and the older `SF1` (read only).
 
 use std::fmt;
 use std::str::FromStr;
 
 use crate::feature::Feature;
+use crate::physique::Physique;
 use crate::profile::{
     Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb, random_appearance, random_identity,
 };
@@ -15,7 +16,7 @@ pub const STYLE: &str = "sports/default-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeError {
-    /// Not an SF1, SF2, SF3 or SF4 code.
+    /// Not one of the codes SF1 to SF5.
     Unrecognized,
     /// The checksum does not match: mistyped or truncated.
     Damaged,
@@ -62,6 +63,11 @@ impl fmt::Display for Profile {
         if let Some(variation) = &self.variation {
             payload = format!("{payload}~{}", variation.encode());
         }
+        if let Some(physique) = &self.physique {
+            // The code of the face, whose version goes in front of the body.
+            payload.replace_range(..3, "SF5");
+            payload = format!("{payload}~{version}{}", physique.encode());
+        }
         write!(f, "{payload}~{}", checksum(&payload))
     }
 }
@@ -71,7 +77,9 @@ impl FromStr for Profile {
 
     fn from_str(code: &str) -> Result<Self, CodeError> {
         let code = code.trim();
-        if code.starts_with("SF3~") {
+        if code.starts_with("SF5~") {
+            parse_with_body(code)
+        } else if code.starts_with("SF3~") {
             parse_varied(code, false)
         } else if code.starts_with("SF4~") {
             parse_varied(code, true)
@@ -87,6 +95,23 @@ impl FromStr for Profile {
             Err(CodeError::Unrecognized)
         }
     }
+}
+
+/// The code of a face with its body as last field.
+fn parse_with_body(code: &str) -> Result<Profile, CodeError> {
+    let split = code
+        .rsplit_once('~')
+        .and_then(|(payload, _)| payload.rsplit_once('~'));
+    let (face, body) = split.ok_or(CodeError::Unrecognized)?;
+    verify_checksum(code, '~')?;
+    let version = body
+        .get(..1)
+        .filter(|version| ["2", "3", "4"].contains(version));
+    let version = version.ok_or(CodeError::InvalidField("body"))?;
+    let physique = Physique::decode(&body[1..]).ok_or(CodeError::InvalidField("body"))?;
+    let face = format!("SF{version}{}", &face[3..]);
+    let face: Profile = format!("{face}~{}", checksum(&face)).parse()?;
+    Ok(face.with_physique(physique))
 }
 
 /// An `SF2` code with the continuous traits as last field.
@@ -139,6 +164,7 @@ fn parse_fields(
         kit: parse_kit(primary, secondary)?,
         variation,
         broad,
+        physique: None,
     }
     .canonical())
 }
@@ -191,6 +217,7 @@ fn parse_v1(code: &str) -> Result<Profile, CodeError> {
         kit: parse_kit(primary, secondary)?,
         variation: None,
         broad: false,
+        physique: None,
     }
     .canonical())
 }

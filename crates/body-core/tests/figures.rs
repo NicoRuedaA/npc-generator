@@ -1,49 +1,63 @@
-//! Head and body make one closed surface, dressed from the collar down.
+//! Players from head to toe: joined at the neck, dressed, and of their size.
 
 use std::collections::HashMap;
 
-use body_core::BodyGenerator;
-use face_core::{Detail, FaceGenerator, Presentation, Profile};
+use body_core::{BodyGenerator, Clothes, Figure, Look, Material, Pose};
+use face_core::{Detail, Expression, FaceGenerator, Gaze, Measure, Presentation, Profile};
 
-fn profiles() -> Vec<Profile> {
+fn profiles(count: u32) -> Vec<Profile> {
     let kinds = [
         Presentation::Masculine,
         Presentation::Feminine,
         Presentation::Neutral,
     ];
-    (0..24)
+    (0..count)
         .map(|seed| Profile::new(seed, 16 + (seed * 2) as u8, kinds[seed as usize % 3]))
         .chain([Profile::classic(3, 25, Presentation::Neutral)])
         .collect()
 }
 
+fn look(profile: &Profile, clothes: Clothes, pose: Pose) -> Look {
+    Look {
+        expression: Expression::of(profile),
+        gaze: Gaze::of(profile),
+        clothes,
+        pose,
+        detail: Detail::Reduced,
+    }
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt()
+}
+
 #[test]
 fn the_neck_joins_the_body() {
-    let (faces, bodies) = (FaceGenerator::new(), BodyGenerator::new());
+    let faces = FaceGenerator::new();
+    let bodies = BodyGenerator::new(&faces);
     let topology = faces.topology();
-    for profile in profiles() {
-        let figure = bodies.generate(&faces, &profile, Detail::Reduced);
+    let skin = topology.parts.skin.start as usize..topology.parts.skin.end as usize;
+    for profile in profiles(24) {
+        let look = look(&profile, Clothes::Kit, Pose::Standing);
+        let figure = bodies.generate_with(&faces, &profile, look);
         let plain = faces.generate(&profile, Detail::Reduced);
         // From the jaw up it is the face of the portraits.
-        for (vertex, (a, b)) in figure
-            .face
-            .positions
-            .iter()
-            .zip(&plain.positions)
-            .enumerate()
-        {
+        let both = figure.face.positions.iter().zip(&plain.positions);
+        for (vertex, (a, b)) in both.enumerate() {
             if topology.template[vertex][1] > 0.24 {
                 assert_eq!(a, b, "{profile}");
             }
         }
-        // No crease where they meet: neighboring triangles around the neck and
-        // on the shoulders point nearly the same way.
-        let mesh = &figure.body;
+        // No crease in what the collar leaves bare: neighboring triangles of
+        // the neck point nearly the same way.
         let mut sides: HashMap<(u32, u32), [f64; 3]> = HashMap::new();
-        let (mut sharpest, mut place) = (0f64, [0.0; 3]);
-        for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
-            let corner = [a, b, c].map(|v| mesh.positions[v as usize].map(f64::from));
-            if corner.iter().any(|p| p[1] < 0.03 || p[0].abs() > 0.15) {
+        for corners in topology.indices[skin.clone()].as_chunks::<3>().0 {
+            let [a, b, c] = corners.map(|v| topology.sources[v as usize]);
+            let corner = corners.map(|v| figure.face.positions[v as usize].map(f64::from));
+            if corner
+                .iter()
+                .any(|&p| p[1] > 0.18 || figure.face.bust.above_collar(p) < 0.0)
+            {
                 continue;
             }
             let side =
@@ -60,44 +74,122 @@ fn the_neck_joins_the_body() {
                 if let Some(other) = sides.insert((from.min(to), from.max(to)), normal) {
                     let cosine: f64 = (0..3).map(|k| normal[k] * other[k]).sum();
                     let angle = cosine.clamp(-1.0, 1.0).acos().to_degrees();
-                    if angle > sharpest {
-                        sharpest = angle;
-                        place = corner[0];
-                    }
+                    assert!(angle < 35.0, "{angle:.1} at {:.3?}: {profile}", corner[0]);
                 }
             }
         }
-        assert!(
-            sharpest < 35.0,
-            "{sharpest:.1} degrees at {place:.3?}: {profile}"
-        );
+        assert!(!sides.is_empty());
+    }
+}
+
+/// Vertices made of a material.
+fn made_of(figure: &Figure, material: Material) -> impl Iterator<Item = usize> {
+    let surface = figure.body.surface.iter().enumerate();
+    surface
+        .filter(move |(_, surface)| surface[0] == f32::from(material as u8))
+        .map(|(v, _)| v)
+}
+
+#[test]
+fn all_clothes_and_poses_work() {
+    let faces = FaceGenerator::new();
+    let bodies = BodyGenerator::new(&faces);
+    let some = profiles(5);
+    for (number, pose) in Pose::ALL.into_iter().enumerate() {
+        for clothes in Clothes::ALL {
+            let profile = &some[(number + clothes as usize) % some.len()];
+            let look = look(profile, clothes, pose);
+            let figure = bodies.generate_with(&faces, profile, look);
+            let case = format!("{} {}: {profile}", clothes.key(), pose.key());
+            let mesh = &figure.body;
+            let count = mesh.positions.len();
+            assert!(mesh.indices.iter().all(|&v| (v as usize) < count));
+            for length in [
+                mesh.normals.len(),
+                mesh.uvs.len(),
+                mesh.surface.len(),
+                mesh.colors.len(),
+            ] {
+                assert_eq!(length, count);
+            }
+            let numbers = mesh
+                .positions
+                .iter()
+                .chain(&mesh.normals)
+                .chain(&mesh.colors);
+            assert!(numbers.flatten().all(|value| value.is_finite()), "{case}");
+            // It stands on the ground with its shoes.
+            let shoe = match clothes {
+                Clothes::Kit => Material::Boot,
+                Clothes::Street => Material::Sneaker,
+            };
+            let sole = made_of(&figure, shoe).map(|v| mesh.positions[v][1]);
+            let sole = f64::from(sole.fold(f32::MAX, f32::min));
+            assert!((sole - figure.ground).abs() < 0.03, "{case}: {sole}");
+            // Bare arms start under the sleeves.
+            let top = match clothes {
+                Clothes::Kit => Material::Jersey,
+                Clothes::Street => Material::Cotton,
+            };
+            let cloth: Vec<_> = made_of(&figure, top).map(|v| mesh.positions[v]).collect();
+            for v in made_of(&figure, Material::Skin) {
+                let along = mesh.uvs[v][0];
+                if along > 0.0 && along < 0.05 {
+                    let near = cloth
+                        .iter()
+                        .map(|&point| distance(point, mesh.positions[v]));
+                    let near = near.fold(f32::MAX, f32::min);
+                    assert!(near < 0.06, "{case}: {near} at {:?}", mesh.positions[v]);
+                }
+            }
+            // Nothing is torn or stretched out.
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = triangle.map(|v| mesh.positions[v as usize]);
+                let longest = distance(a, b).max(distance(b, c)).max(distance(c, a));
+                assert!(longest < 0.13, "{case}: {longest} at {a:?}");
+            }
+            if number == 0 {
+                let again = bodies.generate_with(&faces, profile, look);
+                assert_eq!(again.body.positions, mesh.positions, "{case}");
+            }
+        }
     }
 }
 
 #[test]
-fn the_surface_has_no_holes() {
-    let (faces, bodies) = (FaceGenerator::new(), BodyGenerator::new());
-    for profile in profiles() {
-        let figure = bodies.generate(&faces, &profile, Detail::Reduced);
-        let mesh = &figure.body;
-        let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
-        for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
-            for (from, to) in [(a, b), (b, c), (c, a)] {
-                *edges.entry((from.min(to), from.max(to))).or_default() +=
-                    if from < to { 1 } else { -1 };
-            }
-        }
-        // The only opening is the one of the collar.
-        for (&(a, _), _) in edges.iter().filter(|&(_, &sides)| sides != 0) {
-            let point = mesh.positions[a as usize].map(f64::from);
-            assert!(
-                figure.face.bust.above_collar(point) > -0.03,
-                "{profile}: {point:?}"
-            );
-        }
-        let lowest = mesh.positions.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
-        assert!((f64::from(lowest) - figure.ground).abs() < 0.02, "{lowest}");
-        let finite = mesh.positions.iter().chain(&mesh.normals).flatten();
-        assert!(finite.into_iter().all(|value| value.is_finite()));
-    }
+fn players_are_as_tall_as_they_say() {
+    let faces = FaceGenerator::new();
+    let bodies = BodyGenerator::new(&faces);
+    let profile = Profile::new(9, 28, Presentation::Masculine);
+    let ground = |height: u8| {
+        let body = profile.physique().with(Measure::Height, height);
+        let profile = profile.with_physique(body);
+        let look = look(&profile, Clothes::Kit, Pose::Standing);
+        bodies.generate_with(&faces, &profile, look).ground
+    };
+    // The head stays in its place, so the ground is what moves.
+    let [short, middle, tall] = [150, 175, 200].map(ground);
+    assert!((short - middle - 0.25).abs() < 0.01, "{short} {middle}");
+    assert!((middle - tall - 0.25).abs() < 0.01, "{middle} {tall}");
+}
+
+#[test]
+fn builds_change_the_girth() {
+    let faces = FaceGenerator::new();
+    let bodies = BodyGenerator::new(&faces);
+    let profile = Profile::new(21, 28, Presentation::Feminine);
+    let width = |measure: Measure, value: u8| {
+        let profile = profile.with_physique(profile.physique().with(measure, value));
+        let look = look(&profile, Clothes::Kit, Pose::Standing);
+        let figure = bodies.generate_with(&faces, &profile, look);
+        let across = made_of(&figure, Material::Jersey)
+            .filter(|&v| {
+                let [along, height] = figure.body.uvs[v];
+                along < 0.0 && (0.98..1.08).contains(&height)
+            })
+            .map(|v| figure.body.positions[v][0].abs());
+        across.fold(0.0, f32::max)
+    };
+    assert!(width(Measure::Weight, 100) > width(Measure::Weight, 0) + 0.04);
+    assert!(width(Measure::Waist, 100) > width(Measure::Waist, 0));
 }

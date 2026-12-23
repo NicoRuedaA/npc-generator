@@ -834,6 +834,7 @@ name = "bevy_face"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "body-core",
  "face-core",
  "face-render",
 ]

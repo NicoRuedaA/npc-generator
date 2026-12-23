@@ -7,6 +7,7 @@ mod files;
 use std::process::ExitCode;
 
 use bevy_face::{Camera, Expression, Gaze, Lighting};
+use body_core::{Clothes, Pose};
 
 const HELP: &str = "\
 Usage:
@@ -25,6 +26,9 @@ Batch options:
   --zoom <factor>    0.6 to 1.4 (1)
   --lens <factor>    0.5 is a close wide lens, 2 a telephoto lens (1)
   --body <yes|no>    the whole player instead of a portrait (no)
+  --clothes <which>  kit or street, with --body yes (kit)
+  --pose <pose>      standing, ready, waving, celebrating, talking, walking or
+                     running, with --body yes (standing)
   --output <folder>  where to save them (portraits)";
 
 fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
@@ -39,6 +43,8 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
         expression: None,
         gaze: None,
         body: false,
+        clothes: Clothes::default(),
+        pose: Pose::default(),
     };
     for pair in arguments.chunks(2) {
         let [name, value] = pair else {
@@ -77,6 +83,14 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
                     "no" => false,
                     _ => return Err(format!("--body: neither yes nor no: {value}")),
                 }
+            }
+            "--clothes" => {
+                let found = Clothes::ALL.into_iter().find(|c| c.key() == value);
+                options.clothes = found.ok_or(format!("unknown clothes {value}"))?;
+            }
+            "--pose" => {
+                let found = Pose::ALL.into_iter().find(|pose| pose.key() == value);
+                options.pose = found.ok_or(format!("unknown pose {value}"))?;
             }
             "--output" => options.output = value.into(),
             _ => return Err(format!("unknown option {name}")),

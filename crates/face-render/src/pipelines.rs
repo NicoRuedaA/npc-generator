@@ -144,6 +144,7 @@ pub struct Pipelines {
     pub layouts: Layouts,
     pub background: wgpu::RenderPipeline,
     pub mesh: wgpu::RenderPipeline,
+    pub figure: wgpu::RenderPipeline,
     pub lashes: wgpu::RenderPipeline,
     pub glass: wgpu::RenderPipeline,
     pub hair: wgpu::RenderPipeline,
@@ -397,6 +398,11 @@ impl Pipelines {
             )
             .build(device),
             mesh: mesh("face mesh", solid).build(device),
+            figure: Setup {
+                buffer: Some(MESH_VERTEX),
+                ..scene("face figure", &programs.figure, solid)
+            }
+            .build(device),
             lashes: Setup {
                 alpha_to_coverage: true,
                 ..mesh("face lashes", solid)

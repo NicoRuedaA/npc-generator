@@ -46,7 +46,48 @@ vec3 landscape(vec2 p, float up, vec3 zenith, vec3 horizon, vec3 ground, vec3 cl
   return mix(land, sky, smoothstep(hills - 0.028, hills + 0.028, up));
 }
 
-void main() {
+// Light that reaches the floor beside a player, compared with an empty place.
+vec3 floorShade() {
+  vec2 q = (vScreen * 2.0 - 1.0) * uHalfView * vec2(uAspect, 1.0);
+  vec3 direction = uRight * q.x + uUp * q.y - uBack;
+  if (direction.y > -1e-3) return vec3(1.0);
+  float way = (uFloor.y - uEye.y) / direction.y;
+  vec3 place = uEye + direction * way;
+  // The shoes keep the light of the surroundings away.
+  float open = 1.0;
+  for (int i = 0; i < 2; ++i) {
+    vec2 off = place.xz - uFeet[i].xy;
+    vec2 ahead = uFeetWays[i].xy;
+    vec2 local = vec2(dot(off, ahead) / uFeet[i].z, dot(off, vec2(ahead.y, -ahead.x)) / 0.045);
+    float outside = max(length(local) - 1.0, 0.0) * min(uFeet[i].z, 0.045);
+    float near = exp(-uFeetWays[i].z / 0.035);
+    open *= 1.0 - 0.72 * near * exp(-outside / 0.022) - 0.16 * exp(-length(off) / 0.22);
+  }
+  // The body in front of the lamp, softer the higher it is.
+  vec3 coord = (uFloorLight * vec4(place, 1.0)).xyz * 0.5 + 0.5;
+  float lit = 1.0;
+  if (all(greaterThan(coord.xy, vec2(0.002))) && all(lessThan(coord.xy, vec2(0.998)))) {
+    float receiver = min(coord.z, 0.9999) - uFloorShadow.x * 2.0;
+    float angle = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) * 6.2831853;
+    float blockers = 0.0, count = 0.0;
+    for (int i = 0; i < 16; ++i) {
+      float radius = sqrt((float(i) + 0.5) / 16.0) * 0.12 / uFloorShadow.z, turn = float(i) * 2.39996323 + angle;
+      float depth = textureLod(uShadowDepth, coord.xy + radius * vec2(cos(turn), sin(turn)), 0.0).r;
+      if (depth < receiver) { blockers += depth; count += 1.0; }
+    }
+    if (count > 0.5) {
+      float wide = clamp((receiver - blockers / count) * uFloorShadow.y * 1.6, uFloorShadow.x * 2.0, 0.14 / uFloorShadow.z);
+      lit = 0.0;
+      for (int i = 0; i < 32; ++i) {
+        float radius = sqrt((float(i) + 0.5) / 32.0) * wide, turn = float(i) * 2.39996323 + angle;
+        lit += textureLod(uShadowMap, vec3(coord.xy + radius * vec2(cos(turn), sin(turn)), receiver), 0.0);
+      }
+      lit /= 32.0;
+    }
+  }
+  return (uDirect * lit + (1.0 - uDirect)) * open;
+}
+void backdrop() {
   scattered = vec4(0.0);
   // There is no free photograph of a stadium at night: that one stays drawn.
   if (uPlace > 2 && uPlaceMap.x > 0.5) {
@@ -82,4 +123,9 @@ void main() {
   float mottle = 1.0 + 0.014 * (noise2(vScreen * vec2(uAspect, 1.0) * 5.0) - 0.5) + 0.008 * (noise2(vScreen * vec2(uAspect, 1.0) * 17.0) - 0.5);
   vec3 radiance = uPaper * (0.36 + 1.3 * pool + spill) * sweep * mottle;
   color = vec4(radiance, 1.0);
+}
+
+void main() {
+  backdrop();
+  if (uFloor.x > 0.5) color.rgb *= floorShade();
 }

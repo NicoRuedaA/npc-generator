@@ -1,4 +1,5 @@
-//! Player portraits for Bevy games: give a face code, get an image.
+//! Player portraits for Bevy games, of the head or the whole body: give a face
+//! code, get an image.
 //!
 //! ```no_run
 //! use bevy::prelude::*;
@@ -17,18 +18,21 @@
 //! device the game already uses, at most one per frame. Dropping the handle
 //! cancels the work. The images are display-ready and opaque.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
-use face_core::{Detail, Face, FaceGenerator};
+use body_core::BodyGenerator;
+use face_core::{Detail, Face, FaceGenerator, Mesh};
 use face_render::{FaceModel, Framing, Readback, Renderer, View};
 
+pub use body_core::{self, Clothes, Pose};
 pub use face_core::{
-    self, Expression, Feature, Gaze, Kit, Presentation, Profile, Rgb, Trait, Variation,
+    self, Expression, Feature, Gaze, Kit, Measure, Physique, Presentation, Profile, Rgb, Trait,
+    Variation,
 };
 pub use face_render::{self, Camera, Lighting};
 
@@ -46,6 +50,13 @@ impl Plugin for FacePlugin {
     }
 }
 
+/// How a player shows from head to toe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stance {
+    pub clothes: Clothes,
+    pub pose: Pose,
+}
+
 /// How to take a portrait.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Portrait {
@@ -54,6 +65,8 @@ pub struct Portrait {
     pub gaze: Gaze,
     pub camera: Camera,
     pub lighting: Lighting,
+    /// The whole player instead of head and shoulders.
+    pub stance: Option<Stance>,
     /// Pixels.
     pub width: u32,
     pub height: u32,
@@ -68,6 +81,7 @@ impl Portrait {
             gaze: Gaze::of(&profile),
             camera: Camera::default(),
             lighting: Lighting::default(),
+            stance: None,
             width: 512,
             height: 512,
         }
@@ -102,6 +116,13 @@ impl Portrait {
         Self { gaze, ..self }
     }
 
+    /// Show the whole player. Pictures twice as high as wide fit most poses.
+    #[must_use]
+    pub fn standing(self, clothes: Clothes, pose: Pose) -> Self {
+        let stance = Some(Stance { clothes, pose });
+        Self { stance, ..self }
+    }
+
     fn shape(&self) -> Shape {
         // Small pictures never draw the fine hairs.
         let small = self.width.max(self.height) <= 320;
@@ -110,6 +131,7 @@ impl Portrait {
             profile: self.profile,
             expression: self.expression,
             gaze: self.gaze,
+            stance: self.stance,
             detail,
         }
     }
@@ -121,7 +143,36 @@ struct Shape {
     profile: Profile,
     expression: Expression,
     gaze: Gaze,
+    stance: Option<Stance>,
     detail: Detail,
+}
+
+/// A face, and the body of a whole player.
+struct Player {
+    face: Face,
+    body: Option<Mesh>,
+}
+
+impl Shape {
+    fn generate(&self, faces: &FaceGenerator, bodies: &OnceLock<BodyGenerator>) -> Player {
+        let Some(Stance { clothes, pose }) = self.stance else {
+            let face = faces.generate_with(&self.profile, self.expression, self.gaze, self.detail);
+            return Player { face, body: None };
+        };
+        let look = body_core::Look {
+            expression: self.expression,
+            gaze: self.gaze,
+            clothes,
+            pose,
+            detail: self.detail,
+        };
+        let bodies = bodies.get_or_init(|| BodyGenerator::new(faces));
+        let figure = bodies.generate_with(faces, &self.profile, look);
+        Player {
+            face: figure.face,
+            body: Some(figure.body),
+        }
+    }
 }
 
 /// Sent when an image has received its newest portrait.
@@ -135,7 +186,7 @@ struct Job {
     live: bool,
     /// Newest state drawn as a draft.
     drafted: Option<Portrait>,
-    generation: Option<(Shape, Task<Face>)>,
+    generation: Option<(Shape, Task<Player>)>,
     model: Option<(Shape, FaceModel)>,
     /// Newest portrait that was drawn.
     drawn: Option<Portrait>,
@@ -146,6 +197,8 @@ struct Job {
 #[derive(Resource)]
 pub struct Portraits {
     generator: Arc<FaceGenerator>,
+    /// Made for the first whole player.
+    bodies: Arc<OnceLock<BodyGenerator>>,
     renderer: Option<Renderer>,
     jobs: Vec<Job>,
 }
@@ -154,6 +207,7 @@ impl Default for Portraits {
     fn default() -> Self {
         Self {
             generator: Arc::new(FaceGenerator::new()),
+            bodies: Arc::default(),
             renderer: None,
             jobs: Vec::new(),
         }
@@ -246,10 +300,14 @@ impl Job {
     fn draw(&mut self, renderer: &mut Renderer) -> bool {
         let mut worked = false;
         if let Some((_, task)) = &mut self.generation
-            && let Some(face) = block_on(poll_once(task))
+            && let Some(player) = block_on(poll_once(task))
         {
             let (shape, _) = self.generation.take().expect("a face was being generated");
-            self.model = Some((shape, renderer.load(&face)));
+            let model = match &player.body {
+                Some(body) => renderer.load_figure(&player.face, body),
+                None => renderer.load(&player.face),
+            };
+            self.model = Some((shape, model));
             worked = true;
         }
         if self.readback.is_some() || self.drawn == Some(self.wanted) {
@@ -267,6 +325,7 @@ impl Job {
             profile: shape.profile,
             expression: shape.expression,
             gaze: shape.gaze,
+            stance: shape.stance,
             ..self.wanted
         };
         // Quick while it changes, and again in full once it stays the same.
@@ -275,7 +334,10 @@ impl Job {
         let view = View {
             camera: portrait.camera,
             lighting: portrait.lighting,
-            framing: Framing::Portrait,
+            framing: match portrait.stance {
+                Some(_) => Framing::Figure,
+                None => Framing::Portrait,
+            },
             width: portrait.width.max(1),
             height: portrait.height.max(1),
             draft,
@@ -317,6 +379,7 @@ fn advance(
     }
     let Portraits {
         generator,
+        bodies,
         renderer,
         jobs,
     } = &mut *portraits;
@@ -347,10 +410,9 @@ fn advance(
         let shape = job.wanted.shape();
         let loaded = job.model.as_ref().is_some_and(|(model, _)| *model == shape);
         if !loaded && job.generation.is_none() && generating < PARALLEL {
-            let generator = generator.clone();
-            let task = AsyncComputeTaskPool::get().spawn(async move {
-                generator.generate_with(&shape.profile, shape.expression, shape.gaze, shape.detail)
-            });
+            let (generator, bodies) = (generator.clone(), bodies.clone());
+            let task = AsyncComputeTaskPool::get()
+                .spawn(async move { shape.generate(&generator, &bodies) });
             job.generation = Some((shape, task));
             generating += 1;
         }

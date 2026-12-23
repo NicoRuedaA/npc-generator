@@ -9,7 +9,7 @@ use std::time::Instant;
 use bevy_face::face_core::{Detail, FaceGenerator, Randomizer};
 use bevy_face::face_render::{Camera, Framing, Renderer, View, headless};
 use bevy_face::{Expression, Gaze, Lighting, Presentation, Profile};
-use body_core::BodyGenerator;
+use body_core::{BodyGenerator, Clothes, Look, Pose};
 
 use crate::files::{file_name, parse_codes, save_png};
 
@@ -28,6 +28,8 @@ pub struct Options {
     pub gaze: Option<Gaze>,
     /// The whole player instead of head and shoulders.
     pub body: bool,
+    pub clothes: Clothes,
+    pub pose: Pose,
 }
 
 /// A random face with a random age and presentation.
@@ -69,7 +71,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(&options.output)?;
     let (device, queue) = headless()?;
     let generator = FaceGenerator::new();
-    let bodies = options.body.then(BodyGenerator::new);
+    let bodies = options.body.then(|| BodyGenerator::new(&generator));
     let mut renderer = Renderer::new(&device, &queue, generator.topology());
     let view = View {
         camera: options.camera,
@@ -112,8 +114,14 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     let gaze = options.gaze.unwrap_or(Gaze::of(profile));
                     let player = match &bodies {
                         Some(bodies) => {
-                            let figure =
-                                bodies.generate_with(&generator, profile, expression, gaze, detail);
+                            let look = Look {
+                                expression,
+                                gaze,
+                                clothes: options.clothes,
+                                pose: options.pose,
+                                detail,
+                            };
+                            let figure = bodies.generate_with(&generator, profile, look);
                             (figure.face, Some(figure.body))
                         }
                         None => {

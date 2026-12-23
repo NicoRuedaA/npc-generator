@@ -21,11 +21,6 @@ impl Volume {
         center: DVec3::new(0.0, 0.2, 0.0),
         radius: 0.36,
     };
-    /// Head to toe, with the arms away from the body.
-    pub const FIGURE: Self = Self {
-        center: DVec3::new(0.0, -0.42, 0.0),
-        radius: 1.0,
-    };
 }
 
 /// Where the portrait is taken: lights, surroundings and backdrop.
@@ -225,6 +220,15 @@ impl Setup {
             .set("uRimDirection", &self.rim_direction().to_array())
             .set("uRimColor", &self.rim_color.map(|channel| channel * rim))
             .set("uShDiffuse", diffuse);
+    }
+
+    /// Share of the light on the floor that comes straight from the lamp.
+    pub fn floor_share(&self, key: DVec3, diffuse: &[f64; 27]) -> [f64; 3] {
+        std::array::from_fn(|k| {
+            let direct = self.key_color[k] * key.y.max(0.0);
+            let around = (diffuse[k] + diffuse[3 + k]).max(1e-3);
+            direct / (direct + around)
+        })
     }
 
     /// Set the surroundings that glossy surfaces reflect.

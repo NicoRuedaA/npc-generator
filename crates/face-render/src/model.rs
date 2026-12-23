@@ -11,6 +11,7 @@ use face_core::{
 use glam::DVec3;
 use wgpu::util::DeviceExt;
 
+use crate::lighting::Volume;
 use crate::uniforms::{Layout, Uniforms};
 
 /// Vertex of every mesh except hair; unused values are zero.
@@ -22,9 +23,9 @@ pub struct MeshVertex {
     pub uv: [f32; 2],
     pub fields: [u8; FIELD_COUNT],
     /// Head: crease, curvature and eyelid masks. Lashes: strand shape. Body:
-    /// distance to the collar third.
+    /// material first, distance to the collar third.
     pub surface: [f32; 4],
-    /// Position on the average head.
+    /// Position on the average head. Body: color of the clothes.
     pub template: [f32; 3],
     /// Lashes and tear line: head vertex they grow from.
     pub root: f32,
@@ -116,6 +117,7 @@ impl Solid {
                 normal: mesh.normals[vertex],
                 uv: mesh.uvs[vertex],
                 surface: mesh.surface.get(vertex).copied().unwrap_or_default(),
+                template: mesh.colors.get(vertex).copied().unwrap_or_default(),
                 root: mesh.roots.get(vertex).map_or(0.0, |&root| root as f32),
                 ..Default::default()
             })
@@ -180,6 +182,78 @@ pub struct OcclusionBlocks {
     pub total: u32,
 }
 
+/// The space that a whole player takes up.
+#[derive(Clone, Copy)]
+pub(crate) struct Standing {
+    /// Around head and body.
+    pub volume: Volume,
+    /// Heights (m) of the ground and of the highest point.
+    pub ground: f64,
+    pub top: f64,
+    /// Middle of each shoe on the floor, its half-length and turn, and how
+    /// high it is lifted (m).
+    pub feet: [[f64; 5]; 2],
+}
+
+impl Standing {
+    fn of(body: &Mesh) -> Self {
+        // The top of the highest hair.
+        let (mut low, mut high) = (DVec3::new(-0.13, 0.0, -0.13), DVec3::new(0.13, 0.5, 0.13));
+        for point in &body.positions {
+            let point = DVec3::from(point.map(f64::from));
+            low = low.min(point);
+            high = high.max(point);
+        }
+        let ground = low.y;
+        // The shoes come one after the other, with equally many vertices.
+        let shoe = |v: &usize| [4.0, 8.0].contains(&body.surface[*v][0]);
+        let shoes: Vec<usize> = (0..body.positions.len()).filter(shoe).collect();
+        let feet = [0, 1].map(|side| {
+            let half = shoes.len() / 2;
+            let points = shoes[side * half..][..half]
+                .iter()
+                .map(|&v| (body.positions[v].map(f64::from), f64::from(body.uvs[v][0])));
+            let mean = |keep: &dyn Fn(f64) -> bool| {
+                let kept = points.clone().filter(|&(_, along)| keep(along));
+                let (sum, count) = kept.fold((DVec3::ZERO, 0.0), |(sum, count), (point, _)| {
+                    (sum + DVec3::from(point), count + 1.0)
+                });
+                sum / f64::max(count, 1.0)
+            };
+            let (heel, toe) = (mean(&|along| along < 0.3), mean(&|along| along > 0.7));
+            let way = DVec3::new(toe.x - heel.x, 0.0, toe.z - heel.z).normalize_or(DVec3::Z);
+            let lowest = points
+                .clone()
+                .map(|(point, _)| point[1])
+                .fold(f64::MAX, f64::min);
+            // Only the part of the sole that is down.
+            let (mut back, mut front) = (f64::MAX, f64::MIN);
+            for (point, _) in points.filter(|(point, _)| point[1] < lowest + 0.02) {
+                let along = (DVec3::from(point) - heel).dot(way);
+                back = back.min(along);
+                front = front.max(along);
+            }
+            let middle = heel + way * (back + front) / 2.0;
+            [
+                middle.x,
+                middle.z,
+                ((front - back) / 2.0).max(0.04),
+                way.x.atan2(way.z),
+                lowest - ground,
+            ]
+        });
+        Self {
+            volume: Volume {
+                center: (low + high) / 2.0,
+                radius: (high - low).length() / 2.0,
+            },
+            ground,
+            top: high.y,
+            feet,
+        }
+    }
+}
+
 pub(crate) struct FaceData {
     pub head: wgpu::Buffer,
     /// Solid stand-in for the hair, for soft shadows.
@@ -188,7 +262,7 @@ pub(crate) struct FaceData {
     pub bust: Solid,
     pub bust_neighbors: Option<wgpu::Buffer>,
     /// Has a body instead of a bust.
-    pub whole: bool,
+    pub standing: Option<Standing>,
     pub bun: Option<Solid>,
     pub frames: Option<Solid>,
     pub lenses: Option<Solid>,
@@ -309,7 +383,7 @@ impl Loader<'_> {
             bust_neighbors: body
                 .is_none()
                 .then(|| neighbor_buffer(device, &bust_neighbors(face.bust.mesh.positions.len()))),
-            whole: body.is_some(),
+            standing: body.map(Standing::of),
             lenses: face.glasses.as_ref().map(|glasses| solid(&glasses.lenses)),
             lashes: solid(&face.eyes.lashes),
             tear_line: solid(&face.eyes.tear_line),

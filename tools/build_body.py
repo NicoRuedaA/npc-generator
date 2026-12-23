@@ -6,16 +6,31 @@ The file is v4_0/gnm_body.npz of https://huggingface.co/google/gnm-v4. Its head
 is the one of the generator with the vertices in another order; this finds which
 is which and writes the rest of the body with the numbers of our head.
 
-Output, little endian: "SFBODY01", the number of head vertices, of body vertices
-and of triangles (u32), and
-- per head vertex, x, y, z (f32, m) on the average body,
+The shapes of GNM Body have no names. `fit_body.py` says which of them make a
+heavy or a muscular body; here their sizes are set so that the girths are those
+of ANSUR II: C. C. Gordon et al., "2012 Anthropometric Survey of U.S. Army
+Personnel: Methods and Summary Statistics", NATICK/TR-15/007, 2014.
+
+Output, little endian: "SFBODY02", the number of head vertices, of head vertices
+that follow the body, of body vertices, of triangles, of shapes, of joints, of
+turning parts and of poses (u32), and
 - per head vertex, how much of the generated head it keeps (u8, 0 to 255),
   padded to four bytes,
-- per body vertex, x, y, z (f32, m),
-- per vertex, head first, distance along the arm from the shoulder (f32, m;
+- the head vertices that follow the body (u32). "Points" are these and then all
+  of the body,
+- per point, x, y, z (f32, m) on the average body,
+- per vertex of head and body, distance along the arm from the shoulder (f32, m;
   negative elsewhere) and height over the ground (f32, m),
 - the triangles (u32) that join and make up the body. Body vertices are numbered
-  after those of the head.
+  after those of the head,
+- per joint, its parent (i32) and x, y, z (f32, m),
+- per shape, in the order of `Shape` in body-core/src/data.rs: the size of a step
+  (f32, m), the movement of every joint (3 f32, m), and that of every point
+  (3 i16, steps), padded to four bytes,
+- per turning part, the joint it turns around (u32),
+- per point, the four parts it follows (u8) and how much (u8, 255 in all),
+- per pose, in the order of tools/body-poses.json, the turn in space of every
+  part (quaternion x, y, z, w, f32).
 Everything is in the place of the generated head.
 """
 
@@ -28,12 +43,25 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, cKDTree
 
 DATA = Path(__file__).resolve().parents[1] / "crates"
 SHA256 = "262c7a3ff1a3b28926b3b251324a58c465eace7a8d1950c9da28f41db3556353"
 # Distance (m) from the seam over which the neck of the body becomes our own.
 TRANSITION = 0.09
+
+# Mean and standard deviation (cm) of stature, girth of chest, waist and
+# buttocks, and breadth between the shoulders (ANSUR II, tables of the report).
+ANSUR = {
+    "man": {"stature": (175.62, 6.86), "girths": [(105.87, 8.74), (94.06, 11.17), (101.95, 7.67)], "shoulders": (41.57, 1.92)},
+    "woman": {"stature": (162.85, 6.42), "girths": [(94.69, 8.27), (86.09, 9.99), (102.12, 7.59)], "shoulders": (36.53, 1.83)},
+}
+# Heights (m) on the average body where the girths are taken.
+GIRTHS = (1.245, 1.03, 0.87)
+# Girths at the ends of the controls, in standard deviations from the mean.
+HEAVY, LEAN, MUSCULAR = (2.2, 2.6, 2.3), (-1.8, -2.0, -1.9), (1.9, 0.3, 0.6)
+# How much of a longer body is longer bones; the rest is a larger body.
+BONES = 0.5
 
 
 def read_head():
@@ -117,6 +145,191 @@ def distances(points, triangles, start):
     return result
 
 
+FITS = json.loads((Path(__file__).resolve().parent / "body-fits.json").read_text())
+POSES = json.loads((Path(__file__).resolve().parent / "body-poses.json").read_text())
+
+
+def body_shapes(model, body, triangles, groups):
+    """Movements of vertices and joints: man, woman; heavy, lean, muscular and
+    old man; the same of a woman; taller, longer legs, broader shoulders, wider
+    waist; and some differences between one person and the next."""
+    names = [str(name) for name in model["identity_names"]]
+    joints = [str(name) for name in model["joint_names"]]
+    first = names.index("body_000")
+    count = len(FITS["bodies"]["man_slim"]["shapes"])
+    mirror = model["mirror_indices"]
+    basis = model["vertex_identity_basis"][first : first + count].astype(float)
+    # Both sides alike.
+    basis = (basis + basis[:, mirror] * [-1, 1, 1]) / 2
+    trunk = [k for k, n in enumerate(joints) if n in ("hips", "left_leg", "right_leg", "left_shoulder", "right_shoulder") or n.startswith("spine")]
+    weights = model["skinning_weights"]
+    trunk = np.isin(weights.argmax(0), trunk)
+    sides = triangles[trunk[triangles].all(1)]
+
+    def girths(coefficients):
+        """Length (cm) of a tape around chest, waist and buttocks."""
+        corners = (body + np.tensordot(coefficients, basis, 1))[sides]
+        result = []
+        for height in GIRTHS:
+            cut = []
+            for a, b in ((0, 1), (1, 2), (2, 0)):
+                p, q = corners[:, a], corners[:, b]
+                through = (p[:, 1] < height) != (q[:, 1] < height)
+                t = (height - p[through, 1]) / (q[through, 1] - p[through, 1])
+                cut.append((p[through] + (q[through] - p[through]) * t[:, None])[:, [0, 2]])
+            result.append(ConvexHull(np.concatenate(cut)).area * 100)
+        return np.array(result)
+
+    def slopes(at):
+        return np.array([(girths(at + step) - girths(at - step)) / 0.4 for step in np.eye(count) * 0.2]).T
+
+    def reach(at, wanted):
+        """The nearest body with these girths."""
+        for _ in range(6):
+            at = at + np.linalg.pinv(slopes(at)) @ (wanted - girths(at))
+        assert abs(girths(at) - wanted).max() < 0.5
+        return at
+
+    fits = {name: np.array(fit["shapes"]) for name, fit in FITS["bodies"].items()}
+    average = (body[:, 1].max() - body[:, 1].min()) * 100
+    result, middle = [], {}
+    for sex, table in ANSUR.items():
+        # Longer bones do not make a body wider.
+        size = 1 + (1 - BONES) * (table["stature"][0] / average - 1)
+        wanted = lambda ends: np.array([(mean + end * deviation) / size for (mean, deviation), end in zip(table["girths"], ends)])
+        base = reach(0.7 * fits[f"{sex}_standard"], wanted((0, 0, 0)))
+        middle[sex] = base
+        builds = [base]
+        for build, ends in (("heavy", HEAVY), ("slim", LEAN), ("muscular", MUSCULAR)):
+            towards = 0.7 * (fits[f"{sex}_{build}"] - fits[f"{sex}_standard"])
+            builds.append(reach(base + towards, wanted(ends)) - base)
+        builds.append(0.6 * (fits[f"{sex}_old"] - fits[f"{sex}_standard"]))
+        print(sex, "chest, waist, buttocks (cm):", *(f"{name} {(girths(base + move * (name != 'middle')) * size).round(1)}" for name, move in zip(("middle", "heavy", "lean", "muscular", "old"), builds)))
+        shoulder = model["template_joint_positions"][joints.index("left_arm")][0] - model["template_joint_positions"][joints.index("left_shoulder")][0]
+        others = np.mean([t["shoulders"][0] for t in ANSUR.values()])
+        broader = (table["shoulders"][0] / size - others) / 200 / shoulder
+        result.append([(moves, {"left_arm": broader, "right_arm": broader} if k == 0 else {}) for k, moves in enumerate(builds)])
+    man, woman = result
+    none = np.zeros(count)
+    limbs = ("arm", "elbow", "hand", "knee", "foot")
+    both = lambda names, value: {f"{side}_{name}": value for side in ("left", "right") for name in names}
+    fingers = {n: 0.5 for n in joints if "_hand_" in n}
+    taller = {f"spine_{k}": 1.0 for k in (1, 2, 3)} | {"neck": 1.0, "head": 0.5}
+    taller |= both(limbs, 1.0) | both(("leg", "shoulder", "toe_base"), 0.5) | fingers
+    legs = 2.5 * 0.0145 * average / 100
+    lengths = np.linalg.norm(model["template_joint_positions"] - model["template_joint_positions"][model["joint_parent_indices"]], axis=1)
+    lower = lengths[joints.index("left_knee")] + lengths[joints.index("left_foot")]
+    upper = lengths[[joints.index(f"spine_{k}") for k in (1, 2, 3)] + [joints.index("neck")]].sum()
+    longer = both(("knee", "foot"), legs / lower) | {f"spine_{k}": -legs / upper for k in (1, 2, 3)} | {"neck": -legs / upper}
+    broader = both(("arm",), 2.5 * 1.9 / 200 / shoulder)
+    controls = [man[0], woman[0], *man[1:], *woman[1:], (none, taller), (none, longer), (none, broader)]
+    # The waist alone, by one deviation, and what else tells people apart,
+    # without changing the girths.
+    slope = slopes((middle["man"] + middle["woman"]) / 2)
+    back = np.linalg.pinv(slope)
+    controls.append((back @ [0, 10.6, 0], {}))
+    free = np.eye(count) - back @ slope
+    controls += [(free[k], {}) for k in range(8)]
+    shapes = []
+    for coefficients, bones in controls:
+        bones = {names.index(f"skel_{name}"): value for name, value in bones.items()}
+        moved = np.tensordot(coefficients, basis, 1)
+        joint = np.zeros((len(joints), 3))
+        for k, value in bones.items():
+            moved = moved + value * model["vertex_identity_basis"][k]
+            joint = joint + value * model["joint_identity_basis"][k]
+        shapes.append((moved, joint))
+    return shapes
+
+
+def turning_parts(model, points):
+    """Joint of every part of the skeleton that turns, and what the points follow."""
+    weights = model["deformation_rig/skinning_weights"][:, points]
+    most = np.argsort(-weights, axis=0)[:4]
+    share = np.take_along_axis(weights, most, 0)
+    share = share / share.sum(0) * 255
+    whole = np.floor(share)
+    # The largest remainders fill up to 255.
+    order = np.argsort(np.argsort(-(share - whole), axis=0), axis=0)
+    whole += order < 255 - whole.sum(0)
+    assert (whole.sum(0) == 255).all()
+    data = np.concatenate([most, whole]).T.astype("u1").tobytes()
+    return model["deformation_rig/control_joint_indices"], data
+
+
+def turn(axis, angle):
+    x, y, z = axis
+    cross = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * cross @ cross
+
+
+def quaternion(m):
+    w = np.sqrt(max(0, 1 + m[0, 0] + m[1, 1] + m[2, 2])) / 2
+    v = [np.sqrt(max(0, 1 + 2 * m[k, k] - np.trace(m))) / 2 for k in range(3)]
+    signs = [m[2, 1] - m[1, 2], m[0, 2] - m[2, 0], m[1, 0] - m[0, 1]]
+    if w > 1e-3:
+        return np.array([np.copysign(a, s) for a, s in zip(v, signs)] + [w])
+    k = int(np.argmax(v))
+    v = [v[n] if n == k else (m[n, k] + m[k, n]) / (4 * v[k]) for n in range(3)]
+    return np.array([*v, w])
+
+
+def pose(model, entry):
+    """Turn of every part. The head stands still: the neck makes up for the body."""
+    names = [str(name) for name in model["joint_names"]]
+    at = {name: k for k, name in enumerate(names)}
+    parents, places = model["joint_parent_indices"], model["template_joint_positions"].astype(float)
+    turns = np.array(entry["turns"])
+    if "left_arm_of" in entry:
+        other = np.array(FITS["poses"][entry["left_arm_of"]]["turns"])
+        for k, name in enumerate(names):
+            if name.startswith(("left_shoulder", "left_arm", "left_elbow", "left_hand")):
+                turns[k] = other[k]
+    head = at["head"]
+    neck = turns[at["spine_3"]]
+    half = quaternion(neck)
+    angle = np.arccos(np.clip(half[3], -1, 1))
+    turns[at["neck"]] = turn(half[:3] / max(np.linalg.norm(half[:3]), 1e-9), angle) if angle > 1e-4 else np.eye(3)
+    for k in (head, at["left_eye"], at["right_eye"]):
+        turns[k] = np.eye(3)
+    for side, sign in (("left", 1), ("right", -1)):
+        hand = at[f"{side}_hand"]
+        # Arms of the references hang far out, palms ahead.
+        closer, arm_turn, hand_turn = np.radians(entry["arms"][side]) * sign
+        way = lambda a, b: turns[a] @ (places[b] - places[a]) / np.linalg.norm(places[b] - places[a])
+        arm, elbow = at[f"{side}_arm"], at[f"{side}_elbow"]
+        inwards = turn(np.array([0.0, 0.0, 1.0]), -closer)
+        inwards = turn(inwards @ way(arm, elbow), arm_turn) @ inwards
+        for k in (arm, elbow):
+            turns[k] = inwards @ turns[k]
+        # Hands of the references say little; ours go on like the forearm.
+        turns[hand] = turn(way(elbow, hand), hand_turn) @ turns[elbow]
+        fingers = [[at[f"{side}_hand_{name}_{k}"] for k in (1, 2, 3, 4)] for name in ("index", "middle", "ring", "pinky", "thumb")]
+        way = lambda a, b: (places[b] - places[a]) / np.linalg.norm(places[b] - places[a])
+        # Resting fingers already bend a little, towards the palm.
+        palm = sum(way(f[2], f[3]) - way(f[0], f[1]) for f in fingers[:4])
+        for number, finger in enumerate(fingers):
+            straight = way(finger[0], finger[3])
+            axis = np.cross(straight, palm)
+            axis /= np.linalg.norm(axis)
+            for step, k in enumerate(finger):
+                bend = min(step + 1, 3) * entry["curl"] * (0.8 if number == 4 else 1.0 + 0.12 * (number - 1))
+                turns[k] = turns[hand] @ turn(axis, np.radians(bend))
+    axes = model["bone_aligned_template_joint_orientations"][:, :, 2]
+    result = []
+    rig = [model[f"deformation_rig/{name}"] for name in ("control_joint_indices", "twist_driver_indices", "twist_fractions")]
+    for joint, driver, share in zip(*rig):
+        now = turns[joint]
+        if driver >= 0:
+            axis = axes[joint] / np.linalg.norm(axes[joint])
+            own = quaternion(turns[parents[driver]].T @ turns[driver])
+            twist = 2 * np.arctan2(own[:3] @ axis, own[3])
+            twist = (twist + np.pi) % (2 * np.pi) - np.pi
+            now = now @ turn(axis, (share - 1 if driver == joint else share) * twist)
+        result.append(quaternion(now))
+    return result
+
+
 def main(path):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == SHA256, "not the expected GNM Body v4.0"
     model = np.load(path, allow_pickle=False)
@@ -128,9 +341,7 @@ def main(path):
     head, skin = read_head()
     found, shift = match(head, skin, body, triangles, np.where(groups["head"] & groups["skin"])[0])
 
-    # Eyes, teeth and tongue stay as they are.
     covered = found >= 0
-    target = np.where(covered[:, None], body[found] - shift, head)
     ours = np.full(len(body), -1)
     ours[found[covered]] = np.where(covered)[0]
     rest = np.where(~groups["head"])[0]
@@ -160,16 +371,38 @@ def main(path):
 
     joined = ours[triangles[in_head < 3]]
     assert joined.min() >= 0
-    output = b"SFBODY01" + struct.pack("<III", len(head), len(rest), len(joined))
-    output += target.astype("<f4").tobytes()
+    # A bit more than the transition: the collar can be above it in front.
+    around = np.full(len(head), np.inf)
+    around[covered] = away[found[covered]]
+    active = np.where((share < 255) | (around < TRANSITION + 0.05))[0]
+    points_of = np.concatenate([found[active], rest])
+    assert (points_of >= 0).all()
+
+    shapes = body_shapes(model, body, triangles, groups)
+    parts, weights = turning_parts(model, points_of)
+    poses = [pose(model, entry | FITS["poses"][name]) for name, entry in POSES.items()]
+
+    output = b"SFBODY02" + struct.pack(
+        "<8I", len(head), len(active), len(rest), len(joined), len(shapes), len(points), len(parts), len(poses)
+    )
     output += share.tobytes() + bytes(-len(share) % 4)
-    output += (body[rest] - shift).astype("<f4").tobytes()
+    output += active.astype("<u4").tobytes()
+    output += (body[points_of] - shift).astype("<f4").tobytes()
     output += np.concatenate([head_places, places[rest]]).astype("<f4").tobytes()
     output += joined.astype("<u4").tobytes()
+    output += model["joint_parent_indices"].astype("<i4").tobytes()
+    output += (points - shift).astype("<f4").tobytes()
+    for moved, joints_moved in shapes:
+        moved = moved[points_of]
+        step = abs(moved).max() / 32767
+        steps = np.round(moved / step).astype("<i2").tobytes()
+        output += struct.pack("<f", step) + joints_moved.astype("<f4").tobytes() + steps + bytes(-len(steps) % 4)
+    output += parts.astype("<u4").tobytes() + weights
+    output += np.array(poses).astype("<f4").tobytes()
     file = DATA / "body-core/data/body.bin"
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_bytes(output)
-    print(f"{len(rest)} vertices and {len(joined)} triangles, {len(output) / 1e6:.1f} MB")
+    print(f"{len(rest)} vertices, {len(joined)} triangles, {len(shapes)} shapes and {len(poses)} poses, {len(output) / 1e6:.1f} MB")
 
 
 if __name__ == "__main__":

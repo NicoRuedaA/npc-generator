@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use bevy::window::ExitCondition;
-use bevy_face::{Camera, FacePlugin, Portrait, Portraits, Presentation, Profile};
+use bevy_face::{Camera, Clothes, FacePlugin, Portrait, Portraits, Pose, Presentation, Profile};
 
 fn app() -> App {
     let mut app = App::new();
@@ -96,4 +96,22 @@ fn takes_changes_and_cancels_portraits() {
     }
     let after = with_portraits(&mut app, |p, images| p.request(images, portrait));
     assert_eq!(first.data, wait(&mut app, &after).data);
+}
+
+#[test]
+fn draws_whole_players() {
+    let mut app = app();
+    let head = Portrait::new(Profile::new(7, 30, Presentation::Neutral)).sized(96, 192);
+    let whole = head.standing(Clothes::Street, Pose::Waving);
+    let live = with_portraits(&mut app, |p, images| p.request_live(images, whole));
+    let first = wait(&mut app, &live);
+    assert_eq!((first.width(), first.height()), (96, 192));
+    // Other clothes, and back to the portrait.
+    let mut before = first.data;
+    for next in [head.standing(Clothes::Kit, Pose::Waving), head] {
+        assert!(with_portraits(&mut app, |p, _| p.update(&live, next)));
+        let picture = wait(&mut app, &live).data;
+        assert_ne!(picture, before);
+        before = picture;
+    }
 }

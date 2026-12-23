@@ -7,8 +7,8 @@ use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiTextureHandle, egui};
 use bevy_face::face_core::{MAX_AGE, MIN_AGE, Randomizer};
 use bevy_face::{
-    Camera as Viewpoint, Expression, FacePlugin, Feature, Gaze, Kit, Lighting, Portrait, Portraits,
-    Presentation, Profile, Rgb, Trait,
+    Camera as Viewpoint, Clothes, Expression, FacePlugin, Feature, Gaze, Kit, Lighting, Measure,
+    Portrait, Portraits, Pose, Presentation, Profile, Rgb, Stance, Trait,
 };
 
 use crate::batch::random_profile;
@@ -322,6 +322,55 @@ fn choice(
     (wanted != selected).then_some(wanted)
 }
 
+/// Portrait or whole player, and what only shows on the latter.
+fn body_controls(ui: &mut egui::Ui, portrait: &mut Portrait, profile: &mut Profile) {
+    let before = portrait.stance;
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut portrait.stance, None, "Portrait");
+        let whole = portrait.stance.unwrap_or_default();
+        ui.selectable_value(&mut portrait.stance, Some(whole), "Whole body");
+    });
+    if before.is_some() != portrait.stance.is_some() {
+        // A zoom for one is too near or too far for the other.
+        portrait.camera.distance = Viewpoint::default().distance;
+    }
+    let Some(Stance { clothes, pose }) = &mut portrait.stance else {
+        return;
+    };
+    egui::Grid::new("body").num_columns(2).show(ui, |ui| {
+        let names = Clothes::ALL.map(|value| title(value.key()));
+        if let Some(index) = choice(ui, "Clothes", &names, *clothes as usize, true) {
+            *clothes = Clothes::ALL[index];
+        }
+        let names = Pose::ALL.map(|value| title(value.key()));
+        if let Some(index) = choice(ui, "Pose", &names, *pose as usize, true) {
+            *pose = Pose::ALL[index];
+        }
+        let physique = profile.physique();
+        for measure in Measure::ALL {
+            ui.label(match measure {
+                Measure::Height => "Height (cm)".into(),
+                _ => title(measure.key()),
+            });
+            let mut value = physique.get(measure);
+            if ui
+                .add(egui::Slider::new(&mut value, measure.range()))
+                .changed()
+            {
+                *profile = profile.with_physique(physique.with(measure, value));
+            }
+            ui.end_row();
+        }
+    });
+    let chosen = profile.has_own_physique();
+    if ui
+        .add_enabled(chosen, egui::Button::new("Usual body"))
+        .clicked()
+    {
+        *profile = profile.with_usual_physique();
+    }
+}
+
 fn controls(
     ui: &mut egui::Ui,
     editor: &mut Editor,
@@ -347,6 +396,8 @@ fn controls(
     ui.separator();
 
     let mut profile = editor.portrait.profile;
+    body_controls(ui, &mut editor.portrait, &mut profile);
+    ui.separator();
     egui::Grid::new("traits").num_columns(2).show(ui, |ui| {
         let names = PRESENTATIONS.map(|(_, name)| name.to_owned());
         let current = PRESENTATIONS
@@ -442,7 +493,7 @@ fn controls(
         ui.add(egui::Slider::new(lens, 0.5..=2.0).fixed_decimals(2));
         ui.end_row();
     });
-    ui.label("Drag the picture to turn the head, scroll to zoom.");
+    ui.label("Drag the picture to turn the player, scroll to zoom.");
     ui.horizontal(|ui| {
         if ui.button("Front").clicked() {
             editor.portrait.camera = Viewpoint::FRONT;

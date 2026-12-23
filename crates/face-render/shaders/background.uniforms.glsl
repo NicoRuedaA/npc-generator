@@ -6,4 +6,15 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   float uHalfView; // tangent of half the vertical field of view
   vec4 uPlaceMap; // photographed place on, brightness, levels, unused
   int uPlace; // see Lighting in lighting.rs
+  // Floor under a whole player: on, and its height (m).
+  vec2 uFloor;
+  vec3 uEye; // camera, and its axes
+  vec3 uRight;
+  vec3 uUp;
+  vec3 uBack;
+  vec4 uFeet[2]; // middle of the shoe (x, z) and its half-length (m)
+  vec4 uFeetWays[2]; // direction it points (x, z), height over the floor (m)
+  vec3 uDirect; // share of the light that comes from the lamp
+  vec3 uFloorShadow; // shadow map: texel, size of the lamp, width (m)
+  mat4 uFloorLight;
 };

@@ -53,6 +53,9 @@ impl Program {
 
 pub struct Programs {
     pub mesh: Program,
+    /// The same for players with a body. Apart, so that portraits keep a
+    /// shader that never changes with it, nor do their pixels.
+    pub figure: Program,
     pub hair: Program,
     pub background: Program,
     pub depth: Program,
@@ -77,6 +80,12 @@ impl Programs {
                 [scene, source!("mesh.uniforms.glsl")],
                 source!("mesh.vert"),
                 &[STUDIO, source!("mesh.frag")],
+            ),
+            figure: program(
+                "face figure",
+                [scene, source!("mesh.uniforms.glsl")],
+                source!("mesh.vert"),
+                &["#define WHOLE_BODY\n", STUDIO, source!("mesh.frag")],
             ),
             hair: program(
                 "face hair",

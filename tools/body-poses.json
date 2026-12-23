@@ -1,0 +1,9 @@
+{
+  "standing": {"animation": "idle", "moment": 0.0, "curl": 24, "arms": {"left": [15, 30, 40], "right": [15, 30, 40]}},
+  "ready": {"animation": "idle_respiracion_mirada", "moment": 0.25, "curl": 24, "arms": {"left": [12, 30, 40], "right": [12, 30, 40]}},
+  "waving": {"animation": "idle", "moment": 0.0, "curl": 6, "left_arm_of": "celebrating", "arms": {"left": [0, 0, 0], "right": [15, 30, 40]}},
+  "celebrating": {"animation": "manos_arriba", "moment": 0.12, "curl": 6, "arms": {"left": [0, 0, 0], "right": [0, 0, 0]}},
+  "talking": {"animation": "hablar_gesticulando", "moment": 0.25, "curl": 12, "arms": {"left": [0, 0, 0], "right": [0, 0, 0]}},
+  "walking": {"animation": "caminar", "moment": 0.33, "curl": 24, "arms": {"left": [15, 30, 40], "right": [15, 30, 40]}},
+  "running": {"animation": "correr", "moment": 0.05, "curl": 38, "arms": {"left": [4, 20, 40], "right": [4, 20, 40]}}
+}

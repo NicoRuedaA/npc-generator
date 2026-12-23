@@ -373,7 +373,8 @@ impl Renderer {
 
     fn draw_into(&self, model: &FaceModel, view: View, targets: &Targets) -> wgpu::Texture {
         let FaceModel { face, occlusion } = model;
-        let lens = Lens::new(&view);
+        let standing = face.standing.as_ref();
+        let lens = Lens::new(&view, standing.map(|player| [player.ground, player.top]));
         let setup = view.lighting.setup();
         let focus = Focus::new(face, &lens, view.height);
         let lashes = focus.eye_pixel < LASH_PIXEL;
@@ -381,9 +382,9 @@ impl Renderer {
         let key = lens.to_world(setup.key_direction());
         let rim = lens.to_world(setup.rim_direction());
 
-        let volume = match view.framing {
-            Framing::Portrait => Volume::HEAD,
-            Framing::Figure => Volume::FIGURE,
+        let volume = match (view.framing, standing) {
+            (Framing::Figure, Some(player)) => player.volume,
+            _ => Volume::HEAD,
         };
 
         let mut arena = Arena::default();
@@ -493,6 +494,46 @@ impl Renderer {
             .set("uPlaceMap", &map)
             .set("uHalfView", &[(lens.field_of_view / 2.0).tan()])
             .set_int("uPlace", &[view.lighting as i32]);
+        for (name, count) in [
+            ("uFloor", 2),
+            ("uEye", 3),
+            ("uRight", 3),
+            ("uUp", 3),
+            ("uBack", 3),
+            ("uFeet", 8),
+            ("uFeetWays", 8),
+            ("uDirect", 3),
+            ("uFloorShadow", 3),
+            ("uFloorLight", 16),
+        ] {
+            paper.set(name, &[0.0; 16][..count]);
+        }
+        if let (Framing::Figure, Some(player)) = (view.framing, standing) {
+            let light = if face.varied { &around.diffuse } else { drawn };
+            let turn = |axis: DVec3| lens.to_world(axis).to_array();
+            let feet = player.feet.map(|[x, z, long, _, _]| [x, z, long, 0.0]);
+            let ways = player
+                .feet
+                .map(|[_, _, _, turn, lifted]| [turn.sin(), turn.cos(), lifted, 0.0]);
+            paper
+                .set("uFloor", &[1.0, player.ground])
+                .set("uEye", &lens.eye.to_array())
+                .set("uRight", &turn(DVec3::X))
+                .set("uUp", &turn(DVec3::Y))
+                .set("uBack", &turn(DVec3::Z))
+                .set("uFeet", feet.as_flattened())
+                .set("uFeetWays", ways.as_flattened())
+                .set("uDirect", &setup.floor_share(key, light))
+                .set(
+                    "uFloorShadow",
+                    &[
+                        1.0 / f64::from(key_size),
+                        setup.key_size,
+                        2.0 * volume.radius,
+                    ],
+                )
+                .set("uFloorLight", &light_matrix(key, &volume).to_cols_array());
+        }
         let paper = arena.push(&paper);
 
         // Small pictures stay sharp.
@@ -808,6 +849,10 @@ impl Renderer {
             uniforms,
         };
 
+        let surface = match face.standing {
+            Some(_) => &pipelines.figure,
+            None => &pipelines.mesh,
+        };
         let mut draws = Vec::new();
         for (range, component) in [
             (&parts.skin, material::SKIN),
@@ -815,10 +860,10 @@ impl Renderer {
             (&parts.teeth, material::TEETH),
             (&parts.tongue, material::TONGUE),
         ] {
-            draws.push(head(&pipelines.mesh, range, mesh(component, 0)));
+            draws.push(head(surface, range, mesh(component, 0)));
         }
         let blocks = &face.blocks;
-        let clothes = if face.whole {
+        let clothes = if face.standing.is_some() {
             material::BODY
         } else {
             material::JERSEY
@@ -829,7 +874,7 @@ impl Renderer {
             (face.frames.as_ref(), material::FRAME, blocks.frames),
         ] {
             if let Some(part) = part {
-                draws.push(solid(&pipelines.mesh, part, mesh(component, block as i32)));
+                draws.push(solid(surface, part, mesh(component, block as i32)));
             }
         }
         // Blended glass goes last, on top of everything it can cover.

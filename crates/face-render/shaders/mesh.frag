@@ -16,8 +16,6 @@ layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 scattered; // light on the skin times the luminance of its color, and that luminance
 
 const float PI = 3.14159265;
-// Where the clothes of a body end (m); must match body-core/src/dress.rs.
-const float KIT_SLEEVE = 0.15, KIT_WAIST = 0.90, KIT_HEM = 0.56, KIT_SOCK = 0.41, KIT_SOLE = 0.10;
 // Scatter scale: the physical profile is very narrow at portrait scale, so its
 // distances are scaled (Penner's curvature scale); the result stays subtle.
 const float SCATTER_SCALE = 3.5;
@@ -647,7 +645,9 @@ void main() {
   float lipInside = 0.0; // where closed lips meet
   float upperLid = 0.0;
   vec4 regions = vec4(0.0);
+#ifdef WHOLE_BODY
   bool bareBody = false;
+#endif
   if (uComponent == 13) {
     // Eyelash strands: fibre shading around the tangent, root-to-tip pigment,
     // key-light shadows from the (stochastic) lash casters, coverage alpha
@@ -1179,32 +1179,126 @@ void main() {
     roughness = 0.78;
     f0 = 0.03;
     wrap = 0.3;
+#ifdef WHOLE_BODY
   } else if (uComponent == 15) {
-    // Body and clothes; vUv is the distance along the arm and the height over
-    // the ground (m), vEyeMask.x the distance to the collar.
-    float under = uCollarPlane.x - vObject.y - 0.12 * (vObject.z - uCollarPlane.y);
-    if (under < 0.0) discard;
+    // Body and clothes. vUv is the distance along the arm and the height over
+    // the ground (m), vSurface.x the material (body-core's `Material`),
+    // vSurface.y where sleeves or legs end (the way to the side on shoes),
+    // vEyeMask.x the distance to the collar, vTemplate the color.
+    // Raised arms go above the collar.
+    if (vUv.x < 0.0 && uCollarPlane.x - vObject.y - 0.12 * (vObject.z - uCollarPlane.y) < 0.0) discard;
+    int material = int(vSurface.x + 0.5);
     float along = vUv.x, height = vUv.y;
-    bareBody = along > KIT_SLEEVE || (height < KIT_HEM && height > KIT_SOCK);
+    bareBody = material == 0;
+    float footprint = max(length(dFdx(vObject)), length(dFdy(vObject)));
+    float relief = 0.0; // height of the surface (m)
+    float sewn = 0.0;
     if (bareBody) {
       // The tones that the neck has as well.
       albedo *= vec3(0.93, 0.965, 0.975) * mix(0.84, 1.0, uSkinLightness);
       albedo *= 0.965 + 0.07 * (noise3(vObject * 900.0) * 0.6 + noise3(vObject * 180.0) * 0.4);
-      albedo *= 1.0 + vec3(0.10, -0.06, -0.12) * (noise3(vObject * 34.0 + uSkinMottleOffset) - 0.5);
+      vec3 p = vObject + uSkinMottleOffset * 0.1;
+      albedo *= 1.0 + vec3(0.10, -0.06, -0.12) * (noise3(p * 34.0) - 0.5);
+      albedo *= 1.0 + vec3(0.13, 0.17, 0.18) * (noise3(p * 95.0 + 5.0) - 0.5) * 0.7;
+      // vTemplate: palms, joints and nails. Palms have little pigment.
+      float palm = vTemplate.x, joint = vTemplate.y, nail = smoothstep(0.35, 0.6, vTemplate.z);
+      vec3 pale = mix(vec3(0.42, 0.25, 0.18), albedo * vec3(1.06, 0.93, 0.9), uSkinLightness);
+      albedo = mix(albedo, pale, palm * 0.85);
+      albedo *= mix(vec3(1.0), mix(vec3(0.72, 0.7, 0.7), vec3(1.04, 0.84, 0.82), uSkinLightness), joint * 0.7);
+      albedo = mix(albedo, mix(albedo * 1.5 + vec3(0.03, 0.018, 0.014), albedo * vec3(1.12, 0.98, 0.98), uSkinLightness), nail * 0.8);
+      relief = (noise3(p * 340.0) - 0.5) * 0.00022 * (1.0 - smoothstep(0.0012, 0.003, footprint));
+      relief += (noise3(p * 820.0) - 0.5) * 0.00012 * (1.0 - smoothstep(0.0005, 0.0013, footprint));
+      // Creases across the knuckles, and veins on arms and hands.
+      relief += (noise3(p * vec3(260.0, 520.0, 260.0)) - 0.5) * 0.0005 * joint * (1.0 - smoothstep(0.001, 0.0024, footprint));
+      float vein = 1.0 - abs(2.0 * noise3(p * vec3(42.0, 13.0, 42.0) + 7.0) - 1.0);
+      vein = smoothstep(0.86, 0.99, vein) * smoothstep(0.24, 0.32, along) * (1.0 - palm) * (1.0 - nail);
+      relief += vein * 0.00025;
+      albedo *= mix(vec3(1.0), vec3(0.95, 0.985, 0.99), vein * 0.3 * uSkinLightness);
+      roughness += 0.04 - 0.12 * nail;
+      f0 = mix(f0, 0.035, nail);
     } else {
-      bool jersey = height > KIT_WAIST;
-      bool trim = jersey && (vEyeMask.x < 0.018 || along > KIT_SLEEVE - 0.014);
-      bool boot = height < KIT_SOLE;
-      albedo = jersey != trim || (height < KIT_SOCK && !boot) ? uKitPrimary : uKitSecondary;
-      if (boot) albedo = vec3(0.018);
-      float weave = noise3(vObject * 2600.0) * 0.6 + noise3(vObject * 600.0) * 0.4;
-      if (!boot) albedo *= 0.86 + 0.14 * weave;
-      roughness = boot ? 0.45 : 0.78;
+      albedo = vTemplate;
+      roughness = 0.78;
       f0 = 0.03;
       wrap = 0.3;
+      float close = 1.0 - smoothstep(0.0004, 0.0012, footprint);
+      float weave = noise3(vObject * 2600.0) * 0.6 + noise3(vObject * 600.0) * 0.4;
+      bool shoe = material == 4 || material == 8;
+      if (!shoe) albedo *= 0.86 + 0.14 * weave;
+      if (material == 1) {
+        // Jersey: collar and cuffs in the second color.
+        float edge = min(vEyeMask.x - 0.018, 0.186 - along);
+        albedo = mix(uKitSecondary * (0.86 + 0.14 * weave), albedo, smoothstep(-0.0004, 0.0004 + footprint, edge));
+        sewn = min(abs(edge), abs(along + 0.1) < 0.05 ? abs(height - 0.84) : 1.0);
+        roughness = 0.66;
+      } else if (material == 2) {
+        // Shorts: a shiny stripe of the other color at the hem.
+        albedo = mix(uKitPrimary * (0.86 + 0.14 * weave), albedo, smoothstep(-0.0004, 0.0004 + footprint, abs(height - 0.585) - 0.005));
+        roughness = 0.6;
+      } else if (material == 3) {
+        // Socks: two rings under the turned top, and ribs.
+        float ring = min(abs(height - 0.405), abs(height - 0.387)) - 0.0045;
+        if (height > 0.2) albedo = mix(uKitSecondary * (0.86 + 0.14 * weave), albedo, smoothstep(-0.0004, 0.0004 + footprint, ring));
+        roughness = 0.85;
+      } else if (material == 5) {
+        // Cotton: ribbed collar, cuffs and waistband.
+        float rib = max(1.0 - smoothstep(0.017, 0.019, vEyeMask.x), smoothstep(0.455, 0.457, along));
+        albedo *= 1.0 - 0.1 * rib;
+        sewn = min(abs(vEyeMask.x - 0.018), abs(along - vSurface.y + (vSurface.y > 0.3 ? 0.034 : 0.018)));
+        roughness = 0.88;
+      } else if (material == 6) {
+        // Denim: diagonal threads, worn pale on the thighs, sewn hems.
+        float thread = noise3(vec3(vObject.x + vObject.y, vObject.y - vObject.x, vObject.z) * vec3(300.0, 2400.0, 900.0));
+        float worn = smoothstep(0.35, 0.75, noise3(vObject * vec3(9.0, 4.0, 9.0) + uSkinMottleOffset)) * smoothstep(0.35, 0.55, height) * (1.0 - smoothstep(0.7, 0.85, height));
+        albedo *= mix(0.92, 0.7 + 0.5 * thread, close);
+        albedo = mix(albedo, albedo * 1.7 + 0.02, worn * 0.45);
+        sewn = abs(height - vSurface.y - 0.02);
+        roughness = 0.85;
+      } else if (material == 7) {
+        sewn = abs(height - vSurface.y - 0.025);
+        roughness = 0.8;
+      } else if (shoe) {
+        // vUv.x goes from heel to toe, height starts at the floor and
+        // vSurface.y is the way to the side.
+        float tall = material == 4 ? 0.011 : 0.026;
+        vec3 rubber = material == 4 ? vec3(0.04) + 0.3 * (1.0 - min(dot(albedo, vec3(1.0)), 1.0)) : vec3(0.72, 0.71, 0.68);
+        float sole = 1.0 - smoothstep(tall - 0.0004, tall + 0.0004 + footprint, height);
+        float across = abs(vSurface.y);
+        // Laces over the tongue.
+        float laced = smoothstep(0.36, 0.38, along) * (1.0 - smoothstep(0.62, 0.64, along)) * (1.0 - smoothstep(0.016, 0.018, across)) * step(0.045, height);
+        float band = abs(fract((along + across * 1.2) * 21.0) - 0.5);
+        float lace = laced * (1.0 - smoothstep(0.17, 0.23, band));
+        vec3 upper = albedo;
+        vec3 tongue = mix(upper, upper * 0.6, laced);
+        albedo = mix(tongue, dot(upper, vec3(1.0)) > 0.9 ? vec3(0.55) : vec3(0.75), lace);
+        // Another piece of leather around the heel and the toes.
+        float piece = max(1.0 - smoothstep(0.2, 0.204, along + height * 0.6), smoothstep(0.8, 0.804, along - height * 0.7));
+        albedo *= 1.0 - 0.18 * piece * (1.0 - laced);
+        albedo = mix(albedo, rubber, sole);
+        relief = lace * 0.0012 - 0.0008 * sole + 0.0006 * piece;
+        roughness = mix(material == 4 ? 0.5 : 0.64, 0.7, max(sole, lace));
+        sewn = 1.0;
+      }
+      if (!shoe) {
+        // Seams: a shallow groove, puckered cloth beside it.
+        float seen = 1.0 - smoothstep(0.0008, 0.0016, footprint);
+        float seam = (1.0 - smoothstep(0.0006, 0.0016, sewn)) * seen;
+        albedo *= 1.0 - 0.3 * seam;
+        relief = (noise3(vObject * 2600.0) - 0.5) * 0.00006 * close - 0.0006 * seam + exp(-sewn / 0.005) * (noise3(vObject * 210.0) - 0.5) * 0.001 * seen;
+      }
     }
+    vec3 px = dFdx(vViewPosition), py = dFdy(vViewPosition);
+    vec3 rx = cross(py, normal), ry = cross(normal, px);
+    float area = dot(px, rx);
+    vec3 slope = sign(area) * (dFdx(relief) * rx + dFdy(relief) * ry);
+    normal = safeNormalize(abs(area) * normal - slope, normal);
+#endif
   }
+#ifdef WHOLE_BODY
   bool skin = uComponent == 0 || bareBody;
+#else
+  bool skin = uComponent == 0;
+#endif
   if (lipInside > 0.0) {
     // The skin rolls in there; its own normals, creases and shade would draw
     // the triangles of the mesh along the line.
@@ -1279,6 +1373,12 @@ void main() {
     diffuseLight = uKeyColor * clamp((nlKey + wrap) / (1.0 + wrap), 0.0, 1.0) * shadow
       + uRimColor * clamp((dot(normal, uRimDirection) + wrap) / (1.0 + wrap), 0.0, 1.0) * rimVisibility;
   }
+#ifdef WHOLE_BODY
+  // Triangles seen from the side carry values from beyond their corners, and
+  // from afar they are as large as a pixel.
+  albedo = clamp(albedo, vec3(0.0), vec3(1.0));
+  ambientVisibility = clamp(ambientVisibility, 0.0, 1.0);
+#endif
   vec3 ambientLight = shDiffuse(normal);
   // Under the skin the soft light spreads over the pores too, red the most.
   if (skin && uSkinDetail2.z > 0.5) ambientLight = mix(ambientLight, shDiffuse(geometricNormal), vec3(0.85, 0.45, 0.25));
@@ -1322,6 +1422,10 @@ void main() {
   if (skin && uSkinDetail2.z > 0.5) {
     vec3 light = (diffuseLight + ambientLight * multiBounce(ambientVisibility, albedo)) * occlusion;
     float level = clamp(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0) * (1.0 - lipInside);
+#ifdef WHOLE_BODY
+    level = clamp(level, 0.0, 1.0);
+    if (level < 0.004) level = 0.0;
+#endif
     if (!any(isnan(light)) && !any(isinf(light))) scattered = vec4(max(light, vec3(0.0)) * level, level);
   }
 }

@@ -1,0 +1,138 @@
+//! Size and build of a player's body.
+//!
+//! Stature: mean at 19 in Spain (NCD Risk Factor Collaboration, *Lancet* 2020,
+//! 396:1511-24) with the deviations of ANSUR II (Gordon et al. 2014,
+//! NATICK/TR-15/007), whose girths by age also set the usual weight.
+
+use std::ops::RangeInclusive;
+
+use crate::profile::{Presentation, Profile};
+use crate::random::{Randomizer, hash_seed};
+use crate::variation::Trait;
+
+/// One measure of a [`Physique`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Measure {
+    /// Stature in centimeters, without hair and shoes.
+    Height,
+    /// Lean to heavy.
+    Weight,
+    /// Slight to muscular.
+    Muscle,
+    /// Narrow to broad.
+    Shoulders,
+    /// Narrow to wide, for the same weight.
+    Waist,
+    /// Short to long, for the same height.
+    Legs,
+}
+
+impl Measure {
+    /// Every measure, in the order of the codes.
+    pub const ALL: [Self; 6] = [
+        Self::Height,
+        Self::Weight,
+        Self::Muscle,
+        Self::Shoulders,
+        Self::Waist,
+        Self::Legs,
+    ];
+
+    /// Stable textual key.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Height => "height",
+            Self::Weight => "weight",
+            Self::Muscle => "muscle",
+            Self::Shoulders => "shoulders",
+            Self::Waist => "waist",
+            Self::Legs => "legs",
+        }
+    }
+
+    /// Centimeters for the height; the others are levels with the average at 50.
+    pub const fn range(self) -> RangeInclusive<u8> {
+        match self {
+            Self::Height => 140..=210,
+            _ => 0..=100,
+        }
+    }
+}
+
+/// Size and build of a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Physique([u8; Measure::ALL.len()]);
+
+impl Physique {
+    /// The body that a player has by default; the same one always gets the same.
+    pub fn of(profile: &Profile) -> Self {
+        // Deviations from the average, as good as never more than 2.5.
+        let deviation = |measure: Measure| {
+            let text = format!("{}:body:{}", profile.seed(), measure.key());
+            let mut random = Randomizer::new(hash_seed(&text));
+            let sum: f64 = (0..12).map(|_| random.next_f64()).sum();
+            (sum - 6.0).clamp(-2.5, 2.5)
+        };
+        let (mean, spread) = match profile.presentation() {
+            Presentation::Masculine => (176.1, 6.9),
+            Presentation::Feminine => (162.0, 6.4),
+            Presentation::Neutral => (169.0, 7.5),
+        };
+        // Full cheeks go with a full body.
+        let own = deviation(Measure::Weight);
+        let weight = profile.variation().map_or(own, |variation| {
+            let cheeks = (f64::from(variation.get(Trait::Fullness)) / 100.0 - 0.45) / 0.217;
+            0.6 * cheeks + 0.8 * own
+        });
+        // Waists grow by about 0.9 deviations from the twenties to the fifties.
+        let age = f64::from(profile.age());
+        let weight = weight + ((age - 25.0) / 20.0).clamp(-0.2, 1.2) * 0.75 - 0.23;
+        let level = |deviations: f64| 50.0 + 20.0 * deviations;
+        Measure::ALL
+            .into_iter()
+            .fold(Self([50; 6]), |body, measure| {
+                let value = match measure {
+                    Measure::Height => mean + spread * deviation(measure),
+                    Measure::Weight => level(weight),
+                    _ => level(deviation(measure)),
+                };
+                body.with(measure, value.round().clamp(0.0, 255.0) as u8)
+            })
+    }
+
+    pub fn get(&self, measure: Measure) -> u8 {
+        self.0[measure as usize]
+    }
+
+    /// Set a measure, clamped to its range.
+    #[must_use]
+    pub fn with(mut self, measure: Measure, value: u8) -> Self {
+        let range = measure.range();
+        self.0[measure as usize] = value.clamp(*range.start(), *range.end());
+        self
+    }
+
+    /// Distance to the average in -1..1; not for the height.
+    pub fn offset(&self, measure: Measure) -> f64 {
+        f64::from(self.get(measure)) / 50.0 - 1.0
+    }
+
+    pub(crate) fn encode(&self) -> String {
+        self.0.iter().map(|value| format!("{value:02x}")).collect()
+    }
+
+    pub(crate) fn decode(text: &str) -> Option<Self> {
+        if text.len() != 2 * Measure::ALL.len() || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut body = Self([0; 6]);
+        for measure in Measure::ALL {
+            let value = u8::from_str_radix(&text[measure as usize * 2..][..2], 16).ok()?;
+            if !measure.range().contains(&value) {
+                return None;
+            }
+            body.0[measure as usize] = value;
+        }
+        Some(body)
+    }
+}
