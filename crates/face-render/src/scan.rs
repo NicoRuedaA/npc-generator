@@ -37,7 +37,8 @@ pub struct SkinScan {
     /// Relative color of the face by tone, sex and age.
     pub ages: TextureView,
     /// Pores of forehead, cheek and nose, and lines of the lips, a layer for
-    /// each of [`MICRO_AGES`].
+    /// each of [`MICRO_AGES`]; then one for each of the people of
+    /// `SkinDetail`, with the chin instead of the lips.
     pub micro: TextureView,
     /// Patterns of four irises.
     pub irises: TextureView,
@@ -60,6 +61,24 @@ pub fn micro_layers(age: f64) -> [f64; 4] {
     };
     let share = ((age - from) / (to - from)).clamp(0.0, 1.0);
     [first, first + 1.0, share, 1.0 / share.hypot(1.0 - share)]
+}
+
+/// The layer of `micro` with the pores of a person; the gains of those of the
+/// age and of the person: with the years the first ones take over; and what is
+/// left of the relief of the scan, which is the same for everybody.
+pub fn micro_person(person: Option<u8>, age: f64) -> [f64; 4] {
+    let Some(person) = person else {
+        return [0.0, 1.0, 0.0, 1.0];
+    };
+    let share = 1.0 - 0.75 * ((age - 30.0) / 35.0).clamp(0.0, 1.0);
+    let length = share.hypot(1.0 - share);
+    let layer = MICRO_AGES.len() as f64 + f64::from(person);
+    [
+        layer,
+        (1.0 - share) / length,
+        1.35 * share / length,
+        1.0 - 0.4 * share,
+    ]
 }
 
 struct Pixels {

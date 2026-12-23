@@ -4,7 +4,7 @@ Player faces, and whole players, from short codes: a Bevy 0.20 plugin, an editor
 
 ![Portraits of 28 generated players](docs/faces.jpg)
 
-Up close, with skin detail from a scanned head:
+Up close, with skin detail from a scanned head and pores of different people:
 
 ![Close-ups of six generated players](docs/closeups.jpg)
 
@@ -177,7 +177,7 @@ Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that proje
 - Eyebrows modelled hair by hair: Mindfront for MakeHuman, CC0; see `crates/face-core/data/LICENSE-BROWS.txt`.
 - Glasses and hats: models by Elvaerwyn, punkduck and Mindfront for MakeHuman, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified, and others that are CC0. Keep this credit too; details in `crates/face-core/data/LICENSE-ACCESSORIES.txt`.
 - Patterns of the irises: photographs by Thomas Tolkien, Iskra22, Lizapopova143, Cristian Ibarra Santillan and Matt Ming, [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified. Keep this credit too; details in `crates/face-render/data/LICENSE-IRISES.txt`.
-- Finest pores and lines of the lips: estimated from pictures made with an image generator (Google Gemini); see `crates/face-render/data/LICENSE-MICRO.txt`.
+- Finest pores of several fictional people and lines of the lips: estimated from pictures made with an image generator (Google Gemini); see `crates/face-render/data/LICENSE-MICRO.txt`.
 - Photographs of places: [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/places/LICENSE.txt`.
 - Cloth and leather: photographs from [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/LICENSE-FABRICS.txt`.
 - Folds of the expressions, shoes, street clothes, numbers, crests and tattoos: own work. Thickness of the head: derived from Google GNM Head, Apache-2.0.

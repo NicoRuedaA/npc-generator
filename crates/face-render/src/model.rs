@@ -759,6 +759,13 @@ impl Loader<'_> {
                 &crate::scan::micro_layers(f64::from(face.profile.age())),
             )
             .set(
+                "uSkinPerson",
+                &crate::scan::micro_person(
+                    detail.and_then(|d| d.person),
+                    f64::from(face.profile.age()),
+                ),
+            )
+            .set(
                 "uSkinScan",
                 &detail.map_or([1.0, 0.0, 0.0, 0.0], |d| {
                     let side = if face.profile.seed().is_multiple_of(2) {

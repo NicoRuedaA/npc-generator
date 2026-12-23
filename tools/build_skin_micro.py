@@ -7,10 +7,11 @@ crates/face-render/data/LICENSE-MICRO.txt: the relief is an estimate from
 brightness (pores and creases are darker), not a measurement. Needs numpy,
 scipy and Pillow.
 
-Writes skin-micro.png, one square below the other for the ages 20, 40 and 70;
-128 is the mean height:
+Writes skin-micro.png, one square below the other; 128 is the mean height.
+First the ages 20, 40 and 70:
 - red, green, blue: forehead, cheek and nose, 4 cm wide, repeating
 - alpha: lips, LIPS_WIDTH by LIPS_HEIGHT mm around the middle of the mouth
+Then the people of PEOPLE, with the chin in alpha instead of the lips.
 """
 
 import sys
@@ -34,6 +35,20 @@ AGES = [
     ("*40yo_{}.png", "03_nose_side", 0.79, (0.497, 0.498)),
     ("70yo_{}.png", "03_nose", 0.83, (0.5, 0.505)),
 ]
+
+# Skin of other people: the clean square of each picture (left, top and side as
+# shares of it), and how often it repeats in 4 cm. Folds, nostrils and the edge
+# of the lips stay out.
+ZONES = ("01_forehead", "02_cheek", "03_nose_side", "04_chin")
+PEOPLE = {
+    "A": [(0.20, 0.15, 0.60, 2), (0.26, 0.05, 0.60, 2), (0.02, 0.27, 0.70, 3), (0.20, 0.39, 0.56, 2)],
+    "B": [(0.20, 0.12, 0.60, 2), (0.15, 0.12, 0.58, 2), (0.20, 0.30, 0.68, 3), (0.22, 0.40, 0.55, 2)],
+    "C": [(0.20, 0.02, 0.55, 2), (0.10, 0.12, 0.60, 2), (0.28, 0.27, 0.70, 3), (0.22, 0.38, 0.57, 2)],
+    "D": [(0.20, 0.25, 0.60, 2), (0.15, 0.14, 0.62, 2), (0.27, 0.28, 0.66, 3), (0.22, 0.42, 0.52, 2)],
+}
+# The same relief gives more contrast on dark skin, where little light comes out
+# of the skin itself: as deep as on the fairer person with pores of that kind.
+AS_DEEP_AS = {"B": "A", "D": "C"}
 
 
 def load(folder, pattern, part):
@@ -115,6 +130,29 @@ def lips(folder, pattern, mouth, center):
     return height * np.clip((seam - 0.8) / 1.2, 0.0, 1.0)[:, None], level
 
 
+def person(folder, name):
+    """Heights of the four zones of one person, and how deep they are."""
+    zones = []
+    for index, (part, (left, top, side, copies)) in enumerate(zip(ZONES, PEOPLE[name])):
+        brightness = load(folder, name + "_{}.png", part)
+        pixels = brightness.shape[0]
+        width = 20.0 if index == 2 else 40.0
+        height, level = relief(brightness, width / pixels, 0.9)
+        y, x, side = (int(share * pixels) for share in (top, left, side))
+        size = SIZE // copies
+        height = zoom(height[y : y + side, x : x + side], size * 1.15 / side, order=1)
+        height = repeat(height, size)
+        height = np.pad(height, (0, SIZE - size), mode="wrap")
+        zones.append((height / height.std(), level))
+    return zones
+
+
+def level_with(zones, fairer):
+    """Bring the depth of a dark person to that of a fairer one."""
+    scale = np.exp(np.mean([np.log(fair[1] / dark[1]) for dark, fair in zip(zones, fairer)]))
+    return [(height, level * scale) for height, level in zones]
+
+
 def main():
     folder = Path(sys.argv[1])
     ages = [
@@ -127,10 +165,15 @@ def main():
         for pattern, nose, mouth, center in AGES
     ]
     rows = []
-    for zones in ages:
+    people = {name: person(folder, name) for name in PEOPLE}
+    for dark, fair in AS_DEEP_AS.items():
+        people[dark] = level_with(people[dark], people[fair])
+    # The skin of the chin next to that of the cheek at 40.
+    middle = ages[1][:3] + [ages[1][1]]
+    for zones, middle in [(zones, ages[1]) for zones in ages] + [(zones, middle) for zones in people.values()]:
         # How deep each age is next to the age of 40, as far as shade tells.
-        strengths = [np.clip(zone[1] / middle[1], 0.6, 1.5) for zone, middle in zip(zones, ages[1])]
-        print("relief next to the age of 40:", np.round([z[1] / m[1] for z, m in zip(zones, ages[1])], 2))
+        strengths = [np.clip(zone[1] / middle[1], 0.6, 1.5) for zone, middle in zip(zones, middle)]
+        print("relief next to the age of 40:", np.round([z[1] / m[1] for z, m in zip(zones, middle)], 2))
         heights = np.stack([zone[0] * strength for zone, strength in zip(zones, strengths)], -1)
         rows.append(np.clip(np.round(128.0 + heights / RANGE * 127.0), 0, 255).astype(np.uint8))
     Image.fromarray(np.concatenate(rows)).save(OUTPUT, optimize=True)

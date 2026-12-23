@@ -1,8 +1,8 @@
 //! Faces with continuous traits, and their codes.
 
 use face_core::{
-    CodeError, Detail, Expression, FaceGenerator, Feature, Gaze, Presentation, Profile, Trait,
-    Variation,
+    CodeError, Detail, Expression, FaceGenerator, Feature, Gaze, Presentation, Profile, SkinDetail,
+    SkinRegions, Trait, Variation,
 };
 
 const PRESENTATIONS: [Presentation; 3] = [
@@ -319,5 +319,26 @@ fn only_new_faces_wear_hats() {
                 .iter()
                 .all(|vertex| vertex.position[1] < top + 0.002)
         );
+    }
+}
+
+#[test]
+fn players_have_the_pores_of_different_people() {
+    let count = 4000;
+    for (presentation, large) in [
+        (Presentation::Masculine, 0.3..0.55),
+        (Presentation::Feminine, 0.15..0.45),
+    ] {
+        let mut people = [0; SkinDetail::PEOPLE as usize + 1];
+        for seed in 0..count {
+            let profile = Profile::new(seed, 26, presentation);
+            let detail = SkinRegions::of(&profile).detail.expect("new faces");
+            people[detail.person.map_or(4, usize::from)] += 1;
+        }
+        let share = |of: &[u32]| f64::from(of.iter().sum::<u32>()) / f64::from(count);
+        assert!((share(&people[4..]) - 0.2).abs() < 0.03, "{people:?}");
+        // Large pores are more common where the pores are more visible.
+        assert!(large.contains(&share(&people[2..4])), "{people:?}");
+        assert!(people.iter().all(|&of| of > count / 20), "{people:?}");
     }
 }

@@ -554,6 +554,9 @@ pub struct SkinRegions {
 #[derive(Clone, Copy, Debug)]
 pub struct SkinDetail {
     pub pores: f64,
+    /// Whose pores: one of [`SkinDetail::PEOPLE`], or `None` for those that
+    /// only depend on the age.
+    pub person: Option<u8>,
     pub blemishes: f64,
     pub moles: f64,
     pub veins: f64,
@@ -561,6 +564,18 @@ pub struct SkinDetail {
     pub age_spots: f64,
     pub dark_circles: f64,
     pub lid: LidCrease,
+}
+
+impl SkinDetail {
+    /// People with pores of their own; the second half has large ones.
+    pub const PEOPLE: u8 = 4;
+
+    fn person(profile: &Profile, pores: f64) -> Option<u8> {
+        let mut random = Randomizer::new(hash_seed(&format!("{}:pores-of", profile.seed())));
+        let [own, large, which] = [(); 3].map(|()| random.next_f64());
+        let half = Self::PEOPLE / 2;
+        (own < 0.8).then(|| half * u8::from(large < pores) + u8::from(which < 0.5))
+    }
 }
 
 /// Fold of the upper eyelid; no two people have the same one.
@@ -614,6 +629,7 @@ impl SkinRegions {
         let variation = profile.variation();
         let detail = variation.map(|variation| SkinDetail {
             pores: variation.amount(Trait::Pores),
+            person: SkinDetail::person(profile, variation.amount(Trait::Pores)),
             blemishes: variation.amount(Trait::Blemishes),
             moles: variation.amount(Trait::Moles),
             veins: variation.amount(Trait::Redness),

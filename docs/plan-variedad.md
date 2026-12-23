@@ -1,7 +1,7 @@
 # Plan de variedad de jugadores
 
 Fecha: 23-12-2026. Punto de partida: `main`, commit `5098b00`.
-Rama de trabajo: `feat/variety-v5`. Estado: **implementado**, salvo el relieve de la piel (punto 5, paso 6).
+Rama de trabajo: `feat/variety-v5`. Estado: **implementado**, incluido el relieve de la piel (paso 6), en la rama `feat/skin-relief`.
 
 ## Índice
 
@@ -362,6 +362,11 @@ Condiciones de cada imagen:
   maquillaje, barba, vello largo, cicatrices ni lunares.
 - Nombre de la herramienta y condiciones que permitan redistribuir las imágenes.
 
+Estado el 23-12-2026: el usuario eligió la segunda opción y ha entregado las 16
+imágenes. Para cambiarlas: `python tools/build_skin_micro.py scans-raw/ia`, revisar
+en `PEOPLE` el recorte de cada una, para que no entren pliegues, y regenerar las
+imágenes del README.
+
 ## 11. Seguimiento
 
 | Paso | Estado | Resultado |
@@ -372,7 +377,7 @@ Condiciones de cada imagen:
 | 3. Marcas y accesorios | Hecho | 24 dibujos y 4 mangas de tatuajes, vitíligo, cicatrices en cinco sitios, pendientes, cinta y gafas de sol |
 | 4. Filtros y modo «equipo» | Hecho | Seis opciones de `batch`, `Team` y página «Team» del editor |
 | 5. Ropa de calle | Hecho | 6 prendas de arriba, 7 de abajo, 4 modelos de calzado y 20 colores con rayas y cuadros |
-| 6. Barba, posturas y piel | Hecho en parte | 4 barbas y tono propio, 3 posturas, pasos variados y 3 iris. Falta el relieve de la piel: depende del punto 10 |
+| 6. Barba, posturas y piel | Hecho | 4 barbas y tono propio, 3 posturas, pasos variados y 3 iris. Relieve de piel de cuatro personas, con 16 imágenes (punto 10) |
 | 7. Cierre | Hecho | README con sus 17 imágenes al día, licencias y medidas |
 
 Cambios respecto a lo previsto:
@@ -383,6 +388,18 @@ Cambios respecto a lo previsto:
    manga mezcla un color claro y uno oscuro. La diferencia mínima en 10 000
    equipaciones es de 52,5 unidades de CIELAB.
 3. **Franja en el pecho:** solo en la parte delantera, para no cruzarse con el dorsal.
+
+Relieve de la piel:
+
+- **Reparto:** el 80 % de los jugadores lleva los poros de una de las personas A a D y
+  el 20 %, los que ya había por edad. C y D, de poros grandes, son más probables
+  cuanto mayor es el rasgo «pores». Depende de la semilla: el código no cambia.
+- **Edad:** desde los 30 años el relieve por edad gana peso, hasta el 75 % a los 65.
+- **Escaneo común:** su relieve baja hasta un 40 % en quien lleva poros propios.
+- **Piel oscura:** la profundidad se iguala con la de la persona clara con poros del
+  mismo tipo. Sin ello, el contraste de la imagen la multiplica por 2,1 a 3,8.
+- **Alcance:** cambia los poros de `SF3` a `SF7`. `SF1` y `SF2`, 0 píxeles distintos en
+  150 imágenes.
 
 Defectos anteriores a este plan:
 

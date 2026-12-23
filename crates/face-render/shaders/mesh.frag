@@ -703,13 +703,18 @@ vec3 scanPlace() {
 float wrinkleHeight(vec2 uv, vec2 dx, vec2 dy) {
   return dot((textureGrad(uWrinkleMap, (uv - SCAN_REGION.xy) / SCAN_REGION.z, dx, dy) - 128.0 / 255.0) * 2.0, uWrinkles);
 }
-// Fine relief of the skin, -1..1: shares of forehead, cheek and nose, 4 cm a tile.
+// Fine relief of the skin, -1..1: shares of forehead, cheek, nose and chin, 4 cm a tile.
 const vec2 MICRO_TILES = vec2(13.3, 12.2);
 vec4 microLevel(vec2 at, vec2 dx, vec2 dy) {
   vec4 level = mix(textureGrad(uSkinMicro, vec3(at, uSkinMicroAge.x), dx, dy), textureGrad(uSkinMicro, vec3(at, uSkinMicroAge.y), dx, dy), uSkinMicroAge.z);
   return (level - 128.0 / 255.0) * 3.0 * uSkinMicroAge.w;
 }
-float microRelief(vec2 at, vec2 dx, vec2 dy, vec3 shares) { return dot(microLevel(at, dx, dy).rgb, shares); }
+float microRelief(vec2 at, vec2 dx, vec2 dy, vec4 shares) {
+  // Those of the ages have lips there; their chin is like the cheeks.
+  vec4 level = microLevel(at, dx, dy).rgbg * uSkinPerson.y;
+  if (uSkinPerson.z > 0.0) level += (textureGrad(uSkinMicro, vec3(at, uSkinPerson.x), dx, dy) - 128.0 / 255.0) * 3.0 * uSkinPerson.z;
+  return dot(level, shares);
+}
 #ifdef WHOLE_BODY
 // The same on arms, hands and legs, on whatever way they look.
 vec4 bodyMicro(vec3 place) {
@@ -1102,13 +1107,14 @@ void main() {
       dx *= 1.0 - 0.7 * scan.z;
       dy *= 1.0 - 0.7 * scan.z;
       float scanBase = textureGrad(uSkinRelief, scan.xy, scanX, scanY).r;
-      float relief = 1.55 * uSkinScan.y * scan.z * mix(1.0, 0.2, lip);
+      float relief = 1.55 * uSkinScan.y * uSkinPerson.w * scan.z * mix(1.0, 0.2, lip);
       dx += (textureGrad(uSkinRelief, scan.xy + scanX, scanX, scanY).r - scanBase) * relief;
       dy += (textureGrad(uSkinRelief, scan.xy + scanY, scanX, scanY).r - scanBase) * relief;
       // Pores and creases that the scan is too coarse for.
       float brow = smoothstep(0.312, 0.328, vTemplate.y);
       float nose = (1.0 - smoothstep(0.013, 0.021, abs(vTemplate.x))) * smoothstep(0.248, 0.256, vTemplate.y) * (1.0 - smoothstep(0.284, 0.3, vTemplate.y));
-      vec3 shares = vec3(brow, (1.0 - brow) * (1.0 - nose), nose) * open * mix(0.45, 1.0, front);
+      float chin = (1.0 - smoothstep(0.214, 0.224, vTemplate.y)) * (1.0 - smoothstep(0.018, 0.034, abs(vTemplate.x)));
+      vec4 shares = vec4(brow, (1.0 - brow) * (1.0 - nose) * (1.0 - chin), nose, chin) * open * mix(0.45, 1.0, front);
       vec2 microAt = vUv * MICRO_TILES + uSkinOwn.xy, microX = dFdx(vUv) * MICRO_TILES, microY = dFdy(vUv) * MICRO_TILES;
       float micro = microRelief(microAt, microX, microY, shares);
       float pore = 0.13 * uSkinScan.y;
