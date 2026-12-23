@@ -120,10 +120,11 @@ fn all_clothes_and_poses_work() {
             assert!(numbers.flatten().all(|value| value.is_finite()), "{case}");
             // It stands on the ground with its shoes.
             let shoe = match clothes {
-                Clothes::Kit => Material::Boot,
-                Clothes::Street => Material::Sneaker,
+                Clothes::Kit => [Material::Boot; 2],
+                Clothes::Street => [Material::Sneaker, Material::Runner],
             };
-            let sole = made_of(&figure, shoe).map(|v| mesh.positions[v][1]);
+            let sole = shoe.into_iter().flat_map(|shoe| made_of(&figure, shoe));
+            let sole = sole.map(|v| mesh.positions[v][1]);
             let sole = f64::from(sole.fold(f32::MAX, f32::min));
             assert!((sole - figure.ground).abs() < 0.03, "{case}: {sole}");
             // Bare arms start under the sleeves.
@@ -161,16 +162,21 @@ fn players_are_as_tall_as_they_say() {
     let faces = FaceGenerator::new();
     let bodies = BodyGenerator::new(&faces);
     let profile = Profile::new(9, 28, Presentation::Masculine);
-    let ground = |height: u8| {
+    let skin = &faces.topology().parts.skin;
+    let skin = &faces.topology().indices[skin.start as usize..skin.end as usize];
+    // From the soles to the top of the head (m).
+    let tall = |height: u8| {
         let body = profile.physique().with(Measure::Height, height);
         let profile = profile.with_physique(body);
         let look = look(&profile, Clothes::Kit, Pose::Standing);
-        bodies.generate_with(&faces, &profile, look).ground
+        let figure = bodies.generate_with(&faces, &profile, look);
+        let points = skin.iter().map(|&v| figure.face.positions[v as usize][1]);
+        (f64::from(points.fold(f32::MIN, f32::max)) - figure.ground) * figure.scale
     };
-    // The head stays in its place, so the ground is what moves.
-    let [short, middle, tall] = [150, 175, 200].map(ground);
-    assert!((short - middle - 0.25).abs() < 0.01, "{short} {middle}");
-    assert!((middle - tall - 0.25).abs() < 0.01, "{middle} {tall}");
+    let [short, middle, tall] = [150, 175, 200].map(tall);
+    println!("{short:.3} {middle:.3} {tall:.3}");
+    assert!((middle - short - 0.25).abs() < 0.01, "{short} {middle}");
+    assert!((tall - middle - 0.25).abs() < 0.01, "{middle} {tall}");
 }
 
 #[test]
@@ -187,9 +193,17 @@ fn builds_change_the_girth() {
                 let [along, height] = figure.body.uvs[v];
                 along < 0.0 && (0.98..1.08).contains(&height)
             })
-            .map(|v| figure.body.positions[v][0].abs());
-        across.fold(0.0, f32::max)
+            .map(|v| figure.body.positions[v][0]);
+        // The hips can stand to one side, so both ends count.
+        let ends = across.fold((f32::MAX, f32::MIN), |(low, high), x| {
+            (low.min(x), high.max(x))
+        });
+        f64::from(ends.1 - ends.0) * figure.scale
     };
-    assert!(width(Measure::Weight, 100) > width(Measure::Weight, 0) + 0.04);
+    println!(
+        "{:?}",
+        [0, 100].map(|weight| width(Measure::Weight, weight))
+    );
+    assert!(width(Measure::Weight, 100) > width(Measure::Weight, 0) + 0.07);
     assert!(width(Measure::Waist, 100) > width(Measure::Waist, 0));
 }

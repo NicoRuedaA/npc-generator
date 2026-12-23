@@ -236,6 +236,12 @@ pub(crate) fn grow(
     }
     if let Some(braids) = &groom.braids {
         stylist.braid(&mut strands, braids, detail);
+        if style.varied && detail == Detail::Full {
+            stylist.pull_to_rows(&mut strands, 0.5);
+        }
+    }
+    if style.varied && detail == Detail::Full {
+        stylist.soften_hairline(&mut strands);
     }
     // Tips fade over about 8 mm: a fixed fraction would thin out long hair.
     let longest = groom.length.iter().copied().fold(0.0, f64::max);
@@ -318,9 +324,16 @@ impl<'a> Stylist<'a> {
     /// Signed distance (m) from the parting line.
     fn part_offset(&self, x: f64, z: f64) -> f64 {
         let part = self.part();
+        // Drawn with a comb held by hand; the shader bends the scalp alike.
+        let bend = if self.style.varied {
+            let phase = part.x0 * 9000.0;
+            0.000_9 * (z * 190.0 + phase).sin() + 0.000_5 * (z * 470.0 + 1.7 * phase).sin()
+        } else {
+            0.0
+        };
         match part.kind {
             Parting::None => x - self.part_shift * 0.5,
-            _ => x - part.x0 - part.slope * z,
+            _ => x - part.x0 - part.slope * z - bend,
         }
     }
 
@@ -626,6 +639,69 @@ impl<'a> Stylist<'a> {
         guide
     }
 
+    /// A band of short, fine hairs in front of the hairline, denser on one
+    /// side than on the other.
+    fn soften_hairline(&self, strands: &mut StrandBuilder) {
+        const STEPS: usize = 4;
+        let salt = self.salt ^ 0x5bd1_e995;
+        for (slot, root) in self.scalp.roots.iter().enumerate() {
+            let front = root.region.hairline_front;
+            let above = self.above(root);
+            if front < 0.05 || !(-7.0..5.0).contains(&above) {
+                continue;
+            }
+            let [draw, long, turn, bend, width, shade]: [f64; 6] = {
+                let mut random = RandomStream::new(self.seed, slot as u32, salt);
+                std::array::from_fn(|_| random.next())
+            };
+            let patch = value_noise(root.position.map(|value| value * 60.0), self.seed ^ 11);
+            let band = smoothstep(-7.0, -0.5, above) * (1.0 - 0.6 * smoothstep(1.0, 5.0, above));
+            let share = if self.groom.part == Parting::None {
+                0.7
+            } else {
+                1.0
+            };
+            if draw > share * front * band * smoothstep(0.2, 0.75, patch) {
+                continue;
+            }
+            let (origin, normal) = self.root_frame(root);
+            let flat = |v: Vec3| normalize_or(sub(v, scale(normal, dot(v, normal))), [0.0; 3]);
+            // Half with the comb, half as they grow: up and to the sides.
+            let combed = flat(self.comb(origin, self.side(root.position)));
+            let own = flat([origin[0] * 6.0, 1.0, 0.0]);
+            let mut heading = flat(add(combed, own));
+            let sideways = cross(normal, heading);
+            heading = flat(add(heading, scale(sideways, (turn - 0.5) * 1.8)));
+            let sideways = cross(normal, heading);
+            let total = lerp(0.004, 0.008, long) * lerp(0.7, 1.0, band);
+            let curve = (bend - 0.5) * 0.9;
+            let points: [Vec3; STEPS + 1] = std::array::from_fn(|p| {
+                let u = p as f64 / STEPS as f64;
+                let s = u * total;
+                let mut point = add(
+                    origin,
+                    add(
+                        add(scale(heading, s), scale(sideways, s * u * curve)),
+                        scale(normal, 0.0002 + s * 0.12),
+                    ),
+                );
+                if p > 0 {
+                    self.map.keep_outside(&mut point, reach(s), 0.000_15);
+                }
+                point
+            });
+            let look = StrandLook {
+                root: root.vertex(),
+                random: shade,
+                kind: KIND_BABY,
+                half_width: 0.000_017 * (0.8 + 0.5 * width),
+                taper: Taper::Quadratic(0.8),
+                shade: [0.8, 1.0],
+            };
+            strands.add(false, &points, look, None);
+        }
+    }
+
     /// Interpolate one strand from the guides around its root.
     fn add_strand(
         &self,
@@ -684,7 +760,7 @@ impl<'a> Stylist<'a> {
         let crossed = parted
             // Near the forehead they would fall across the face.
             && !(self.style.varied && self.above(root) < 40.0)
-            && self.part_distance(root.position) < 0.0025
+            && self.part_distance(root.position) < if self.style.varied { 0.004 } else { 0.0025 }
             && hash_unit(self.seed, slot as u32, self.salt ^ 0x2c1b_3c6d) < 0.18;
         let side = self.side(root.position) * if crossed { -1.0 } else { 1.0 };
 
@@ -695,6 +771,22 @@ impl<'a> Stylist<'a> {
         if flyaway && self.style.varied {
             // Long strays would cross the face.
             wanted *= 0.6;
+        }
+
+        // Cells of about 12 mm with uneven borders.
+        let cell = root.position.map(|value| {
+            let border = value_noise(root.position.map(|p| p * 150.0), self.seed ^ 5) - 0.5;
+            ((value + 0.004 * border) / 0.012).floor() as i32 as u32
+        });
+        let cell = cell[0]
+            .wrapping_mul(0x9e37_79b1)
+            .wrapping_add(cell[1].wrapping_mul(0x85eb_ca77))
+            .wrapping_add(cell[2].wrapping_mul(0xc2b2_ae3d));
+        let lock = |salt: u32| hash_unit(self.seed, cell, self.salt ^ salt);
+        if self.style.varied && hang > 0.0 && groom.curl.is_none() {
+            // Every lock ends at its own height, and thins out towards it.
+            let thinned = hash_unit(self.seed, slot as u32, self.salt ^ 0x3f84_d5b5);
+            wanted *= (1.0 - 0.13 * lock(0x19d6_99a5)) * (1.0 - 0.3 * thinned.powi(3));
         }
 
         let near = root.guides.map(|(guide, weight)| {
@@ -840,16 +932,6 @@ impl<'a> Stylist<'a> {
                 TAU / wavelength,
             )
         });
-        // Cells of about 12 mm with uneven borders.
-        let cell = root.position.map(|value| {
-            let border = value_noise(root.position.map(|p| p * 150.0), self.seed ^ 5) - 0.5;
-            ((value + 0.004 * border) / 0.012).floor() as i32 as u32
-        });
-        let cell = cell[0]
-            .wrapping_mul(0x9e37_79b1)
-            .wrapping_add(cell[1].wrapping_mul(0x85eb_ca77))
-            .wrapping_add(cell[2].wrapping_mul(0xc2b2_ae3d));
-        let lock = |salt: u32| hash_unit(self.seed, cell, self.salt ^ salt);
         // Broad waves that neighbouring locks share, but not quite.
         let ripple = (self.style.varied && groom.hang > 0.0 && groom.curl.is_none()).then(|| {
             let place = |scale: f64, salt: u32| {

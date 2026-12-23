@@ -2,12 +2,38 @@
 
 use face_core::{Measure, Presentation, Profile, Randomizer, hash_seed};
 
+use crate::Pose;
 use crate::data::{Data, GROUND, STATURE, Shape, joint};
-use crate::math::{Transform, Vec3, add, scale, sub};
+use crate::math::{
+    Transform, Vec3, add, dot, length, lerp, scale, smoothstep, sub, times, turn_around,
+};
+use crate::stance::Stance;
 
 /// How much of a longer body is longer bones; the rest is a larger body.
 /// Must match `BONES` of `tools/build_body.py`.
 const BONES: f64 = 0.5;
+
+/// Angle between a hanging arm and this one.
+fn raised(joints: &[Vec3], turns: &[[f32; 4]], shoulder: usize, elbow: usize) -> f64 {
+    let turn = Transform::around(turns[shoulder], [0.0; 3], [0.0; 3]);
+    let way = turn.direction(sub(joints[elbow], joints[shoulder]));
+    (-way[1] / dot(way, way).sqrt()).clamp(-1.0, 1.0).acos()
+}
+
+/// Collarbones follow an arm over 70 degrees by about a third (the rhythm of
+/// Inman et al. 1944), so that the shoulder does not fold in.
+fn raise_shoulders(data: &Data, joints: &[Vec3], mut turns: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+    for ([shoulder, elbow, _], side) in joint::ARMS.into_iter().zip([-1.0, 1.0]) {
+        let beyond = raised(joints, &turns, shoulder, elbow) - 70f64.to_radians();
+        let turn = turn_around(2, side * (0.3 * beyond).clamp(0.0, 0.35));
+        for (own, &joint) in turns.iter_mut().zip(&data.parts) {
+            if joint == shoulder - 1 {
+                *own = times(turn, own.map(f64::from)).map(|value| value as f32);
+            }
+        }
+    }
+    turns
+}
 
 /// A body of its own size, before it takes a pose.
 pub struct Anatomy {
@@ -15,10 +41,33 @@ pub struct Anatomy {
     pub joints: Vec<Vec3>,
     /// Size compared with the average body.
     pub size: f64,
+    /// Meters for each unit of the points: the head of the model stays as it
+    /// is, so the unit is larger for those who have a larger head.
+    pub unit: f64,
+}
+
+/// Size of a head compared with that of the model. Heads grow less than the
+/// rest of the body: the length of the face grows by 0.42 % (men, n = 4,082)
+/// and 0.41 % (women, n = 1,986) for each 1 % of stature, and at the average
+/// stature it is 122.6 mm and 113.1 mm (ANSUR II). In the model it is 116.1 mm
+/// and 112.9 mm. Heads that are small (m) in the model already make up for
+/// half of it, or some players would look like fashion drawings.
+fn head_size(profile: &Profile, own: f64) -> f64 {
+    if profile.variation().is_none() {
+        return 1.0;
+    }
+    let (size, stature, usual) = match profile.presentation() {
+        Presentation::Masculine => (1.05, 175.6, 0.2215),
+        Presentation::Feminine => (1.0, 162.9, 0.2165),
+        Presentation::Neutral => (1.025, 169.2, 0.219),
+    };
+    let height = f64::from(profile.physique().get(Measure::Height));
+    size * (height / stature).powf(0.4) * (usual / own).clamp(0.8, 1.25).sqrt()
 }
 
 impl Anatomy {
-    pub fn of(data: &Data, profile: &Profile) -> Self {
+    /// The head has a height (m) of its own in the model.
+    pub fn of(data: &Data, profile: &Profile, head: f64) -> Self {
         let physique = profile.physique();
         let woman = match profile.presentation() {
             Presentation::Masculine => 0.0,
@@ -88,7 +137,8 @@ impl Anatomy {
         }
         // The head keeps its size, so the body makes up for the whole height.
         let top = STATURE + GROUND;
-        let height = f64::from(physique.get(Measure::Height)) / 100.0;
+        let unit = head_size(profile, head);
+        let height = f64::from(physique.get(Measure::Height)) / 100.0 / unit;
         let neck = f64::from(data.joints[joint::NECK][1]);
         let extra = (height - STATURE) / (neck - GROUND);
         apply(Shape::Taller as usize, extra * BONES);
@@ -107,12 +157,18 @@ impl Anatomy {
             points,
             joints,
             size,
+            unit,
         }
     }
 
     /// Transform of every point into a pose. The head stays where it is.
-    pub fn pose(&self, data: &Data, turns: &[[f32; 4]]) -> Vec<Transform> {
-        let turns = &self.with_room(data, turns);
+    pub fn pose(&self, data: &Data, pose: Pose, profile: &Profile) -> Vec<Transform> {
+        let turns = self.at_ease(data, pose, profile);
+        let mut turns = raise_shoulders(data, &self.joints, self.with_room(data, &turns));
+        if pose == Pose::Standing {
+            self.rest_arms(data, profile, &mut turns, Stance::of(profile));
+        }
+        let turns = &turns;
         let places = self.places(data, turns);
         let back = sub(self.joints[joint::HEAD], places[joint::HEAD]);
         let parts: Vec<Transform> = data
@@ -123,20 +179,140 @@ impl Anatomy {
                 Transform::around(turn, self.joints[joint], add(places[joint], back))
             })
             .collect();
-        data.follows
+        let mut result: Vec<Transform> = data
+            .follows
             .iter()
             .map(|(part, share)| {
-                Transform::blend(
+                Transform::skin(
                     part.iter()
                         .zip(share)
                         .map(|(&part, &share)| (parts[part as usize], f64::from(share) / 255.0)),
                 )
             })
-            .collect()
+            .collect();
+        // The deltoid bulges over a raised arm.
+        for [shoulder, elbow, _] in joint::ARMS {
+            let raised = raised(&self.joints, turns, shoulder, elbow);
+            let bulge = 0.007 * self.size * smoothstep(1.2, 2.4, raised);
+            if bulge <= 0.0 {
+                continue;
+            }
+            let side = self.joints[shoulder][0].signum();
+            for (point, transform) in self.points.iter().zip(&mut result) {
+                let gap = length(sub(*point, self.joints[shoulder])) / (0.075 * self.size);
+                let near = (-gap * gap).exp() * bulge;
+                transform.0[0][3] += side * 0.6 * near;
+                transform.0[1][3] += 0.8 * near;
+            }
+        }
+        result
+    }
+
+    /// Nobody stands like the next one: the weight rests on one leg, the hips
+    /// and the shoulders lean against each other, and arms and feet differ.
+    fn at_ease(&self, data: &Data, pose: Pose, profile: &Profile) -> Vec<[f32; 4]> {
+        let mut turns = data.poses[pose as usize].clone();
+        let amount = match pose {
+            Pose::Standing => 1.0,
+            Pose::Waving => 0.8,
+            Pose::Talking => 0.6,
+            Pose::Celebrating => 0.5,
+            Pose::Ready => 0.4,
+            Pose::Walking | Pose::Running => 0.0,
+        };
+        let text = format!("{}:body:stance", profile.seed());
+        let mut random = Randomizer::new(hash_seed(&text));
+        let mut around = |degrees: f64| {
+            let share = random.next_f64() + random.next_f64() - 1.0;
+            (share * degrees).to_radians()
+        };
+        let resting = if around(1.0) < 0.0 { 0 } else { 1 };
+        // Towards the left hand of the player, which is at positive x.
+        let side = if resting == 0 { 1.0 } else { -1.0 };
+        let tilt = side * (3.4f64.to_radians() + around(1.4)) * amount;
+        let twist = (side * 3f64.to_radians() + around(5.0)) * amount;
+        let lean = around(1.6) * amount;
+        let mut swing = |joints: &[usize], turn: [f64; 4]| {
+            for (own, joint) in turns.iter_mut().zip(&data.parts) {
+                if joints.contains(joint) {
+                    *own = times(turn, own.map(f64::from)).map(|value| value as f32);
+                }
+            }
+        };
+        let leaning = |share: f64| {
+            times(
+                turn_around(1, twist * share),
+                turn_around(2, tilt * share + lean * (1.0 - share)),
+            )
+        };
+        let [hips, low, middle, high] = joint::SPINE;
+        swing(&[hips], leaning(1.0));
+        swing(&[low], leaning(0.55));
+        swing(&[middle], leaning(0.0));
+        let [right, left] = joint::ARMS.map(|[shoulder, ..]| shoulder - 1);
+        swing(&[high, right, left], leaning(-0.5));
+        swing(&[joint::NECK], leaning(-0.25));
+        let own = if amount > 0.0 { 1.0 } else { 0.35 };
+        for [shoulder, elbow, wrist] in joint::ARMS {
+            let chain: Vec<usize> = (shoulder..=wrist + 20).collect();
+            swing(&chain, turn_around(0, around(5.0) * own));
+            swing(
+                &chain[elbow - shoulder..],
+                turn_around(0, around(7.0) * own),
+            );
+        }
+        if amount == 0.0 {
+            return turns;
+        }
+        let legs = [0, 1].map(|k| {
+            let [hip, knee, ankle] = joint::LEGS[k];
+            [hip, knee, ankle, joint::TOES[k]]
+        });
+        for (leg, side) in legs.iter().zip([-1.0, 1.0]) {
+            let open = side * (4f64.to_radians() + around(5.0)) * amount;
+            swing(leg, turn_around(1, open));
+        }
+        // Some stand with their feet further apart; the soles stay flat.
+        let apart = (0.5f64.to_radians() + around(3.0)) * amount;
+        for ([hip, knee, ..], side) in legs.iter().zip([-1.0, 1.0]) {
+            swing(&[*hip, *knee], turn_around(2, side * apart));
+        }
+        // The resting leg bends until both feet are on the ground again.
+        let level = |turns: &[[f32; 4]]| {
+            let places = self.places(data, turns);
+            let [a, b] = joint::LEGS.map(|[.., ankle]| places[ankle][1]);
+            if resting == 0 { a - b } else { b - a }
+        };
+        let wanted = level(&data.poses[pose as usize]);
+        let [hip, knee, ankle] = joint::LEGS[resting];
+        let bent = |angle: f64| {
+            let mut turns = turns.clone();
+            for (own, joint) in turns.iter_mut().zip(&data.parts) {
+                let angle = match *joint {
+                    joint if joint == hip => -angle,
+                    joint if joint == knee => angle * 1.15,
+                    joint if joint == ankle => 0.0,
+                    _ => continue,
+                };
+                let turn = times(own.map(f64::from), turn_around(0, angle));
+                *own = turn.map(|value| value as f32);
+            }
+            turns
+        };
+        let (mut low, mut high) = (0.0, 0.6);
+        for _ in 0..12 {
+            let angle = (low + high) / 2.0;
+            if level(&bent(angle)) < wanted {
+                low = angle;
+            } else {
+                high = angle;
+            }
+        }
+        bent(low)
     }
 
     /// Where the joints go.
-    fn places(&self, data: &Data, turns: &[[f32; 4]]) -> Vec<Vec3> {
+    pub fn places(&self, data: &Data, turns: &[[f32; 4]]) -> Vec<Vec3> {
         let mut places: Vec<Vec3> = Vec::with_capacity(self.joints.len());
         let mut own: Vec<Transform> = Vec::with_capacity(self.joints.len());
         for (k, &rest) in self.joints.iter().enumerate() {
@@ -147,47 +323,85 @@ impl Anatomy {
         places
     }
 
-    /// Hanging arms go around wide hips.
+    /// Hanging arms go around the trunk: the elbow beside the waist, the wrist
+    /// beside the hips.
     fn with_room(&self, data: &Data, turns: &[[f32; 4]]) -> Vec<[f32; 4]> {
+        const STEP: f64 = 0.0175;
+        // Room for shirt and sleeve between trunk and arm.
+        const CLOTH: f64 = 0.026;
+        const WRIST: f64 = 0.060;
         let mut turns = turns.to_vec();
-        // Half the width of the trunk, from the hips to the waist.
-        let trunk = self.points[data.active.len()..].iter().enumerate();
         let head = data.share.len();
-        let width = trunk
-            .filter(|(k, _)| {
-                let [along, height] = data.places[head + k];
-                along < 0.0 && (0.80..1.10).contains(&height)
+        // Half the width of the trunk between two heights.
+        let width = |low: f32, high: f32| {
+            (self.points[data.active.len()..].iter().enumerate())
+                .filter(|(k, _)| {
+                    let [along, height] = data.places[head + k];
+                    along < 0.0 && (low..high).contains(&height)
+                })
+                .map(|(_, point)| point[0].abs())
+                .fold(0.0, f64::max)
+        };
+        let waist = width(1.02, 1.14).max(width(1.14, 1.24) - 0.012);
+        let hips = width(0.80, 0.98);
+        // Half the thickness of the arm above the elbow.
+        let [upper, elbow, _] = joint::ARMS[1].map(|k| self.joints[k]);
+        let way = sub(elbow, upper);
+        let arm: Vec<f64> = (self.points[data.active.len()..].iter().enumerate())
+            .filter(|&(k, point)| {
+                point[0] > 0.0 && (0.14..0.20).contains(&data.places[head + k][0])
             })
-            .map(|(_, point)| point[0].abs())
-            .fold(0.0, f64::max);
+            .map(|(_, &point)| {
+                let t = dot(sub(point, upper), way) / dot(way, way);
+                length(sub(point, lerp(upper, elbow, t)))
+            })
+            .collect();
+        let arm = arm.iter().sum::<f64>() / arm.len().max(1) as f64;
+        let beside = waist + arm + CLOTH;
+        // Turns an arm below one of its joints sideways.
+        let swing = |turns: &mut [[f32; 4]], from: usize, angle: f64| {
+            for (part, own) in turns.iter_mut().enumerate() {
+                let mut at = Some(data.parts[part]);
+                while let Some(k) = at.filter(|&k| k != from) {
+                    at = data.parents[k];
+                }
+                if at.is_some() {
+                    let turn = times(turn_around(2, angle), own.map(f64::from));
+                    *own = turn.map(|value| value as f32);
+                }
+            }
+        };
         for (chain, sign) in joint::ARMS.into_iter().zip([-1.0, 1.0]) {
             let [shoulder, elbow, wrist] = chain;
-            for _ in 0..12 {
-                let places = self.places(data, &turns);
-                let out = |k: usize| (places[k][0] - places[joint::SPINE[0]][0]) * sign;
-                let low = places[wrist][1] < places[joint::SPINE[1]][1];
-                let ahead = (places[wrist][2] - places[joint::SPINE[0]][2]).abs() > 0.2;
-                if !low || ahead || out(wrist) > width + 0.055 && out(elbow) > width + 0.045 {
+            let out = |turns: &[[f32; 4]], k: usize| {
+                let places = self.places(data, turns);
+                (places[k][0] - places[joint::SPINE[0]][0]) * sign
+            };
+            let places = self.places(data, &turns);
+            let low = places[wrist][1] < places[joint::SPINE[1]][1];
+            let ahead = (places[wrist][2] - places[joint::SPINE[0]][2]).abs() > 0.2;
+            if !low || ahead {
+                continue;
+            }
+            for _ in 0..18 {
+                if out(&turns, elbow) > beside {
                     break;
                 }
-                let (sin, cos) = (sign * 1.5f64.to_radians()).sin_cos();
-                for (part, turn) in turns.iter_mut().enumerate() {
-                    let mut at = Some(data.parts[part]);
-                    while let Some(k) = at.filter(|&k| k != shoulder) {
-                        at = data.parents[k];
-                    }
-                    if at.is_some() {
-                        // Once more around the line of sight.
-                        let [x, y, z, w] = turn.map(f64::from);
-                        *turn = [
-                            cos * x - sin * y,
-                            cos * y + sin * x,
-                            cos * z + sin * w,
-                            cos * w - sin * z,
-                        ]
-                        .map(|value| value as f32);
-                    }
+                swing(&mut turns, shoulder, sign * STEP);
+            }
+            // The forearm hangs down again, as far as the hips let it.
+            for _ in 0..14 {
+                let more = out(&turns, wrist) - (hips + WRIST);
+                if more.abs() < 0.005 {
+                    break;
                 }
+                swing(&mut turns, elbow, -sign * STEP * more.signum());
+            }
+            for _ in 0..12 {
+                if out(&turns, wrist) > hips + WRIST - 0.006 {
+                    break;
+                }
+                swing(&mut turns, shoulder, sign * STEP);
             }
         }
         turns

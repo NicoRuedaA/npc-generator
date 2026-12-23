@@ -96,12 +96,31 @@ impl Expression {
         }
     }
 
-    /// How far the upper lids drop (mm).
-    pub(crate) fn lids(self) -> f64 {
+    /// How much further than at rest the upper and the lower lid are from the
+    /// middle of the iris (mm). Muscles around the eye push both together.
+    pub(crate) fn lids(self) -> [f64; 2] {
         match self {
-            Self::Tired => 2.3,
-            Self::Sad => 0.9,
-            _ => 0.0,
+            Self::Neutral => [0.0, 0.0],
+            Self::Alert => [1.0, 0.0],
+            Self::Soft => [-0.2, -0.3],
+            Self::Focused => [-0.9, -1.0],
+            Self::Smile => [-0.6, -0.9],
+            Self::Angry => [-1.1, -0.9],
+            Self::Sad => [-0.9, -0.1],
+            Self::Tired => [-2.5, -0.2],
+        }
+    }
+
+    /// How much higher the corners of the mouth are than at rest (mm).
+    pub(crate) fn corners(self) -> f64 {
+        match self {
+            Self::Neutral | Self::Alert => 0.0,
+            Self::Soft => 1.9,
+            Self::Focused => -0.4,
+            Self::Smile => 4.6,
+            Self::Angry => -1.4,
+            Self::Sad => -3.4,
+            Self::Tired => -1.0,
         }
     }
 
@@ -112,6 +131,25 @@ impl Expression {
             Self::Soft => 0.45,
             _ => 0.0,
         }
+    }
+
+    /// How deep the skin of forehead, brows, eyes and cheeks folds at an age:
+    /// the muscles press it together, and with time some of it stays.
+    pub fn wrinkles(self, age: f64) -> [f64; 4] {
+        let pressed = match self {
+            Self::Neutral => [0.0, 0.0, 0.0, 0.0],
+            Self::Alert => [1.0, 0.0, 0.0, 0.0],
+            Self::Soft => [0.0, 0.0, 0.3, 0.35],
+            Self::Focused => [0.05, 0.75, 0.5, 0.05],
+            Self::Smile => [0.0, 0.0, 1.0, 0.9],
+            Self::Angry => [0.0, 1.1, 0.5, 0.4],
+            Self::Sad => [0.7, 0.45, 0.1, 0.4],
+            Self::Tired => [0.25, 0.0, 0.1, 0.2],
+        };
+        let old = ((age - 24.0) / 44.0).clamp(0.0, 1.0);
+        let stays = [0.62, 0.5, 0.7, 0.6].map(|most| most * old);
+        let depth = 0.38 + 0.62 * old.sqrt();
+        [0, 1, 2, 3].map(|k| (stays[k] + depth * pressed[k]).min(1.25))
     }
 
     /// Whether the lips part.

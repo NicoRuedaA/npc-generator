@@ -74,6 +74,7 @@ impl Place {
             view_formats: &[],
         });
         let mut level = (width, pixels.clone());
+        let mut finer = None;
         for mip_level in 0..levels {
             let (width, pixels) = &level;
             let size = wgpu::Extent3d {
@@ -81,7 +82,14 @@ impl Place {
                 height: (pixels.len() / width) as u32,
                 depth_or_array_layers: 1,
             };
-            let halves: Vec<[u16; 4]> = pixels
+            // Softer reflections than a mean of squares gives.
+            let rough = (*width <= SOFT).then(|| {
+                let source = finer.as_ref().unwrap_or(&level);
+                reflected(source, *width, roughness_of(mip_level, levels))
+            });
+            let halves: Vec<[u16; 4]> = rough
+                .as_ref()
+                .unwrap_or(pixels)
                 .iter()
                 .map(|&[r, g, b]| [half(r), half(g), half(b), half(1.0)])
                 .collect();
@@ -98,7 +106,8 @@ impl Place {
                 },
                 size,
             );
-            level = halved(*width, pixels);
+            let next = halved(*width, pixels);
+            finer = Some(std::mem::replace(&mut level, next));
         }
         Self {
             texture: texture.create_view(&Default::default()),
@@ -111,12 +120,67 @@ impl Place {
     /// Light from a direction relative to the camera.
     pub fn radiance(&self, direction: DVec3) -> DVec3 {
         let height = self.pixels.len() / self.width;
+        // Inverse of `towards`.
         let u = direction.x.atan2(-direction.z) / TAU + 0.5;
         let v = direction.y.clamp(-1.0, 1.0).acos() / PI;
         let at = |t: f64, size: usize| ((t * size as f64) as usize).min(size - 1);
         let pixel = self.pixels[at(v, height) * self.width + at(u, self.width)];
         DVec3::from(pixel.map(f64::from))
     }
+}
+
+/// Widest copy of the picture that is blurred like a reflection.
+const SOFT: usize = 64;
+
+/// Roughness (GGX alpha) that a reduced copy stands for; `environmentSpecular`
+/// in mesh.frag reads them the same way.
+fn roughness_of(level: u32, levels: u32) -> f64 {
+    2f64.powi(level as i32 + 1 - levels as i32) / 1.3
+}
+
+/// Direction of the middle of a pixel, relative to the camera, and the solid
+/// angle of the pixel.
+fn towards(index: usize, width: usize) -> (DVec3, f64) {
+    let height = width / 2;
+    let down = ((index / width) as f64 + 0.5) / height as f64 * PI;
+    let around = ((index % width) as f64 + 0.5) / width as f64 * TAU - PI;
+    let (rim, up) = down.sin_cos();
+    (
+        DVec3::new(rim * around.sin(), up, -rim * around.cos()),
+        rim * PI / height as f64 * TAU / width as f64,
+    )
+}
+
+/// What a rough surface reflects in every direction, for a view along the
+/// normal (Karis 2013, "Real Shading in Unreal Engine 4").
+fn reflected((from, pixels): &(usize, Vec<[f32; 3]>), width: usize, alpha: f64) -> Vec<[f32; 3]> {
+    let source: Vec<_> = pixels
+        .iter()
+        .enumerate()
+        .map(|(index, &color)| {
+            let (way, solid) = towards(index, *from);
+            (way.as_vec3(), solid as f32, glam::Vec3::from(color))
+        })
+        .collect();
+    let square = (alpha * alpha) as f32;
+    (0..width * width / 2)
+        .map(|index| {
+            let normal = towards(index, width).0.as_vec3();
+            let (mut sum, mut total) = (glam::Vec3::ZERO, 0.0);
+            for &(way, solid, color) in &source {
+                let cosine = normal.dot(way);
+                if cosine > 0.0 {
+                    // Squared cosine to the half vector.
+                    let half = 0.5 + 0.5 * cosine;
+                    let spread = half * (square - 1.0) + 1.0;
+                    let weight = cosine * solid / (spread * spread);
+                    sum += color * weight;
+                    total += weight;
+                }
+            }
+            (sum / total).to_array()
+        })
+        .collect()
 }
 
 fn halved(width: usize, pixels: &[[f32; 3]]) -> (usize, Vec<[f32; 3]>) {

@@ -4,9 +4,11 @@
 //! Every change is a soft push of a region of the average head, so all faces
 //! share the same places.
 
+use crate::appearance::LidCrease;
 use crate::math::{Vec3, add, lerp, lerp3, scale, smoothstep, sub};
+use crate::profile::Edition;
 use crate::random::{Randomizer, hash_seed};
-use crate::{Presentation, Profile, Trait};
+use crate::{Expression, Presentation, Profile, Trait};
 
 const MM: f64 = 0.001;
 
@@ -216,14 +218,19 @@ fn presentation(side: &Side, point: Vec3, amount: f64) -> Vec3 {
     moved
 }
 
-/// Lower the upper lids over the eyeballs (mm).
-pub(crate) fn drop_lids(drop: f64, landmarks: &[Vec3], template: &[Vec3], positions: &mut [Vec3]) {
-    if drop == 0.0 {
+/// Lower the upper lids of the right and the left eye over the eyeballs (mm).
+pub(crate) fn drop_lids(
+    drop: [f64; 2],
+    landmarks: &[Vec3],
+    template: &[Vec3],
+    positions: &mut [Vec3],
+) {
+    if drop == [0.0; 2] {
         return;
     }
-    let sides = [true, false].map(|left| Side::new(landmarks, left));
+    let sides = [false, true].map(|left| Side::new(landmarks, left));
     for (position, &point) in positions.iter_mut().zip(template) {
-        for side in &sides {
+        for (side, drop) in sides.iter().zip(drop) {
             // The edge moves most; the lower lid and the eyeball stay.
             let height = point[1] - side.upper_lid[1];
             let edge = smoothstep(-3.5 * MM, -0.5 * MM, height)
@@ -235,6 +242,151 @@ pub(crate) fn drop_lids(drop: f64, landmarks: &[Vec3], template: &[Vec3], positi
                 *position,
                 millimeters([0.0, -drop * amount, 0.45 * drop * amount]),
             );
+        }
+    }
+}
+
+/// Move the edge of the lower lids of the right and the left eye up (mm); it
+/// slides over the eyeball.
+pub(crate) fn move_lower_lids(
+    rise: [f64; 2],
+    landmarks: &[Vec3],
+    template: &[Vec3],
+    positions: &mut [Vec3],
+) {
+    if rise == [0.0; 2] {
+        return;
+    }
+    let sides = [false, true].map(|left| Side::new(landmarks, left));
+    for (position, &point) in positions.iter_mut().zip(template) {
+        for (side, rise) in sides.iter().zip(rise) {
+            let depth = side.lower_lid[1] - point[1];
+            let edge = smoothstep(-3.0 * MM, -0.5 * MM, depth)
+                * (1.0 - smoothstep(1.0 * MM, 8.0 * MM, depth));
+            let across = (-((point[0] - side.lower_lid[0]) / (10.0 * MM)).powi(2)).exp();
+            let front = smoothstep(-9.0 * MM, -3.0 * MM, point[2] - side.lower_lid[2]);
+            let amount = rise * edge * across * front;
+            *position = add(*position, millimeters([0.0, amount, 0.4 * amount]));
+        }
+    }
+}
+
+/// How far the upper lids and the lower lids of the right and the left eye are
+/// from the height of the pupils (mm).
+fn lids(points: &[Vec3], pupils: [f64; 2]) -> [[f64; 2]; 2] {
+    let height = |[a, b]: [usize; 2]| (points[a][1] + points[b][1]) / 2.0;
+    [
+        [
+            (height([37, 38]) - pupils[0]) / MM,
+            (height([43, 44]) - pupils[1]) / MM,
+        ],
+        [
+            (pupils[0] - height([40, 41])) / MM,
+            (pupils[1] - height([46, 47])) / MM,
+        ],
+    ]
+}
+
+/// Height of the corners of the mouth over the line between the lips (mm).
+fn corners(points: &[Vec3]) -> f64 {
+    (points[48][1] + points[54][1] - points[62][1] - points[66][1]) / 2.0 / MM
+}
+
+/// Open the eyes and raise the corners of the mouth as far as people do.
+///
+/// The heads of the model look sleepy and sad at rest. Lids are 9.3 mm apart
+/// between 20 and 39 and get closer with age (Rana et al. 2023, *Int
+/// Ophthalmol* 43); the landmarks lie beside the widest place. Half of what
+/// makes a head differ from the others stays. `moved` is what the expression
+/// has done to the landmarks, `measure` finds them, and `pupils` are the
+/// points of the eyeballs in front of the pupils.
+pub(crate) fn settle(
+    expression: Expression,
+    age: u8,
+    moved: &[Vec3],
+    measure: impl Fn(&[Vec3]) -> Vec<Vec3>,
+    pupils: [usize; 2],
+    [landmarks, template]: [&[Vec3]; 2],
+    positions: &mut [Vec3],
+) {
+    let now = measure(positions);
+    let rest: Vec<Vec3> = now.iter().zip(moved).map(|(&a, &b)| sub(a, b)).collect();
+    let years = ((f64::from(age) - 28.0) / 32.0).clamp(0.0, 1.0);
+
+    // The upper lid covers the edge of the iris, the lower one just meets it.
+    const UPPER: f64 = 0.45;
+    let heights = pupils.map(|pupil| positions[pupil][1]);
+    let [upper, lower] = lids(&rest, heights);
+    let own = [0, 1].map(|eye| upper[eye] + lower[eye]);
+    let mean = (own[0] + own[1]) / 2.0;
+    let usual = (8.9 - 0.8 * years + 0.5 * (mean - 8.0)).clamp(7.4, 10.3);
+    let open = own.map(|one| usual + 0.4 * (one - mean));
+    let [up, down] = expression.lids();
+    let wanted = [
+        open.map(|open| UPPER * open + up * open / 8.9),
+        open.map(|open| (1.0 - UPPER) * open + down * open / 8.9),
+    ];
+    for _ in 0..4 {
+        let now = lids(&measure(positions), heights);
+        let [upper, lower] = [0, 1].map(|lid| [0, 1].map(|eye| now[lid][eye] - wanted[lid][eye]));
+        drop_lids(upper, landmarks, template, positions);
+        move_lower_lids(lower, landmarks, template, positions);
+    }
+
+    let own = (0.4 * (corners(&rest) + 2.5)).clamp(-0.9, 0.9);
+    // Lips that close afterwards draw their middle up by about as much.
+    let closing = if expression.opens_mouth() { 0.0 } else { 0.5 };
+    let wanted = own + closing - 0.1 - 1.4 * years + expression.corners();
+    let sides = [false, true].map(|left| Side::new(landmarks, left));
+    for _ in 0..3 {
+        let missing = wanted - corners(&measure(positions));
+        for (position, &point) in positions.iter_mut().zip(template) {
+            for side in &sides {
+                let near = bump(point, side.mouth_corner, millimeters([15.0, 12.0, 20.0]));
+                position[1] += missing * near * MM;
+            }
+        }
+    }
+}
+
+/// The fold of the upper lids: the skin sinks in along a line above the lashes
+/// and rolls over it, so that it casts a shade of its own. The line is that of
+/// `lidCrease` in `mesh.frag`.
+pub(crate) fn fold_lids(
+    lid: &LidCrease,
+    landmarks: &[Vec3],
+    template: &[Vec3],
+    positions: &mut [Vec3],
+) {
+    if lid.depth <= 0.0 {
+        return;
+    }
+    let sides = [true, false].map(|left| Side::new(landmarks, left));
+    for (position, &point) in positions.iter_mut().zip(template) {
+        for side in &sides {
+            let u = (point[0] * side.sign - 0.01835) / 0.0255;
+            let away = (point[1] - 0.305).abs() > 0.018 || point[2] < 0.09;
+            if away || !(-0.1..1.3).contains(&u) {
+                continue;
+            }
+            let inside = u.clamp(0.0, 1.0);
+            let arch = (inside * (1.0 - inside)).max(1e-5).powf(0.6);
+            let edge = 0.2989 + 0.00105 * u + 0.0144 * arch;
+            let height = lid.height
+                * MM
+                * lerp(lid.inner, 1.0, smoothstep(0.0, 0.45, u))
+                * lerp(1.0, 0.8, smoothstep(0.6, 1.1, u));
+            let along = smoothstep(0.0, 0.22, u) * (1.0 - smoothstep(0.85, 1.2, u));
+            // The mesh has a vertex every millimeter or two here.
+            let offset = (point[1] - edge - height) / MM;
+            let groove = (-(offset / if offset > 0.0 { 1.1 } else { 1.5 }).powi(2)).exp();
+            let roll = (-((offset - 2.9) / 1.7).powi(2)).exp();
+            let clear = smoothstep(0.4, 1.6, (point[1] - edge) / MM);
+            let push = add(
+                scale([0.0, 0.05, -0.75], groove * clear),
+                scale([0.0, -0.45, 0.4 + 0.5 * lid.hood], roll),
+            );
+            *position = add(*position, millimeters(scale(push, along * lid.depth)));
         }
     }
 }
@@ -340,7 +492,7 @@ pub(crate) fn reshape(
         Presentation::Neutral => 0.0,
     };
     let mut neck_width = 1.0 + 0.055 * sex + 0.05 * full.max(0.0);
-    if profile.broad {
+    if profile.edition >= Edition::Broad {
         // Half the width of the neck, compared with the average one.
         let half = |points: &[Vec3]| {
             let band = template.iter().zip(points);

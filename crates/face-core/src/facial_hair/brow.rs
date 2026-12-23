@@ -91,7 +91,7 @@ pub(super) fn groom(style: &BrowStyle) -> Groom {
 /// Root tint of the skin under the eyebrows.
 pub(crate) fn underlay(style: &BrowStyle) -> f64 {
     if style.varied {
-        0.58
+        0.24
     } else {
         groom(style).underlay
     }
@@ -178,7 +178,7 @@ impl Axes {
     }
 
     /// Head hairs point up, body hairs outwards, tail hairs down along the arch.
-    fn growth_angle(&self, style: &BrowStyle, t: f64, d: f64) -> f64 {
+    pub fn growth_angle(&self, style: &BrowStyle, t: f64, d: f64) -> f64 {
         let (center, half, slope) = shape(style, t);
         let rise = (slope * self.stretch).atan();
         let a = ((d - center) / half.max(0.4)).clamp(-1.6, 1.6);

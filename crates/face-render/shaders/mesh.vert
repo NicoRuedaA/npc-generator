@@ -8,7 +8,7 @@ layout(location = 6) in vec4 aFieldD;
 layout(location = 7) in vec4 aFieldE;
 layout(location = 8) in vec4 aSurface;  // cavity, |curvature| (1/mm), lash-line mask, wet mask; strands: half-width (m), random, lower-lid flag, 0
 layout(location = 9) in vec3 aTemplate; // static official template position (surface-attached masks)
-layout(location = 10) in float aAoIndex; // eye strands: AO texel of their root vertex
+layout(location = 10) in float aAoIndex; // eye strands: AO texel of their root vertex; head: how thick it is (m)
 layout(location = 11) in vec2 aFacialHair; // skin: beard and brow root density (underlay)
 // Baked per-vertex ambient occlusion stays on the GPU (one RGBA8 texel per
 // vertex, no readback). uAo.x: texel base of this draw (>= 0), -1 = use
@@ -59,7 +59,7 @@ void main() {
   float occlusion = 1.0;
   if (uAo.y == 1 && uAo.x >= 0) occlusion = bakedOcclusion(uAo.x + int(gl_VertexIndex));
   else if (uAo.y == 1 && uAo.x == -1) occlusion = bakedOcclusion(int(aAoIndex + 0.5)) * mix(uStrandRootFactor, 1.0, aUv.y);
-  vSurface = uStrand == 1 ? vec4(aSurface.z, 0.0, occlusion, 0.0) : vec4(aSurface.xy, occlusion, 0.0);
+  vSurface = uStrand == 1 ? vec4(aSurface.z, 0.0, occlusion, 0.0) : vec4(aSurface.xy, occlusion, aAoIndex);
   vEyeMask = uStrand == 1 ? vec2(coverage, aSurface.y) : aSurface.zw;
   vFacialHair = aFacialHair;
   vUv = aUv;

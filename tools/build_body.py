@@ -263,6 +263,14 @@ def turn(axis, angle):
     return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * cross @ cross
 
 
+def between(a, b):
+    """The shortest turn that takes one direction to another."""
+    a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
+    axis = np.cross(a, b)
+    size = np.linalg.norm(axis)
+    return turn(axis / size, np.arctan2(size, a @ b)) if size > 1e-9 else np.eye(3)
+
+
 def quaternion(m):
     w = np.sqrt(max(0, 1 + m[0, 0] + m[1, 1] + m[2, 2])) / 2
     v = [np.sqrt(max(0, 1 + 2 * m[k, k] - np.trace(m))) / 2 for k in range(3)]
@@ -304,16 +312,41 @@ def pose(model, entry):
             turns[k] = inwards @ turns[k]
         # Hands of the references say little; ours go on like the forearm.
         turns[hand] = turn(way(elbow, hand), hand_turn) @ turns[elbow]
+        if side in entry.get("hanging", {}):
+            # Arms that just hang: outwards, backwards and bent at the elbow.
+            # From the arms of the model, half raised, the palms come to face
+            # the thighs.
+            out, back, bent = np.radians(entry["hanging"][side])
+            rest = lambda a, b: (places[b] - places[a]) / np.linalg.norm(places[b] - places[a])
+            down = np.array([sign * np.sin(out), -np.cos(out), -np.sin(back)])
+            turns[arm] = between(rest(arm, elbow), down)
+            ahead = turn(np.array([1.0, 0.0, 0.0]), -bent)
+            turns[elbow] = between(rest(elbow, hand), ahead @ (down / np.linalg.norm(down)))
+            turns[hand] = ahead @ ahead @ turns[arm]
         fingers = [[at[f"{side}_hand_{name}_{k}"] for k in (1, 2, 3, 4)] for name in ("index", "middle", "ring", "pinky", "thumb")]
         way = lambda a, b: (places[b] - places[a]) / np.linalg.norm(places[b] - places[a])
-        # Resting fingers already bend a little, towards the palm.
-        palm = sum(way(f[2], f[3]) - way(f[0], f[1]) for f in fingers[:4])
+        # The side of the palm is where the thumb is; the little finger bends most.
+        across = fingers[3][0], fingers[0][0]
+        across = way(across[1], across[0])
+        palm = np.cross(way(hand, fingers[1][0]), across)
+        palm *= np.sign(palm @ (places[fingers[4][3]] - places[fingers[0][0]]))
+        palm /= np.linalg.norm(palm)
+        if side in entry.get("hanging", {}):
+            # Palms towards the thighs and a little back.
+            axis = turns[elbow] @ way(elbow, hand)
+            flat = lambda v: v - axis * (v @ axis)
+            now, wanted = flat(turns[hand] @ palm), flat(np.array([-sign * 0.92, 0.0, -0.4]))
+            angle = np.arctan2(np.cross(now, wanted) @ axis, now @ wanted)
+            turns[elbow] = turn(axis, 0.4 * angle) @ turns[elbow]
+            turns[hand] = turn(axis, angle) @ turns[hand]
         for number, finger in enumerate(fingers):
             straight = way(finger[0], finger[3])
-            axis = np.cross(straight, palm)
+            towards = palm if number < 4 else palm * 0.5 + across * 0.8
+            axis = np.cross(straight, towards)
             axis /= np.linalg.norm(axis)
+            share = (0.72, 0.95, 1.15, 1.3, 0.45)[number]
             for step, k in enumerate(finger):
-                bend = min(step + 1, 3) * entry["curl"] * (0.8 if number == 4 else 1.0 + 0.12 * (number - 1))
+                bend = (0.8, 1.9, 2.6, 2.6)[step] * entry["curl"] * share
                 turns[k] = turns[hand] @ turn(axis, np.radians(bend))
     axes = model["bone_aligned_template_joint_orientations"][:, :, 2]
     result = []

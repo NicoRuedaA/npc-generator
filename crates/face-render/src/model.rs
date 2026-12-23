@@ -5,12 +5,13 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use face_core::{
     CONTACT_SAMPLES, EyeRig, FIELD_COUNT, Face, HairPattern, HeadTopology, Mesh, NEIGHBORS,
-    Parting, Pigment, Presentation, REDUCED_FRACTION, StrandMesh, StrandVertex, bust_neighbors,
-    srgb_to_linear,
+    Parting, Pigment, Presentation, REDUCED_FRACTION, Randomizer, StrandMesh, StrandVertex,
+    bust_neighbors, cloth_color, hash_seed, srgb_to_linear,
 };
 use glam::DVec3;
 use wgpu::util::DeviceExt;
 
+use crate::camera::Extent;
 use crate::lighting::Volume;
 use crate::uniforms::{Layout, Uniforms};
 
@@ -27,7 +28,7 @@ pub struct MeshVertex {
     pub surface: [f32; 4],
     /// Position on the average head. Body: color of the clothes.
     pub template: [f32; 3],
-    /// Lashes and tear line: head vertex they grow from.
+    /// Lashes and tear line: head vertex they grow from. Head: its thickness (m).
     pub root: f32,
     pub facial_density: [f32; 2],
 }
@@ -188,16 +189,15 @@ pub struct OcclusionBlocks {
 pub(crate) struct Standing {
     /// Around head and body.
     pub volume: Volume,
-    /// Heights (m) of the ground and of the highest point.
-    pub ground: f64,
-    pub top: f64,
+    /// From the ground to the highest point.
+    pub extent: Extent,
     /// Middle of each shoe on the floor, its half-length and turn, and how
     /// high it is lifted (m).
     pub feet: [[f64; 5]; 2],
 }
 
 impl Standing {
-    fn of(body: &Mesh) -> Self {
+    fn of(body: &Mesh, scale: f64) -> Self {
         // The top of the highest hair.
         let (mut low, mut high) = (DVec3::new(-0.13, 0.0, -0.13), DVec3::new(0.13, 0.5, 0.13));
         for point in &body.positions {
@@ -207,7 +207,7 @@ impl Standing {
         }
         let ground = low.y;
         // The shoes come one after the other, with equally many vertices.
-        let shoe = |v: &usize| [4.0, 8.0].contains(&body.surface[*v][0]);
+        let shoe = |v: &usize| [4.0, 8.0, 9.0].contains(&body.surface[*v][0]);
         let shoes: Vec<usize> = (0..body.positions.len()).filter(shoe).collect();
         let feet = [0, 1].map(|side| {
             let half = shoes.len() / 2;
@@ -248,8 +248,11 @@ impl Standing {
                 center: (low + high) / 2.0,
                 radius: (high - low).length() / 2.0,
             },
-            ground,
-            top: high.y,
+            extent: Extent {
+                ground,
+                top: high.y,
+                scale,
+            },
             feet,
         }
     }
@@ -278,6 +281,9 @@ pub(crate) struct FaceData {
     pub look: Uniforms,
     /// Hue of the skin, luminance 1.
     pub skin_hue: [f64; 3],
+    /// Light on the side away from the lamp, compared with the usual one:
+    /// photographers move the reflector closer to dark skin.
+    pub fill: f64,
     pub paper: [f64; 3],
     pub collar: [f64; 2],
     pub eye_apexes: [DVec3; 2],
@@ -350,7 +356,8 @@ pub struct Loader<'a> {
 }
 
 impl Loader<'_> {
-    pub fn load(&self, face: &Face, body: Option<&Mesh>) -> FaceData {
+    pub fn load(&self, face: &Face, figure: Option<(&Mesh, f64)>) -> FaceData {
+        let body = figure.map(|(body, _)| body);
         let device = self.device;
         let appearance = &face.appearance;
         let count = self.topology.vertex_count as u32;
@@ -384,10 +391,11 @@ impl Loader<'_> {
             envelope: appearance
                 .hair_style
                 .map(|_| vertex_buffer(device, &envelope(face))),
-            bust_neighbors: body
-                .is_none()
-                .then(|| neighbor_buffer(device, &bust_neighbors(face.bust.mesh.positions.len()))),
-            standing: body.map(Standing::of),
+            bust_neighbors: Some(match body {
+                Some(body) => neighbor_buffer(device, &beside(body)),
+                None => neighbor_buffer(device, &bust_neighbors(face.bust.mesh.positions.len())),
+            }),
+            standing: figure.map(|(body, scale)| Standing::of(body, scale)),
             lenses: face.glasses.as_ref().map(|glasses| solid(&glasses.lenses)),
             lashes: solid(&face.eyes.lashes),
             tear_line: solid(&face.eyes.tear_line),
@@ -424,13 +432,17 @@ impl Loader<'_> {
                     min_pixels: 0.55,
                     block: 0,
                     dither: if varied { 0.22 } else { 0.0 },
-                    real: 0.0,
+                    real: if varied { 0.25 } else { 0.0 },
                 },
             ),
             look: self.look(face),
             skin_hue: {
                 let skin = living_skin(linear(appearance.skin), face.skin_regions.lightness);
                 skin.map(|value| value / luminance(skin))
+            },
+            fill: {
+                let dark = 1.0 - face.skin_regions.lightness.clamp(0.0, 1.0);
+                if varied { 1.0 + 0.7 * dark } else { 1.0 }
             },
             paper: paper(appearance.kit_primary),
             collar: [face.bust.collar_height, face.bust.collar_z],
@@ -458,7 +470,7 @@ impl Loader<'_> {
                     fields: topology.fields[vertex],
                     surface: [crease, curvature, lash, wet],
                     template: topology.template[vertex],
-                    root: 0.0,
+                    root: topology.thickness[vertex],
                     facial_density: face.facial_density[vertex],
                 }
             })
@@ -517,14 +529,18 @@ impl Loader<'_> {
             skin = living_skin(skin, regions.lightness);
             lip = living_skin(lip, regions.lightness);
         }
+        let cloth = |color| match detail {
+            Some(_) => cloth_color(color),
+            None => linear(color),
+        };
         look.set("uSkin", &skin)
             .set("uLip", &lip)
             .set("uIris", &linear(appearance.iris))
             .set("uHair", &linear(appearance.hair.mean()))
             .set("uBeardRoot", &darker(appearance.beard.mean()))
             .set("uBrowRoot", &darker(appearance.brow.mean()))
-            .set("uKitPrimary", &linear(appearance.kit_primary))
-            .set("uKitSecondary", &linear(appearance.kit_secondary))
+            .set("uKitPrimary", &cloth(appearance.kit_primary))
+            .set("uKitSecondary", &cloth(appearance.kit_secondary))
             .set(
                 "uSkinRegions",
                 &[
@@ -620,6 +636,15 @@ impl Loader<'_> {
                     0.25 + 0.5 * f64::from(face.profile.seed() / 2 % 101) / 100.0,
                 ],
             )
+            .set(
+                "uWrinkles",
+                &face.expression.wrinkles(face.profile.age().into()),
+            )
+            .set("uSkinOwn", &{
+                let mut random =
+                    Randomizer::new(hash_seed(&format!("{}:pores", face.profile.seed())));
+                [1.0, 1.0, 64.0, 64.0].map(|size| random.next_f64() * size)
+            })
             .set(
                 "uFacialUnderlay",
                 &[
@@ -757,6 +782,20 @@ fn envelope(face: &Face) -> Vec<MeshVertex> {
             ..Default::default()
         })
         .collect()
+}
+
+/// Up to [`NEIGHBORS`] vertices beside every vertex of a mesh.
+fn beside(mesh: &Mesh) -> Vec<[i32; NEIGHBORS]> {
+    let mut result = vec![[-1; NEIGHBORS]; mesh.positions.len()];
+    for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
+        for (from, to) in [(a, b), (b, c), (c, a), (b, a), (c, b), (a, c)] {
+            let row = &mut result[from as usize];
+            if let Some(place) = row.iter().position(|&n| n == -1 || n == to as i32) {
+                row[place] = to as i32;
+            }
+        }
+    }
+    result
 }
 
 pub fn neighbor_buffer(device: &wgpu::Device, neighbors: &[[i32; NEIGHBORS]]) -> wgpu::Buffer {

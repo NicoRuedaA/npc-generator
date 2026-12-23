@@ -6,13 +6,29 @@ layout(location = 4) in float vAmbient;
 layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 scattered;
 
+// Brows: 0.25 in uStrandReal. Their hairs lie side by side, and as cylinders
+// all of them would shine at once, like one piece of grey metal.
+bool brow() { return uStrandReal > 0.1 && uStrandReal < 0.5; }
 // Longitudinal fibre lobe: a normalized Gaussian in sin(theta_i) + sin(theta_r).
+// Absorption of a fibre whose many reflections add up to a colour, and back,
+// for an azimuthal roughness of 0.3 (Chiang et al. 2016, equation 9).
+const float MELANIN = 5.888;
+vec3 absorption(vec3 color) { vec3 root = log(clamp(color, 0.002, 0.98)) / MELANIN; return root * root; }
+vec3 reflectance(vec3 sigma) { return exp(-MELANIN * sqrt(sigma)); }
 float fibreLobe(float x, float width) { return exp(-0.5 * x * x / (width * width)) / (width * 2.5066283); }
+// The mirror of a single hair has no colour, but the shine of a lock has passed
+// other hairs on its way: brown hair must not look grey where it shines.
+vec3 sheenTint(vec3 albedo) {
+  float level = max(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 1e-3);
+  return mix(vec3(1.0), min(albedo / level, vec3(1.8)), 0.3);
+}
 // Marschner-style fibre scattering (in the spirit of the published real-time
 // approximations): R, TT and TRT longitudinal lobes around the half angle,
 // shifted by the cuticle tilt (R towards the root, TT and the coloured TRT
 // towards the tip), simple azimuthal terms and fixed absorption exponents,
 // plus a wrapped volume diffuse for multiple scattering. T runs root to tip.
+// Absorption follows the melanin of Chiang et al. 2016 ("A Practical and
+// Controllable Hair and Fur Model for Production Path Tracing").
 // A render strand stands for several aligned fibres; the R lobe keeps a
 // modest, neutral sheen band so dark hair stays dark between highlights.
 vec3 hairFibre(vec3 T, vec3 V, vec3 L, vec3 albedo, vec3 tt, vec3 trt, vec3 volumeNormal, float shift, float roughness) {
@@ -32,25 +48,37 @@ vec3 hairFibre(vec3 T, vec3 V, vec3 L, vec3 albedo, vec3 tt, vec3 trt, vec3 volu
   vec3 internal = fibreLobe(sum - 3.0 * shift, 4.0 * roughness) * exp(3.0 * (cosPhi - 1.0)) * 0.7 * trt;
   float wrapped = clamp((dot(volumeNormal, L) + 0.5) / 1.5, 0.0, 1.0);
   vec3 scatter = albedo * mix(wrapped * wrapped, cosL, 0.3) * 0.42;
-  return (vec3(r) + transmitted + internal) * cosL + scatter;
+  // Short hairs on the skin lie too unevenly to shine as one.
+  r *= mix(0.45, 1.0, step(0.5, uStrandReal));
+  if (brow()) {
+    r *= 0.1;
+    transmitted *= 0.3;
+    internal *= 0.3;
+  }
+  return (r * sheenTint(albedo) + transmitted + internal) * cosL + scatter;
 }
-// Deep-shadow approximation from the key depth map: each of four rotated
-// taps attenuates by the thickness of hair between the first occluder and
-// the receiver, so strands darken gradually with depth in the volume and
-// fibres never hard-shadow their neighbours.
-float hairShadow(vec3 position, float thicknessMm) {
-  if (uShadowParams.x < 0.5) return 1.0;
+// Deep-shadow approximation from the key depth map: eight rotated taps on two
+// rings attenuate by the thickness of hair between the first occluder and the
+// receiver, so strands darken gradually with depth in the volume and fibres
+// never hard-shadow their neighbours. Light scattered forwards by many fibres
+// takes their colour and reaches deeper into fair hair (after the dual
+// scattering of Zinke et al. 2008).
+vec3 hairShadow(vec3 position, float thicknessMm, vec3 albedo) {
+  if (uShadowParams.x < 0.5) return vec3(1.0);
   float texel = uShadowParams.y;
   float diameter = uShadowParams.w;
   vec3 coord = (uKeyLightMatrix * vec4(position + uKeyWorld * texel * diameter, 1.0)).xyz * 0.5 + 0.5;
-  if (coord.x < 0.002 || coord.y < 0.002 || coord.x > 0.998 || coord.y > 0.998 || coord.z >= 1.0) return 1.0;
+  if (coord.x < 0.002 || coord.y < 0.002 || coord.x > 0.998 || coord.y > 0.998 || coord.z >= 1.0) return vec3(1.0);
   float angle = interleavedNoise(floor(gl_FragCoord.xy)) * 6.2831853;
-  vec2 axis = vec2(cos(angle), sin(angle)) * texel * 1.7;
-  vec4 occluders = vec4(texture(uShadowDepth, coord.xy + axis).r, texture(uShadowDepth, coord.xy + vec2(-axis.y, axis.x)).r,
-                        texture(uShadowDepth, coord.xy - axis).r, texture(uShadowDepth, coord.xy + vec2(axis.y, -axis.x)).r);
-  vec4 depthMm = max((coord.z - occluders) * diameter * 1000.0 - 0.6, 0.0);
-  vec4 lit = exp(-depthMm / thicknessMm);
-  return dot(lit, vec4(0.25));
+  vec3 depth = 1.0 / (thicknessMm * (0.75 + 1.5 * albedo));
+  vec3 lit = vec3(0.0);
+  for (int k = 0; k < 8; k++) {
+    float turn = angle + float(k) * 2.3999632;
+    vec2 offset = vec2(cos(turn), sin(turn)) * texel * 2.6 * sqrt((float(k) + 0.5) / 8.0);
+    float covered = max((coord.z - texture(uShadowDepth, coord.xy + offset).r) * diameter * 1000.0 - 0.6, 0.0);
+    lit += exp(-covered * depth);
+  }
+  return lit * 0.125;
 }
 // Rim light visibility: one hardware-filtered tap of the rim depth map.
 float rimVisibility(vec3 position, vec3 normal) {
@@ -87,24 +115,24 @@ void main() {
   // darker roots, sun-lightened tips on lighter colours.
   float grey = uHairFibre.y;
   float greyShare = grey + (fract(random * 7.31 + 0.137) - 0.5) * 1.8 * min(grey, 1.0 - grey);
-  // Mixed in display-like (gamma 2) space, like the model's age-greyed hair
-  // colour, so a few grey strands do not read greyer than that colour.
-  vec3 pigment = mix(sqrt(uHairPigment), sqrt(uHairGrey), greyShare);
-  pigment *= pigment * (0.8 + 0.4 * fract(random * 3.71 + 0.5));
-  pigment *= mix(0.68, 1.0, smoothstep(0.0, 0.3, t));
-  pigment = mix(pigment, pigment * 1.5 + vec3(0.035, 0.026, 0.014), uHairFibre.x * (1.0 - greyShare) * smoothstep(0.4, 1.0, t));
-  pigment = clamp(pigment, vec3(0.002), vec3(0.95));
-  // Absorption along the fibre: once through (TT) and twice (TRT); dark
-  // (eumelanin-rich) fibres transmit almost nothing, so black and dark brown
-  // hair never glow grey in the rim or through thin frizz.
-  vec3 tt = sqrt(pigment) * clamp(pigment * 6.0, 0.0, 1.0);
+  // Melanin differs from hair to hair, is densest at the roots and bleached
+  // at the tips. Grey hairs have hardly any.
+  vec3 sigma = mix(absorption(uHairPigment), absorption(uHairGrey), smoothstep(0.0, 1.0, greyShare));
+  sigma *= 0.72 + 0.56 * fract(random * 3.71 + 0.5);
+  sigma *= mix(1.3, 1.0, smoothstep(0.0, 0.3, t));
+  sigma *= mix(1.0, 0.5, uHairFibre.x * (1.0 - greyShare) * smoothstep(0.4, 1.0, t));
+  vec3 pigment = clamp(reflectance(sigma), vec3(0.002), vec3(0.95));
+  // Once through the few fibres of a strand (TT) and twice (TRT): black hair
+  // never glows grey in the rim or through thin frizz.
+  vec3 tt = exp(-sigma * 6.0);
   vec3 trt = pigment * sqrt(tt);
   vec3 volumeWorld = normalize(vObject - uHairCenter);
   vec3 volumeView = normalize(mat3(uView) * volumeWorld);
   // Cuticle tilt (~3 degrees), varying slightly per strand.
   float shift = 0.052 + 0.03 * (fract(random * 5.3) - 0.5);
-  float roughness = uHairFibre.z;
-  float keyLit = hairShadow(vObject, 3.2);
+  // Hair without pigment is coarser: no metal in grey locks.
+  float roughness = uHairFibre.z * mix(1.0, 1.45, greyShare);
+  vec3 keyLit = hairShadow(vObject, 3.2, pigment);
   if (uStrandDither > 0.0 && uStrandReal < 0.5) {
     // Short hairs reach out of the skin's own shade; they must not glow there.
     keyLit *= smoothstep(-0.05, 0.4, dot(volumeView, uKeyDirection));
@@ -115,15 +143,19 @@ void main() {
     pigment *= mix(1.22, 0.72, smoothstep(0.1, 0.75, depth));
     tt = mix(tt, sqrt(pigment), 0.55);
     trt = mix(trt, pigment, 0.35);
-    keyLit = mix(keyLit, 1.0, 0.12);
+    keyLit = mix(keyLit, vec3(1.0), 0.12);
   }
+  // Every hair of a brow has a tone of its own. The nose shades the skin of the
+  // lip, but hairs that stand out of it still see the room.
+  if (brow()) pigment *= 0.75 + 0.7 * fract(random * 11.7);
+  float ambient = uStrandDither > 0.0 && uStrandReal < 0.5 ? mix(vAmbient, 1.0, 0.35) : vAmbient;
   float rimLit = dot(volumeView, uRimDirection) < -0.6 ? 0.0 : rimVisibility(vObject, volumeWorld);
   vec3 radiance = uKeyColor * keyLit * hairFibre(tangent, viewDirection, uKeyDirection, pigment, tt, trt, volumeView, shift, roughness)
     + uRimColor * rimLit * hairFibre(tangent, viewDirection, uRimDirection, pigment, tt, trt, volumeView, shift, roughness);
   // Ambient: studio SH on the volume normal (multiple scattering keeps the
   // mass warm) and a faint sheen of the studio around the fibre.
   vec3 fibreNormal = normalize(viewDirection - tangent * dot(viewDirection, tangent) + vec3(0.0, 0.0, 1e-4));
-  radiance += (pigment * shDiffuse(volumeView) * 0.75 + shDiffuse(reflect(-viewDirection, fibreNormal)) * 0.02) * vAmbient;
+  radiance += (pigment * shDiffuse(volumeView) * 0.75 + shDiffuse(reflect(-viewDirection, fibreNormal)) * sheenTint(pigment) * (brow() ? 0.002 : mix(0.008, 0.02, step(0.5, uStrandReal)))) * ambient;
   // Soft shoulder on HDR highlights so single MSAA samples cannot alias.
   float peak = max(max(radiance.r, radiance.g), radiance.b);
   if (peak > 2.5) radiance *= (2.5 + (peak - 2.5) / (1.0 + (peak - 2.5) / 2.5)) / peak;

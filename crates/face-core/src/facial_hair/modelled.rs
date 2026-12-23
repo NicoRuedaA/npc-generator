@@ -1,5 +1,6 @@
 //! Eyebrows modelled hair by hair, moved to the brow of each face.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use super::{
@@ -128,7 +129,7 @@ impl Wear {
     fn of(style: &BrowStyle) -> Self {
         Self {
             length: style.length,
-            width: (style.thickness / 5.2).clamp(0.78, 1.15),
+            width: (style.thickness / 5.2).clamp(0.9, 1.18),
         }
     }
 
@@ -162,6 +163,25 @@ pub(super) fn density_at(style: &BrowStyle, spot: &BrowSpot) -> f64 {
     lerp(across(r), across(r + 1.0), row - r) * style.density * style.fill.min(1.2)
 }
 
+/// Squares of the brows (0.5 mm) where a hair passes.
+#[derive(Default)]
+struct Covered(HashSet<(bool, i32, i32)>);
+
+impl Covered {
+    fn cell(left: bool, along: f64, across: f64) -> (bool, i32, i32) {
+        let cell = |value: f64| (value / 0.5).floor() as i32;
+        (left, cell(along), cell(across))
+    }
+
+    fn add(&mut self, left: bool, along: f64, across: f64) {
+        self.0.insert(Self::cell(left, along, across));
+    }
+
+    fn has(&self, left: bool, along: f64, across: f64) -> bool {
+        self.0.contains(&Self::cell(left, along, across))
+    }
+}
+
 impl FacialHair {
     pub(super) fn modelled_brows(&self, style: &BrowStyle, skin: &Skin) -> StrandMesh {
         let wear = Wear::of(style);
@@ -169,6 +189,7 @@ impl FacialHair {
         let salt = hash_seed("modelled brows");
         let (brow_t, brow_d) = (&self.fields.brow_t[..], &self.fields.brow_d[..]);
         let mut strands = StrandBuilder::default();
+        let mut covered = Covered::default();
         let reduced = (hairs.len() as f64 * REDUCED_FRACTION).round() as usize;
         let count = match skin.detail {
             Detail::Full => (hairs.len() as f64 * style.fill.max(1.0)) as usize,
@@ -233,6 +254,13 @@ impl FacialHair {
                 // The hairs of the models stand out a little too much.
                 let height = (height * 0.7 / 1000.0).max(CLEARANCE * index.min(1) as f64);
                 points.push(add(point, scale(normal, height)));
+                let before = path[index.max(1) - 1];
+                for step in 0..5 {
+                    let share = f64::from(step) / 5.0;
+                    let [along, across] = [(along, before[0]), (across, before[1])]
+                        .map(|(to, from)| lerp(to, from, share));
+                    covered.add(hair.left, t * LENGTH + along, d + across);
+                }
             }
             if points.len() < 3 {
                 continue;
@@ -249,6 +277,135 @@ impl FacialHair {
             };
             strands.add(slot < reduced, &points, look, None);
         }
+        if skin.detail == Detail::Full {
+            self.fill_brows(style, skin, &covered, &mut strands);
+            self.fine_brows(style, skin, &mut strands);
+        }
         strands.finish(0.6, 0.19)
     }
+
+    /// Where the hairs of the models part, between the upright ones next to the
+    /// nose and the others, bare skin would show through: more grow there.
+    fn fill_brows(
+        &self,
+        style: &BrowStyle,
+        skin: &Skin,
+        covered: &Covered,
+        strands: &mut StrandBuilder,
+    ) {
+        let salt = hash_seed("filled brows");
+        let chance = |spot: &BrowSpot| {
+            // Never closer to each other above the nose.
+            let apart = smoothstep(0.0, 0.1, spot.t);
+            apart * smoothstep(0.2, 0.45, density_at(style, spot))
+        };
+        for (slot, _) in self.brow.accept(skin, salt, chance, |_| true) {
+            let follicle = &self.brow.follicles[slot];
+            let left = skin.walker(&self.brow, follicle).point().0[0] > 0.0;
+            if covered.has(left, follicle.spot.t * LENGTH, follicle.spot.d) {
+                continue;
+            }
+            let look = Fine {
+                length: [0.0028, 0.0055],
+                height: [0.000_12, 0.000_45],
+                half_width: 0.000_032,
+                kind: super::KIND_TERMINAL,
+                shade: [0.7, 0.95],
+            };
+            self.fine_hair(slot, salt, look, style, skin, strands);
+        }
+    }
+
+    /// Short fine hairs that soften the edges and the head of the brow.
+    fn fine_brows(&self, style: &BrowStyle, skin: &Skin, strands: &mut StrandBuilder) {
+        let salt = hash_seed("fine brows");
+        let chance = |spot: &BrowSpot| {
+            let around = |t: f64, d: f64| {
+                density_at(
+                    style,
+                    &BrowSpot {
+                        t: spot.t + t,
+                        d: spot.d + d,
+                        noise: spot.noise,
+                    },
+                )
+            };
+            // Densest where the hair of the model thins out.
+            let near = (around(0.03, 0.0)
+                + around(-0.03, 0.0)
+                + around(0.0, 1.3)
+                + around(0.0, -1.3)
+                + around(0.0, 0.0))
+                / 5.0;
+            let edge = smoothstep(0.02, 0.22, near) * (1.0 - 0.6 * smoothstep(0.35, 0.8, near));
+            // Never across the bridge of the nose.
+            0.6 * edge * smoothstep(-0.12, 0.04, spot.t) * style.fill.min(1.2)
+        };
+        for (slot, _) in self.brow.accept(skin, salt, chance, |_| true) {
+            let look = Fine {
+                length: [0.0018, 0.0042],
+                height: [0.000_08, 0.000_3],
+                half_width: 0.000_02,
+                kind: super::KIND_FINE,
+                shade: [0.8, 1.0],
+            };
+            self.fine_hair(slot, salt, look, style, skin, strands);
+        }
+    }
+
+    /// One short hair that lies along the brow.
+    fn fine_hair(
+        &self,
+        slot: usize,
+        salt: u32,
+        look: Fine,
+        style: &BrowStyle,
+        skin: &Skin,
+        strands: &mut StrandBuilder,
+    ) {
+        const STEPS: usize = 3;
+        let (brow_t, brow_d) = (&self.fields.brow_t[..], &self.fields.brow_d[..]);
+        let follicle = &self.brow.follicles[slot];
+        let BrowSpot { t, d, .. } = follicle.spot;
+        let [long, turn, width, random, layer]: [f64; 5] = draws(skin.seed, slot, salt);
+        let mut walker = skin.walker(&self.brow, follicle);
+        let (root, _) = walker.point();
+        let Some(axes) = Axes::at(&walker, brow_t, brow_d) else {
+            return;
+        };
+        let angle = axes.growth_angle(style, t, d) + (turn - 0.5) * 0.7;
+        walker.head_along(axes.direction(angle.cos(), angle.sin()));
+        let step = lerp(look.length[0], look.length[1], long) / STEPS as f64;
+        let mut points = vec![root];
+        for index in 1..=STEPS {
+            if !walker.step(step) {
+                break;
+            }
+            let (point, normal) = walker.point();
+            let height = lerp(look.height[0], look.height[1], layer) * index as f64 / STEPS as f64;
+            points.push(add(point, scale(normal, height.max(CLEARANCE))));
+        }
+        if points.len() <= STEPS {
+            return;
+        }
+        let look = StrandLook {
+            root: self.brow.vertex(follicle),
+            random,
+            kind: look.kind,
+            half_width: look.half_width * (0.8 + 0.4 * width),
+            taper: Taper::Quadratic(0.85),
+            shade: look.shade,
+        };
+        strands.add(false, &points, look, None);
+    }
+}
+
+/// Looks of the short hairs between the modelled ones (m).
+#[derive(Clone, Copy)]
+struct Fine {
+    length: [f64; 2],
+    height: [f64; 2],
+    half_width: f64,
+    kind: u8,
+    shade: [f64; 2],
 }

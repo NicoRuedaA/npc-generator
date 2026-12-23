@@ -1,14 +1,16 @@
 //! What players wear. Every garment is cut out of the surface of the body,
 //! widened like a pattern and left to fall.
 
-use face_core::{Mesh, Profile, Randomizer, Rgb, hash_seed, smooth_normals, srgb_to_linear};
+use face_core::{Mesh, Profile, Randomizer, Rgb, cloth_color, hash_seed, smooth_normals};
 
 use crate::anatomy::Anatomy;
-use crate::cloth::{Cloth, Fabric, Support, part};
+use crate::cloth::{Cloth, Fabric, Pattern, Support, part};
 use crate::data::{Data, joint};
-use crate::math::{Transform, Vec3, add, dot, length, lerp, scale, smoothstep, sub};
+use crate::math::{
+    Transform, Vec3, add, cross, dot, length, lerp, normalize, scale, smoothstep, sub,
+};
 use crate::piece::{Piece, open_edges};
-use crate::shoes::{Last, Shoe, nearest};
+use crate::shoes::{Last, Shoe, nearest, piece as part_of_shoe};
 
 /// What a player has on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -45,6 +47,8 @@ pub enum Material {
     Denim,
     Twill,
     Sneaker,
+    /// Sports shoe of knitted cloth.
+    Runner,
 }
 
 struct Top {
@@ -68,19 +72,6 @@ struct Bottom {
     fabric: Fabric,
 }
 
-const BOOT: Last = Last {
-    opening: 0.088,
-    sole: 0.010,
-    upper: 0.0055,
-    edge: 0.002,
-};
-const SNEAKER: Last = Last {
-    opening: 0.082,
-    sole: 0.024,
-    upper: 0.007,
-    edge: 0.005,
-};
-
 /// All garments, cut once.
 pub struct Wardrobe {
     jersey: Top,
@@ -99,6 +90,9 @@ pub struct Wardrobe {
     knees: Piece,
     shins: Piece,
 }
+
+/// Marks ribbed collars, cuffs and tops of socks. Must match `mesh.frag`.
+const BAND: f64 = -1.0;
 
 /// Height (m) of the waist of shorts and trousers.
 const WAISTBAND: f64 = 1.0;
@@ -143,12 +137,12 @@ impl Wardrobe {
         };
         let light = Fabric {
             thickness: 0.004,
-            stiffness: 0.12,
+            stiffness: 0.3,
             steps: 300,
         };
         let heavy = Fabric {
             thickness: 0.006,
-            stiffness: 0.3,
+            stiffness: 0.65,
             ..light
         };
         Self {
@@ -167,7 +161,7 @@ impl Wardrobe {
                 cuffs: false,
                 width: [1.08, 1.26],
                 fabric: Fabric {
-                    stiffness: 0.18,
+                    stiffness: 0.42,
                     ..light
                 },
             },
@@ -192,9 +186,9 @@ impl Wardrobe {
                 fabric: heavy,
             },
             trousers: Bottom {
-                piece: bottom(0.085),
-                hem: 0.085,
-                width: [1.03, 0.98],
+                piece: bottom(0.098),
+                hem: 0.098,
+                width: [1.03, 1.02],
                 fabric: heavy,
             },
             socks: leg(0.06, 0.43),
@@ -219,6 +213,8 @@ impl Wardrobe {
 
 /// The body that is dressed.
 pub struct Wearer<'a> {
+    /// Whether the right and the left hand rest on the shirt.
+    pub touching: [bool; 2],
     pub data: &'a Data,
     pub anatomy: &'a Anatomy,
     /// Number in the anatomy of every point of the surface.
@@ -234,6 +230,266 @@ pub struct Wearer<'a> {
     pub above_collar: &'a dyn Fn(Vec3) -> f64,
     /// Whether the cloth gets its finer folds.
     pub fine: bool,
+}
+
+/// The vertices beside every one on some triangles.
+struct Beside {
+    /// Where the ones of every vertex start.
+    first: Vec<u32>,
+    all: Vec<u32>,
+}
+
+impl Beside {
+    fn new(count: usize, triangles: &[[u32; 3]]) -> Self {
+        let mut first = vec![0; count + 1];
+        for &v in triangles.as_flattened() {
+            first[v as usize + 1] += 1;
+        }
+        for v in 0..count {
+            first[v + 1] += first[v];
+        }
+        let mut next = first.clone();
+        let mut all = vec![0; triangles.len() * 3];
+        for &[a, b, c] in triangles {
+            for (from, to) in [(a, b), (b, c), (c, a)] {
+                all[next[from as usize] as usize] = to;
+                next[from as usize] += 1;
+            }
+        }
+        Self { first, all }
+    }
+
+    fn of(&self, v: usize) -> impl ExactSizeIterator<Item = usize> + Clone {
+        let own = self.first[v] as usize..self.first[v + 1] as usize;
+        self.all[own].iter().map(|&n| n as usize)
+    }
+
+    /// Mean of the points beside one.
+    fn mean(&self, points: &[Vec3], v: usize) -> Vec3 {
+        let sum = self.of(v).fold([0.0; 3], |sum, n| add(sum, points[n]));
+        scale(sum, 1.0 / self.of(v).len().max(1) as f64)
+    }
+}
+
+/// How far (m) the points of a cloth have to go, each in its own way, to let
+/// things pass with some room, and how the cloth around them goes along: `steep`
+/// is how much less (m) from one point to the next. Points whose way is zero
+/// stay.
+fn give_way(
+    points: &[Vec3],
+    beside: &Beside,
+    ways: &[Vec3],
+    things: &[Vec3],
+    room: f64,
+    steep: f64,
+) -> Vec<f64> {
+    /// How far to its sides (m) a point of a thing counts, and how deep.
+    const BESIDE: f64 = 0.012;
+    const DEEP: f64 = 0.09;
+    let mut cells: std::collections::HashMap<[i32; 3], Vec<Vec3>> = Default::default();
+    let cell = |point: Vec3| point.map(|value| (value / DEEP).floor() as i32);
+    for &thing in things {
+        cells.entry(cell(thing)).or_default().push(thing);
+    }
+    let needs: Vec<f64> = (points.iter().zip(ways))
+        .map(|(&point, &way)| {
+            if way == [0.0; 3] || cells.is_empty() {
+                return 0.0;
+            }
+            let [x, y, z] = cell(point);
+            let mut most = 0.0f64;
+            for k in 0..27 {
+                let near = [x + k % 3 - 1, y + k / 3 % 3 - 1, z + k / 9 - 1];
+                for &thing in cells.get(&near).into_iter().flatten() {
+                    let apart = sub(thing, point);
+                    let deep = dot(apart, way) + room;
+                    let aside = sub(apart, scale(way, dot(apart, way)));
+                    if deep > most && deep < DEEP && dot(aside, aside) < BESIDE * BESIDE {
+                        most = deep;
+                    }
+                }
+            }
+            most
+        })
+        .collect();
+    if needs.iter().all(|&need| need == 0.0) {
+        return needs;
+    }
+    let mut moved = needs.clone();
+    for _ in 0..60 {
+        let own = moved.clone();
+        for (v, value) in moved.iter_mut().enumerate() {
+            if ways[v] != [0.0; 3] {
+                let around = beside.of(v).map(|n| own[n]);
+                let highest = around.clone().fold(0.0, f64::max);
+                let mean = around.sum::<f64>() / beside.of(v).len().max(1) as f64;
+                *value = needs[v].max(0.985 * mean).max(highest - steep);
+            }
+        }
+    }
+    moved
+}
+
+/// The pattern of a shirt with even rows around the hips: on the body, points
+/// crowd between the buttocks, and the cloth would pucker there.
+fn evened(piece: &Piece, mut pattern: Vec<Vec3>, places: &[[f64; 2]]) -> Vec<Vec3> {
+    let low = |v: usize| places[v][0] < 0.0 && places[v][1] < 1.0;
+    let beside = Beside::new(pattern.len(), &piece.triangles);
+    let mut hem = vec![Vec::new(); pattern.len()];
+    for (a, b) in open_edges(&piece.triangles) {
+        if low(a as usize) && low(b as usize) {
+            hem[a as usize].push(b as usize);
+            hem[b as usize].push(a as usize);
+        }
+    }
+    let share = |v: usize| 0.5 * smoothstep(1.06, 0.98, places[v][1]);
+    for _ in 0..60 {
+        let own = pattern.clone();
+        for v in (0..own.len()).filter(|&v| places[v][0] < 0.0 && places[v][1] < 1.06) {
+            // Hems along themselves, or they would creep up.
+            let middle = match hem[v].as_slice() {
+                &[a, b] => lerp(own[a], own[b], 0.5),
+                _ => beside.mean(&own, v),
+            };
+            let moved = lerp(own[v], middle, share(v));
+            // Back out: the average lies inside of the curve.
+            let [before, after] = [own[v], moved].map(|p| p[0].hypot(p[2]));
+            let grow = before / after.max(1e-6);
+            pattern[v] = [moved[0] * grow, moved[1], moved[2] * grow];
+        }
+    }
+    pattern
+}
+
+/// Hems that turn back on themselves, caught under a leg for example, go
+/// straight on instead. `ring` has the points of the hem in order, and `middle`
+/// gives the middle of the trunk (z) at some height.
+fn untwist(points: &mut [Vec3], ring: &[usize], middle: impl Fn(f64) -> f64) {
+    use std::f64::consts::TAU;
+    let count = ring.len();
+    if count < 24 {
+        return;
+    }
+    // Way around, how far out, and height.
+    let place = |point: Vec3| {
+        let (x, z) = (point[0], point[2] - middle(point[1]));
+        (x.atan2(z), x.hypot(z), point[1])
+    };
+    let places: Vec<_> = ring.iter().map(|&v| place(points[v])).collect();
+    let step = |a: usize, b: usize| {
+        let way: f64 = places[b % count].0 - places[a % count].0;
+        (way + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0
+    };
+    let sense = (0..count).map(|k| step(k, k + 1)).sum::<f64>().signum();
+    let even = TAU / count as f64;
+    // The farthest place on the way so far; those behind it are caught.
+    let caught = |k: usize| step(k, k + 1) * sense < 0.1 * even;
+    let mut wrong = vec![false; count];
+    for k in (0..count).filter(|&k| caught(k)) {
+        for near in 0..14 {
+            wrong[(k + count + near - 6) % count] = true;
+        }
+    }
+    let Some(start) = (0..count).find(|&k| !wrong[k] && wrong[(k + 1) % count]) else {
+        return;
+    };
+    let (mut from, mut k) = (start, start + 1);
+    while k <= start + count {
+        if !wrong[k % count] {
+            for between in from + 1..k {
+                let t = (between - from) as f64 / (k - from) as f64;
+                let ((turn, out, high), (_, out_b, high_b)) =
+                    (places[from % count], places[k % count]);
+                let turn = turn + step(from, k) * t;
+                let (out, high) = (out + (out_b - out) * t, high + (high_b - high) * t);
+                let (sin, cos) = turn.sin_cos();
+                points[ring[between % count]] = [out * sin, high, out * cos + middle(high)];
+            }
+            from = k;
+        }
+        k += 1;
+    }
+}
+
+/// What cloth that lies on the body turns that way at least, for [`unfold`].
+const KNOT: f64 = 0.9;
+
+/// Smooth the places where cloth has turned over and shows its inside; `out`
+/// is where every point should look, zero for those that may do as they like, and
+/// `least` how much of three they should do so at least.
+fn unfold(
+    points: &mut [Vec3],
+    (triangles, beside): (&[[u32; 3]], &Beside),
+    out: &[Vec3],
+    least: &[f64],
+    (body, parts): (&Support, &[u8]),
+    room: f64,
+) {
+    for _ in 0..10 {
+        let mut wrong = vec![false; points.len()];
+        for triangle in triangles {
+            let [a, b, c] = triangle.map(|v| points[v as usize]);
+            let normal = normalize(cross(sub(b, a), sub(c, a)));
+            let way = triangle.iter().map(|&v| out[v as usize]);
+            let way = way.fold([0.0; 3], add);
+            if dot(normal, way) < least[triangle[0] as usize] {
+                triangle.iter().for_each(|&v| wrong[v as usize] = true);
+            }
+        }
+        if !wrong.contains(&true) {
+            break;
+        }
+        for _ in 0..2 {
+            let own = wrong.clone();
+            for (v, wrong) in wrong.iter_mut().enumerate() {
+                *wrong |= beside.of(v).any(|n| own[n]);
+            }
+        }
+        for _ in 0..6 {
+            let own = points.to_vec();
+            for v in (0..points.len()).filter(|&v| wrong[v] && out[v] != [0.0; 3]) {
+                let middle = beside.mean(&own, v);
+                points[v] = lerp(own[v], middle, 0.6);
+            }
+        }
+        for v in (0..points.len()).filter(|&v| wrong[v] && out[v] != [0.0; 3]) {
+            points[v] = body.outside(points[v], parts[v], room);
+        }
+    }
+}
+
+/// How the cloth of one player's shirt is cut: a bit wider or closer, and
+/// uneven, so that everybody gets folds of their own.
+struct Folds {
+    /// Added to the width, as a share of the chest.
+    width: f64,
+    /// Waves around the trunk: how many, how they lean, and where they start.
+    waves: [[f64; 3]; 4],
+}
+
+impl Folds {
+    fn of(profile: &Profile) -> Self {
+        let mut random = Randomizer::new(hash_seed(&format!("{}:folds", profile.seed())));
+        let mut between = |low: f64, high: f64| low + (high - low) * random.next_f64();
+        Self {
+            width: between(-0.03, 0.05),
+            waves: [2.0, 3.0, 4.0, 5.0].map(|count| {
+                [
+                    count,
+                    between(-9.0, 9.0),
+                    between(0.0, std::f64::consts::TAU),
+                ]
+            }),
+        }
+    }
+
+    /// Room (m) that a place around the trunk (0–1) and over the ground gets.
+    fn at(&self, turn: f64, height: f64) -> f64 {
+        let waves = self.waves.iter().map(|&[count, lean, start]| {
+            (std::f64::consts::TAU * count * turn + lean * height + start).sin()
+        });
+        0.0045 * waves.sum::<f64>()
+    }
 }
 
 /// Part of the body at a place of its surface.
@@ -256,6 +512,9 @@ struct Layer {
     sides: Vec<f64>,
     /// Skin: how much of palm, joint and nail there is, in place of a color.
     masks: Vec<[f64; 3]>,
+    /// Shoes: the piece they are a part of. Trousers: way (m) to the front
+    /// from the seams at their sides. Ribbed bands: [`BAND`].
+    pieces: Vec<f64>,
     color: [f64; 3],
     material: Material,
 }
@@ -426,6 +685,165 @@ impl Wearer<'_> {
         self.layer(piece, points, color, material)
     }
 
+    /// Long socks: over a pad on the shin, and thicker than skin.
+    fn socks(&self, piece: &Piece, color: [f64; 3]) -> Layer {
+        let ahead = piece.sample(|a, b, t| {
+            let [a, b] = [a, b].map(|v| self.rest_normals[self.number(v)]);
+            lerp(a, b, t)
+        });
+        let normals = self.normals(piece);
+        let points = self
+            .skin(piece)
+            .into_iter()
+            .enumerate()
+            .map(|(v, point)| {
+                let height = self.places(piece)[v][1];
+                let pad = smoothstep(0.35, 0.75, ahead[v][2])
+                    * smoothstep(0.145, 0.175, height)
+                    * smoothstep(0.355, 0.325, height);
+                add(point, scale(normals[v], 0.0028 + 0.0045 * pad))
+            })
+            .collect();
+        self.layer(piece, points, color, Material::Sock)
+    }
+
+    /// The ribbed collar of a shirt.
+    fn collar(&self, shirt: &Layer, half: f64, thick: f64) -> Layer {
+        let sources = shirt.points.iter().zip(&shirt.places);
+        let height = sources.map(|(&point, &[along, _])| {
+            // Raised arms are not part of the collar.
+            if along < 0.0 {
+                (self.above_collar)(point) + half - 0.001
+            } else {
+                -1.0
+            }
+        });
+        self.band(shirt, height.collect(), half, thick)
+    }
+
+    /// Ribbed bands along the closed lines on a cloth where the values are 0:
+    /// half as wide and as thick as given.
+    fn band(&self, cloth: &Layer, values: Vec<f64>, half: f64, thick: f64) -> Layer {
+        const SIDES: usize = 14;
+        const STEP: f64 = 0.004;
+        let normals = smooth_normals(&cloth.points, &cloth.triangles);
+        let mut band = Layer {
+            points: Vec::new(),
+            triangles: Vec::new(),
+            places: Vec::new(),
+            sides: Vec::new(),
+            masks: Vec::new(),
+            pieces: Vec::new(),
+            color: cloth.color,
+            material: cloth.material,
+        };
+        for line in loops(&cloth.triangles, &values) {
+            // Place, way out and place on the pattern of the points of the line.
+            let mut line: Vec<(Vec3, Vec3, Vec3)> = line
+                .into_iter()
+                .map(|(a, b, t)| {
+                    let [normal_a, normal_b] = [a, b].map(|v| normals[v].map(f64::from));
+                    let [place_a, place_b] = [a, b].map(|v| {
+                        let [along, height] = cloth.places[v];
+                        [along, height, 0.0]
+                    });
+                    (
+                        lerp(cloth.points[a], cloth.points[b], t),
+                        lerp(normal_a, normal_b, t),
+                        lerp(place_a, place_b, t),
+                    )
+                })
+                .collect();
+            let around = |line: &[(Vec3, Vec3, Vec3)]| -> f64 {
+                let next = line.iter().cycle().skip(1);
+                line.iter()
+                    .zip(next)
+                    .map(|(a, b)| length(sub(b.0, a.0)))
+                    .sum()
+            };
+            let long = around(&line);
+            if long < 0.12 {
+                continue;
+            }
+            // Even steps, and none of the corners of the triangles.
+            let count = (long / STEP).round() as usize;
+            let mut even = Vec::with_capacity(count);
+            let (mut k, mut before) = (0, 0.0);
+            for n in 0..count {
+                let way = long * n as f64 / count as f64;
+                loop {
+                    let (a, b) = (line[k % line.len()], line[(k + 1) % line.len()]);
+                    let step = length(sub(b.0, a.0));
+                    if way <= before + step || k >= line.len() {
+                        let t = ((way - before) / step.max(1e-9)).clamp(0.0, 1.0);
+                        even.push((lerp(a.0, b.0, t), lerp(a.1, b.1, t), lerp(a.2, b.2, t)));
+                        break;
+                    }
+                    before += step;
+                    k += 1;
+                }
+            }
+            line = even;
+            for _ in 0..6 {
+                let own = line.clone();
+                for k in 0..count {
+                    let (a, b) = (own[(k + count - 1) % count], own[(k + 1) % count]);
+                    line[k].0 = lerp(own[k].0, lerp(a.0, b.0, 0.5), 0.5);
+                    line[k].1 = lerp(own[k].1, lerp(a.1, b.1, 0.5), 0.5);
+                }
+            }
+            let first = band.points.len() as u32;
+            for k in 0..count {
+                let (point, out, place) = line[k];
+                let along = sub(line[(k + 1) % count].0, line[(k + count - 1) % count].0);
+                let along = scale(along, 1.0 / length(along).max(1e-9));
+                let out = sub(out, scale(along, dot(out, along)));
+                let out = scale(out, 1.0 / length(out).max(1e-9));
+                let up = [
+                    out[1] * along[2] - out[2] * along[1],
+                    out[2] * along[0] - out[0] * along[2],
+                    out[0] * along[1] - out[1] * along[0],
+                ];
+                for side in 0..SIDES {
+                    let turn = side as f64 / SIDES as f64 * std::f64::consts::TAU;
+                    let (sin, cos) = turn.sin_cos();
+                    // Flat with round edges.
+                    let flat = |value: f64| value.signum() * value.abs().sqrt();
+                    let across = scale(up, flat(cos) * half);
+                    let above = scale(out, flat(sin) * thick + 0.0012);
+                    band.points.push(add(point, add(across, above)));
+                    band.places.push([place[0], place[1]]);
+                    band.sides.push(k as f64 * long / count as f64);
+                    band.pieces.push(BAND);
+                }
+            }
+            let vertex =
+                |k: usize, side: usize| first + ((k % count) * SIDES + side % SIDES) as u32;
+            let start = band.triangles.len();
+            for k in 0..count {
+                for side in 0..SIDES {
+                    let [a, b] = [vertex(k, side), vertex(k, side + 1)];
+                    let [c, d] = [vertex(k + 1, side), vertex(k + 1, side + 1)];
+                    band.triangles.extend([[a, b, c], [b, d, c]]);
+                }
+            }
+            // Its outside is on the outside.
+            let [a, b, c] = band.triangles[start].map(|v| band.points[v as usize]);
+            let (u, v) = (sub(b, a), sub(c, a));
+            let normal = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            if dot(normal, sub(a, line[0].0)) < 0.0 {
+                for triangle in &mut band.triangles[start..] {
+                    triangle.swap(1, 2);
+                }
+            }
+        }
+        band
+    }
+
     fn layer(
         &self,
         piece: &Piece,
@@ -439,6 +857,7 @@ impl Wearer<'_> {
             places: self.finer_places(piece),
             sides: Vec::new(),
             masks: Vec::new(),
+            pieces: Vec::new(),
             color,
             material,
         }
@@ -495,10 +914,15 @@ impl Wearer<'_> {
     }
 
     /// Let a garment fall in its coarse mesh and then in the finer one.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "all of them describe one garment"
+    )]
     fn fall(
         &self,
         piece: &Piece,
         pattern: &[Vec3],
+        fitted: Vec<f64>,
         start: Vec<Vec3>,
         free: Vec<f64>,
         support: &Support,
@@ -517,8 +941,12 @@ impl Wearer<'_> {
         let normals = smooth_normals(&start, &piece.triangles);
         let mut cloth = Cloth::new(
             &piece.triangles,
-            pattern,
-            start,
+            &Pattern {
+                points: pattern,
+                worn: &start,
+                fitted: &fitted,
+            },
+            start.clone(),
             free.clone(),
             touches.clone(),
         );
@@ -528,15 +956,75 @@ impl Wearer<'_> {
         if !self.fine {
             return refined;
         }
-        let free = piece.spread(&free, |a, b| if a * b > 0.0 { 1.0 } else { 0.0 });
+        let half = |a: f64, b: f64| (a + b) / 2.0;
+        let finer = Pattern {
+            points: &piece.refined(pattern),
+            worn: &piece.refined(&start),
+            fitted: &piece.spread(&fitted, half),
+        };
+        let free = piece.spread(&free, |a, b| if a * b > 0.0 { half(a, b) } else { 0.0 });
         let touches = piece.spread(&touches, |a, b| a | b);
-        let mut cloth = Cloth::new(&piece.fine, &piece.refined(pattern), refined, free, touches);
+        let mut cloth = Cloth::new(&piece.fine, &finer, refined, free, touches);
         let fabric = Fabric {
             steps: 72,
             ..fabric
         };
         cloth.settle(support, fabric);
+        cloth.clear(support, fabric.thickness * 0.75);
+        // A sewn hem has no corners that stand out.
+        let mut beside: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+        for (a, b) in open_edges(&piece.fine) {
+            beside.entry(a).or_default().push(b);
+            beside.entry(b).or_default().push(a);
+        }
+        for _ in 0..2 {
+            let own = cloth.points.clone();
+            for (&v, ends) in &beside {
+                if let &[a, b] = ends.as_slice() {
+                    let middle = lerp(own[a as usize], own[b as usize], 0.5);
+                    cloth.points[v as usize] = lerp(own[v as usize], middle, 0.5);
+                }
+            }
+        }
+        cloth.clear(support, fabric.thickness * 0.75);
         cloth.points
+    }
+
+    /// Hands that rest on the shirt press it against the trunk, and the cloth
+    /// around them goes along. As bodies in the simulation they would lift it.
+    fn press(&self, points: &mut [Vec3], piece: &Piece, support: &Support, thickness: f64) {
+        /// Room (m) that the flesh gives.
+        const GIVES: f64 = 0.002;
+        let middle = self.anatomy.joints[joint::SPINE[0]][2];
+        let inwards = |point: Vec3| normalize([-point[0], 0.0, middle - point[2]]);
+        let palms: Vec<Vec3> = (self.data.places.iter().enumerate())
+            .filter(|&(v, &[along, _])| along > 0.30 && self.touching[usize::from(self.left(v))])
+            .filter(|&(v, _)| {
+                let normal = self.normals[v].map(f64::from);
+                dot(normal, inwards(self.points[v])) > 0.1
+            })
+            .map(|(v, _)| self.points[v])
+            .collect();
+        if palms.is_empty() {
+            return;
+        }
+        let ways: Vec<Vec3> = (points.iter().zip(self.finer_places(piece)))
+            .map(|(&point, [along, _])| {
+                if along > 0.0 {
+                    [0.0; 3]
+                } else {
+                    inwards(point)
+                }
+            })
+            .collect();
+        let beside = Beside::new(points.len(), &piece.fine);
+        let moved = give_way(points, &beside, &ways, &palms, GIVES, 1.0);
+        for (point, moved) in points.iter_mut().zip(moved) {
+            if moved > 1e-5 {
+                let place = add(*point, scale(inwards(*point), moved));
+                *point = support.outside(place, part::TRUNK, thickness * 0.75);
+            }
+        }
     }
 
     fn bottom(
@@ -587,7 +1075,7 @@ impl Wearer<'_> {
                     + (bottom.width[1] - bottom.width[0])
                         * ((0.75 - height) / 0.70).clamp(0.0, 1.0);
                 // Trousers get narrower below the knee.
-                let narrow = 1.0 - 0.32 * smoothstep(0.55, 0.12, height);
+                let narrow = 1.0 - 0.27 * smoothstep(0.55, 0.12, height);
                 let wide = (own + 0.008).max(thigh * width * narrow);
                 let straight = [
                     axis[0] + out[0] / own.max(1e-6) * wide,
@@ -609,20 +1097,53 @@ impl Wearer<'_> {
                 }
             })
             .collect();
-        let points = self.fall(piece, &pattern, start, free, support, bottom.fabric);
+        let fitted = places
+            .iter()
+            .map(|place| 0.8 * smoothstep(0.86, 0.97, place[1]))
+            .collect();
+        let mut points = self.fall(piece, &pattern, fitted, start, free, support, bottom.fabric);
+        if self.fine {
+            // Folds that lie on top of each other show through the shirt.
+            let half = |a: Vec3, b: Vec3| lerp(a, b, 0.5);
+            let out = piece.spread(&self.normals(piece), half);
+            let places = self.finer_places(piece);
+            let least: Vec<f64> = (places.iter())
+                .map(|place| -0.35 + 1.0 * smoothstep(0.70, 0.80, place[1]))
+                .collect();
+            let parts = vec![part::TRUNK | part::LEFT_LEG | part::RIGHT_LEG; points.len()];
+            let room = bottom.fabric.thickness * 0.75;
+            let body = (support, parts.as_slice());
+            let beside = Beside::new(points.len(), &piece.fine);
+            unfold(
+                &mut points,
+                (&piece.fine, &beside),
+                &out,
+                &least,
+                body,
+                room,
+            );
+        }
+        let seams: Vec<f64> = (rest.iter())
+            .map(|&point| radius(point, side(point)).1[2])
+            .collect();
         Layer {
             sides: vec![bottom.hem; points.len()],
             points,
             triangles: piece.fine.clone(),
-            places: self.finer_places(piece),
+            // Nothing of it is on an arm; the shader finds pockets and fly.
+            places: (piece.refined(&rest).iter().zip(self.finer_places(piece)))
+                .map(|(point, [_, height])| [-1.5 - point[0], height])
+                .collect(),
             masks: Vec::new(),
+            pieces: piece.spread(&seams, |a, b| (a + b) / 2.0),
             color,
             material,
         }
     }
 
-    fn top(&self, top: &Top, support: &Support, color: [f64; 3]) -> Layer {
+    fn top(&self, top: &Top, support: &Support, color: [f64; 3], folds: &Folds) -> Layer {
         const BINS: usize = 36;
+        const HEM: usize = 120;
         let piece = &top.piece;
         let (rest, places) = (self.rest(piece), self.places(piece));
         let joints = &self.anatomy.joints;
@@ -688,8 +1209,9 @@ impl Wearer<'_> {
                 let (out, own, bin) = around(point);
                 let (first, t) = (bin as usize % BINS, bin.fract());
                 let outline = chest[first] + (chest[(first + 1) % BINS] - chest[first]) * t;
-                let below = smoothstep(1.24, 1.02, height);
-                let mut wide = (own + 0.012).max(outline * top.width[0]);
+                let below = smoothstep(1.30, 1.10, height);
+                let loose = outline * (top.width[0] + folds.width);
+                let mut wide = (own + 0.012).max(loose + folds.at(bin / BINS as f64, height));
                 if top.cuffs {
                     // Gathered at the hips.
                     let band = smoothstep(0.92, 0.87, height);
@@ -715,11 +1237,12 @@ impl Wearer<'_> {
                         0.0
                     };
                 let wide = (own + 0.008).max(biceps * top.width[1] * taper);
-                let wide = wide + (own + 0.004 - wide) * end;
+                let wide = wide + (own + 0.0065 - wide) * end;
                 let sleeve = add(axis, scale(out, wide / own.max(1e-6)));
                 lerp(trunk, sleeve, smoothstep(0.02, 0.10, along))
             })
             .collect();
+        let pattern = evened(piece, pattern, &places);
         let mut start = self.worn(piece, &rest, &pattern);
         // The hem hangs from the hips; it does not follow the thighs.
         let (hips, shift) = self.hips();
@@ -736,23 +1259,170 @@ impl Wearer<'_> {
         let free: Vec<f64> = (0..start.len())
             .map(|v| {
                 let [along, _] = places[v];
-                if (self.above_collar)(skin[v]) > -0.024 && along < 0.0 {
-                    start[v] = add(skin[v], scale(normals[v], 0.003));
+                let above = (self.above_collar)(skin[v]);
+                // It hangs from the seam of the collar, and from the shoulders.
+                let shoulder = above > -0.05 && normals[v][1] > 0.72;
+                if (above > -0.009 || shoulder) && along < 0.0 {
+                    start[v] = add(skin[v], scale(normals[v], 0.0035));
                     0.0
                 } else if top.cuffs && along > top.sleeve - 0.03 {
-                    0.0
+                    // Tight cuffs hold on to the wrist, but they can give.
+                    0.15
                 } else {
                     1.0
                 }
             })
             .collect();
-        let points = self.fall(piece, &pattern, start, free, support, top.fabric);
+        let fitted = places
+            .iter()
+            .map(|&[along, height]| {
+                if along > 0.0 {
+                    0.55
+                } else {
+                    0.92 * smoothstep(1.18, 1.34, height)
+                }
+            })
+            .collect();
+        let mut points = self.fall(piece, &pattern, fitted, start, free, support, top.fabric);
+        if self.fine {
+            let half = |a: Vec3, b: Vec3| lerp(a, b, 0.5);
+            let normals = piece.spread(&normals, half);
+            let places = self.finer_places(piece);
+            // Loose cloth may hang as it likes, but not inside out; around the
+            // shoulders it lies on the body, and folds are knots.
+            let least: Vec<f64> = (places.iter())
+                .map(|&[along, height]| match () {
+                    () if (-0.02..0.13).contains(&along) || height > 1.2 => KNOT,
+                    () if height < 0.92 => 0.4,
+                    () => -0.35,
+                })
+                .collect();
+            let out: Vec<Vec3> = (0..points.len())
+                .map(|v| {
+                    let ([along, height], point) = (places[v], points[v]);
+                    if least[v] == KNOT && along < top.sleeve - 0.03 {
+                        normals[v]
+                    } else if along < 0.0 && height < 1.15 {
+                        normalize([point[0], 0.0, point[2] - middle(point[1])])
+                    } else {
+                        [0.0; 3]
+                    }
+                })
+                .collect();
+            let parts: Vec<u8> = (least.iter())
+                .map(|&least| if least == KNOT { !0 } else { part::TRUNK })
+                .collect();
+            let room = top.fabric.thickness * 0.75;
+            // The hem falls in a soft line, also where a fold draws it up.
+            let turn = |point: Vec3| {
+                let turn = point[0].atan2(point[2] - middle(point[1]));
+                (turn / std::f64::consts::TAU).rem_euclid(1.0)
+            };
+            let low = |v: usize| places[v][0] < 0.0 && places[v][1] < 1.0;
+            let hem: Vec<usize> = (open_edges(&piece.fine).iter())
+                .map(|&(v, _)| v as usize)
+                .filter(|&v| low(v))
+                .collect();
+            let beside = Beside::new(points.len(), &piece.fine);
+            let next: std::collections::BTreeMap<usize, usize> = (open_edges(&piece.fine).iter())
+                .map(|&(a, b)| (a as usize, b as usize))
+                .filter(|&(v, _)| low(v))
+                .collect();
+            let first = hem.first().copied();
+            let ring: Vec<usize> = std::iter::successors(first, |v| next.get(v).copied())
+                .take(next.len())
+                .collect();
+            let mut at_hem = vec![false; points.len()];
+            hem.iter().for_each(|&v| at_hem[v] = true);
+            let skirt: Vec<usize> = (0..points.len())
+                .filter(|&v| low(v) && places[v][1] < 0.88)
+                .collect();
+            for _ in 0..2 {
+                let body = (support, parts.as_slice());
+                unfold(
+                    &mut points,
+                    (&piece.fine, &beside),
+                    &out,
+                    &least,
+                    body,
+                    room,
+                );
+                untwist(&mut points, &ring, middle);
+                let line = |points: &[Vec3], wide: f64| {
+                    let own: Vec<(f64, f64)> = hem
+                        .iter()
+                        .map(|&v| (turn(points[v]), points[v][1]))
+                        .collect();
+                    let line: Vec<f64> = (0..HEM)
+                        .map(|k| {
+                            let (mut sum, mut all) = (0.0, 1e-12);
+                            for &(turn, height) in &own {
+                                let way =
+                                    (turn - k as f64 / HEM as f64 + 0.5).rem_euclid(1.0) - 0.5;
+                                let share = (-(way / wide).powi(2)).exp();
+                                sum += share * height;
+                                all += share;
+                            }
+                            sum / all
+                        })
+                        .collect();
+                    move |turn: f64| {
+                        let (k, t) = (
+                            (turn * HEM as f64) as usize % HEM,
+                            (turn * HEM as f64).fract(),
+                        );
+                        line[k] + (line[(k + 1) % HEM] - line[k]) * t
+                    }
+                };
+                let (drawn, soft) = (line(&points, 0.006), line(&points, 0.065));
+                for v in (0..points.len()).filter(|&v| places[v][0] < 0.0) {
+                    let share = smoothstep(1.02, 0.86, places[v][1]);
+                    if share > 0.0 {
+                        let turn = turn(points[v]);
+                        points[v][1] += (soft(turn) - drawn(turn)) * share;
+                    }
+                }
+                for &v in &hem {
+                    points[v][1] = soft(turn(points[v]));
+                }
+                for _ in 0..3 {
+                    let own = points.clone();
+                    for &v in &skirt {
+                        let mut moved = lerp(own[v], beside.mean(&own, v), 0.5);
+                        if at_hem[v] {
+                            moved[1] = own[v][1];
+                        }
+                        points[v] = moved;
+                    }
+                }
+                for v in (0..points.len()).filter(|&v| places[v][0] < 0.0 && places[v][1] < 1.04) {
+                    points[v] = support.outside(points[v], part::TRUNK, room);
+                }
+            }
+            // Over the folds of the shorts, which may be thin.
+            let ways: Vec<Vec3> = (points.iter().zip(&places))
+                .map(|(&point, &[along, height])| {
+                    if along < 0.0 && height < 1.04 {
+                        normalize([point[0], 0.0, point[2] - middle(point[1])])
+                    } else {
+                        [0.0; 3]
+                    }
+                })
+                .collect();
+            let below = support.points_of(part::TRUNK);
+            let moved = give_way(&points, &beside, &ways, &below, room * 1.6, 0.004);
+            for (v, moved) in moved.into_iter().enumerate() {
+                points[v] = add(points[v], scale(ways[v], moved));
+            }
+        }
+        self.press(&mut points, piece, support, top.fabric.thickness);
         Layer {
             sides: vec![top.sleeve; points.len()],
             points,
             triangles: piece.fine.clone(),
             places: self.finer_places(piece),
             masks: Vec::new(),
+            pieces: Vec::new(),
             color,
             material: top.material,
         }
@@ -773,6 +1443,7 @@ impl Wearer<'_> {
             places: Vec::new(),
             sides: Vec::new(),
             masks: Vec::new(),
+            pieces: Vec::new(),
             color,
             material,
         };
@@ -781,15 +1452,43 @@ impl Wearer<'_> {
             let foot: Vec<Vec3> = numbers.iter().map(|&k| points[k]).collect();
             let [_, _, ankle] = joint::LEGS[side].map(|k| self.anatomy.joints[k]);
             let toes = self.anatomy.joints[joint::TOES[side]];
-            let shoe = Shoe::over(&foot, ankle, sub(toes, ankle), ground, last);
+            let ahead = sub(toes, ankle);
+            let ahead = scale([ahead[0], 0.0, ahead[2]], 1.0 / ahead[0].hypot(ahead[2]));
+            let shoe = Shoe::over(&foot, ankle, ahead, ground, last);
             // The joined neck moves the whole body.
             let posed = self.pose[numbers[0]].point(foot[0]);
             let shift = sub(self.points[feet[0] as usize], posed);
             let first = layer.points.len() as u32;
+            // How the foot turns, at places along it and over the ground.
+            const ALONG: usize = 28;
+            const UP: usize = 5;
+            let [low, high] = [-1.0, 1.0].map(|sign: f64| {
+                let ways = foot.iter().map(|&p| dot(sub(p, ankle), ahead) * sign);
+                ways.fold(f64::MIN, f64::max) * sign
+            });
+            let turns: Vec<Transform> = (0..ALONG * UP)
+                .map(|k| {
+                    let way = low + (high - low) * (k / UP) as f64 / (ALONG - 1) as f64;
+                    let mut place = add(ankle, scale(ahead, way));
+                    place[1] = ground + 0.11 * size * (k % UP) as f64 / (UP - 1) as f64;
+                    let around = nearest(&foot, place, 40).into_iter();
+                    Transform::blend(around.map(|(k, share)| (self.pose[numbers[k]], share)))
+                })
+                .collect();
             for &point in &shoe.points {
-                let around = nearest(&foot, point, 24);
-                let turn = around.into_iter();
-                let turn = Transform::blend(turn.map(|(k, share)| (self.pose[numbers[k]], share)));
+                let way = (dot(sub(point, ankle), ahead) - low) / (high - low);
+                let way = way.clamp(0.0, 0.9999) * (ALONG - 1) as f64;
+                let up = ((point[1] - ground) / (0.11 * size)).clamp(0.0, 0.9999) * (UP - 1) as f64;
+                let (a, b) = (way as usize, up as usize);
+                let (s, t) = (way.fract(), up.fract());
+                let corners = [
+                    (a * UP + b, (1.0 - s) * (1.0 - t)),
+                    (a * UP + b + 1, (1.0 - s) * t),
+                    (a * UP + UP + b, s * (1.0 - t)),
+                    (a * UP + UP + b + 1, s * t),
+                ];
+                let turn =
+                    Transform::blend(corners.into_iter().map(|(k, share)| (turns[k], share)));
                 layer.points.push(add(turn.point(point), shift));
             }
             let triangles = shoe.triangles.iter();
@@ -798,6 +1497,7 @@ impl Wearer<'_> {
                 .extend(triangles.map(|t| t.map(|v| v + first)));
             layer.places.extend(shoe.places);
             layer.sides.extend(shoe.sides);
+            layer.pieces.extend(shoe.pieces);
         }
         layer
     }
@@ -808,6 +1508,7 @@ impl Wearer<'_> {
         let kit = profile.kit();
         let mut layers = Vec::new();
         let masks = self.skin_masks();
+        let folds = Folds::of(profile);
         match clothes {
             Clothes::Kit => {
                 let boots = pick(
@@ -816,13 +1517,12 @@ impl Wearer<'_> {
                 );
                 layers.push(self.bare(&wardrobe.forearms, &masks));
                 layers.push(self.bare(&wardrobe.knees, &masks));
-                layers.push(self.tight(
-                    &wardrobe.socks,
-                    0.003,
-                    linear(kit.primary),
-                    Material::Sock,
-                ));
-                layers.push(self.shoes(wardrobe, BOOT, boots, Material::Boot));
+                let socks = self.socks(&wardrobe.socks, linear(kit.primary));
+                let ends = socks.places.iter().map(|place| place[1] - 0.419);
+                let tops = self.band(&socks, ends.collect(), 0.011, 0.0021);
+                layers.push(socks);
+                layers.push(tops);
+                layers.push(self.shoes(wardrobe, Last::BOOT, boots, Material::Boot));
                 let support = self.support(|_| true);
                 let shorts = self.bottom(
                     &wardrobe.shorts,
@@ -832,7 +1532,12 @@ impl Wearer<'_> {
                 );
                 let support = self.over(&wardrobe.shorts, &shorts);
                 layers.push(shorts);
-                layers.push(self.top(&wardrobe.jersey, &support, linear(kit.primary)));
+                let color = linear(kit.primary);
+                let jersey = self.top(&wardrobe.jersey, &support, color, &folds);
+                let ends = jersey.places.iter().map(|place| place[0] - 0.1935);
+                layers.push(self.band(&jersey, ends.collect(), 0.0090, 0.0018));
+                layers.push(self.collar(&jersey, 0.0095, 0.0019));
+                layers.push(jersey);
             }
             Clothes::Street => {
                 let warm = random.chance(0.5);
@@ -859,15 +1564,16 @@ impl Wearer<'_> {
                     &mut random,
                     &[0xe6e5e1, 0xe6e5e1, 0x24262a, 0x6b6f75, 0x7b4a35],
                 );
-                let shoes = self.shoes(wardrobe, SNEAKER, shoes, Material::Sneaker);
-                // Trousers fall over the shoes.
-                let mut support = self.support(|_| true);
-                let around = smooth_normals(&shoes.points, &shoes.triangles);
-                for (&point, normal) in shoes.points.iter().zip(around) {
-                    let both = part::LEFT_LEG | part::RIGHT_LEG;
-                    support.add(point, normal.map(f64::from), both);
-                }
-                layers.push(shoes);
+                let mut makes = Randomizer::new(hash_seed(&format!("{}:shoes", profile.seed())));
+                let (last, material) = if makes.chance(0.5) {
+                    (Last::RUNNER, Material::Runner)
+                } else {
+                    (Last::COURT, Material::Sneaker)
+                };
+                let shoes = self.shoes(wardrobe, last, shoes, material);
+                // Trousers fall over the shoes, not into them.
+                let mut support = self.support(|[along, height]| along > 0.0 || height > 0.12);
+                self.over_shoes(&mut support, &shoes);
                 let sock = linear(Rgb(0xdedcd6));
                 layers.push(self.tight(&wardrobe.short_socks, 0.003, sock, Material::Sock));
                 let bottom = if long {
@@ -878,7 +1584,9 @@ impl Wearer<'_> {
                 if !long {
                     layers.push(self.bare(&wardrobe.shins, &masks));
                 }
-                let trousers = self.bottom(bottom, &support, legs, cloth);
+                let mut trousers = self.bottom(bottom, &support, legs, cloth);
+                self.clear_shoes(&mut trousers, &bottom.piece, &shoes);
+                layers.push(shoes);
                 let support = self.over(bottom, &trousers);
                 layers.push(trousers);
                 let (top, arms) = if warm {
@@ -887,10 +1595,91 @@ impl Wearer<'_> {
                     (&wardrobe.shirt, &wardrobe.forearms)
                 };
                 layers.push(self.bare(arms, &masks));
-                layers.push(self.top(top, &support, shirt));
+                let shirt = self.top(top, &support, shirt, &folds);
+                let half = if warm { 0.0105 } else { 0.0090 };
+                layers.push(self.collar(&shirt, half, if warm { 0.0026 } else { 0.0019 }));
+                layers.push(shirt);
             }
         }
         self.join(layers)
+    }
+
+    /// Uppers and soles, and above them smooth cones around ankle, tongue and
+    /// bow: cloth would catch on the edge of the opening.
+    /// Hems go around the laces and the tongue, which are too fine for the
+    /// simulation.
+    fn clear_shoes(&self, trousers: &mut Layer, piece: &Piece, shoes: &Layer) {
+        /// Highest place (m) that a shoe can touch.
+        const HIGH: f64 = 0.30;
+        let rest = piece.refined(&self.rest(piece));
+        let half = shoes.points.len() / 2;
+        let beside = Beside::new(trousers.points.len(), &piece.fine);
+        for side in 0..2 {
+            let own: Vec<usize> = (0..rest.len())
+                .filter(|&v| (rest[v][0] > 0.0) == (side == 1) && trousers.places[v][1] < HIGH)
+                .collect();
+            if own.is_empty() {
+                continue;
+            }
+            // The way of the leg, from the hem up.
+            let lowest = own.iter().map(|&v| trousers.places[v][1]);
+            let lowest = lowest.fold(f64::INFINITY, f64::min);
+            let middle = |low: f64, high: f64| {
+                let ring = own
+                    .iter()
+                    .filter(|&&v| (low..high).contains(&(trousers.places[v][1] - lowest)));
+                let (sum, count) = ring.fold(([0.0; 3], 0.0), |(sum, count), &v| {
+                    (add(sum, trousers.points[v]), count + 1.0)
+                });
+                scale(sum, 1.0 / f64::max(count, 1.0))
+            };
+            let (hem, above) = (middle(0.0, 0.03), middle(0.10, 0.16));
+            let axis = normalize(sub(above, hem));
+            let mut ways = vec![[0.0; 3]; rest.len()];
+            for &v in &own {
+                let out = sub(trousers.points[v], hem);
+                ways[v] = normalize(sub(out, scale(axis, dot(out, axis))));
+            }
+            let things: Vec<Vec3> = (side * half..(side + 1) * half)
+                .filter(|&v| shoes.pieces[v] != part_of_shoe::SOLE)
+                .map(|v| shoes.points[v])
+                .collect();
+            let moved = give_way(&trousers.points, &beside, &ways, &things, 0.004, 0.0016);
+            for (v, moved) in moved.into_iter().enumerate() {
+                trousers.points[v] = add(trousers.points[v], scale(ways[v], moved));
+            }
+        }
+    }
+
+    fn over_shoes(&self, support: &mut Support, shoes: &Layer) {
+        let around = smooth_normals(&shoes.points, &shoes.triangles);
+        let half = shoes.points.len() / 2;
+        for (first, leg) in [(0, part::RIGHT_LEG), (half, part::LEFT_LEG)] {
+            for (v, normal) in around.iter().enumerate().skip(first).take(half) {
+                let upper = (Shoe::OPENING * 2..Shoe::UPPER).contains(&(v - first));
+                if upper || shoes.pieces[v] == part_of_shoe::SOLE {
+                    support.add(shoes.points[v], normal.map(f64::from), leg);
+                }
+            }
+            let opening = &shoes.points[first..][..Shoe::OPENING];
+            let middle = scale(
+                opening.iter().fold([0.0; 3], |sum, &p| add(sum, p)),
+                1.0 / Shoe::OPENING as f64,
+            );
+            for &point in opening {
+                let out = sub(point, middle);
+                let radius = length(out);
+                let out = scale(out, 1.0 / radius.max(1e-9));
+                for step in -2..8 {
+                    let up = f64::from(step) * 0.008;
+                    // Narrower towards the leg, wider where the laces are.
+                    let wide = 0.007 - 0.25 * up.max(0.0);
+                    let place = add(point, add(scale(out, wide), [0.0, up, 0.0]));
+                    let normal = [out[0], out[1] + 0.2, out[2]];
+                    support.add(place, scale(normal, 1.0 / length(normal)), leg);
+                }
+            }
+        }
     }
 
     /// The body with shorts or trousers on, to put a shirt over.
@@ -907,12 +1696,18 @@ impl Wearer<'_> {
     fn join(&self, layers: Vec<Layer>) -> Mesh {
         let mut mesh = Mesh::default();
         for mut layer in layers {
-            if layer.material != Material::Skin {
+            let shoe = matches!(
+                layer.material,
+                Material::Boot | Material::Sneaker | Material::Runner
+            );
+            let band = layer.pieces.first() == Some(&BAND);
+            if layer.material != Material::Skin && !shoe && !band {
                 layer.roll_hems();
             }
             let first = mesh.positions.len() as u32;
             let normals = smooth_normals(&layer.points, &layer.triangles);
             let trim = match layer.material {
+                _ if !layer.pieces.is_empty() => layer.pieces.clone(),
                 Material::Jersey | Material::Cotton => {
                     let sources = layer.points.iter().zip(&layer.places);
                     let height = sources.map(|(&point, &[along, _])| {
@@ -972,7 +1767,7 @@ impl Layer {
             .collect();
         let count = inwards.len() as u32;
         // Around the edge, and back up on the inside.
-        for (deep, back) in [(0.0018, -0.0012), (0.0036, 0.0008), (0.004, 0.016)] {
+        for (deep, back) in [(0.0015, -0.0012), (0.0030, 0.0008), (0.0026, 0.007)] {
             for (&v, &inwards) in &inwards {
                 let inwards = scale(inwards, 1.0 / length(inwards).max(1e-9));
                 let normal = normals[v as usize].map(f64::from);
@@ -980,6 +1775,7 @@ impl Layer {
                 self.points.push(add(point, scale(inwards, back)));
                 self.places.push(self.places[v as usize]);
                 self.sides.extend(self.sides.get(v as usize).copied());
+                self.pieces.extend(self.pieces.get(v as usize).copied());
             }
         }
         for (a, b) in edges {
@@ -992,6 +1788,43 @@ impl Layer {
             }
         }
     }
+}
+
+/// The closed lines on triangles where the values of the vertices are 0: every
+/// point lies between two vertices.
+fn loops(triangles: &[[u32; 3]], values: &[f64]) -> Vec<Vec<(usize, usize, f64)>> {
+    use std::collections::BTreeMap;
+    let mut next: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    for triangle in triangles {
+        let above = triangle.map(|v| values[v as usize] > 0.0);
+        let (mut from, mut to) = (None, None);
+        for k in 0..3 {
+            let (a, b) = (triangle[k], triangle[(k + 1) % 3]);
+            let key = (a.min(b), a.max(b));
+            match (above[k], above[(k + 1) % 3]) {
+                (true, false) => from = Some(key),
+                (false, true) => to = Some(key),
+                _ => {}
+            }
+        }
+        if let (Some(from), Some(to)) = (from, to) {
+            next.insert(from, to);
+        }
+    }
+    let mut lines = Vec::new();
+    while let Some((&start, _)) = next.first_key_value() {
+        let (mut line, mut edge) = (Vec::new(), start);
+        while let Some(after) = next.remove(&edge) {
+            let (a, b) = (edge.0 as usize, edge.1 as usize);
+            line.push((a, b, values[a] / (values[a] - values[b])));
+            edge = after;
+        }
+        // Lines that end at the edge of the cloth are no bands.
+        if edge == start && line.len() > 2 {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 /// Reach (m) of the distance to the collar.
@@ -1037,9 +1870,7 @@ fn below_collar(points: &[Vec3], triangles: &[[u32; 3]], height: Vec<f64>) -> Ve
 }
 
 fn linear(color: Rgb) -> [f64; 3] {
-    color
-        .channels()
-        .map(|channel| srgb_to_linear(f64::from(channel) / 255.0))
+    cloth_color(color.channels().map(|channel| f64::from(channel) / 255.0))
 }
 
 fn pick(random: &mut Randomizer, colors: &[u32]) -> [f64; 3] {

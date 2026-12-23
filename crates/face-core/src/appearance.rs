@@ -291,7 +291,8 @@ impl BrowStyle {
         self.length *= 1.0 + around(0.09);
         self.density = (self.density * (0.95 + around(0.25))).min(1.0);
         self.offset = self.offset * 0.7 + around(1.2);
-        self.lift = around(1.1);
+        // Flatter than the modelled ones, which arch like drawn eyebrows.
+        self.lift = around(1.1) - 1.3;
         // Modelled eyebrows (from 0) that look like each catalog value.
         const MODELS: [&[usize]; 8] = [
             &[3, 11, 2, 8],
@@ -309,7 +310,10 @@ impl BrowStyle {
             // Bushy ones for men, thin ones for women.
             (Presentation::Feminine, 4 | 6) => 13,
             (Presentation::Feminine, 7 | 12) => 11,
+            // The two thinnest arches look pencilled on.
             (Presentation::Masculine, 0 | 1) => 11,
+            (_, 0) => 8,
+            (_, 1) => 9,
             (_, model) => model,
         };
     }
@@ -496,7 +500,7 @@ pub struct LidCrease {
 }
 
 impl LidCrease {
-    fn of(profile: &Profile) -> Self {
+    pub(crate) fn of(profile: &Profile) -> Self {
         let mut random = Randomizer::new(hash_seed(&format!("{}:lid-crease", profile.seed())));
         let mut next = || random.next_f64();
         let age = ((f64::from(profile.age()) - 25.0) / 35.0).clamp(0.0, 1.0);

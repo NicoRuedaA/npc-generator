@@ -16,6 +16,9 @@ pub struct Bust {
     /// Height (m) at depth `collar_z`; the plane slopes down towards the front.
     pub collar_height: f64,
     pub collar_z: f64,
+    /// Whether the collar rises to the sides and the back of the neck, as on
+    /// the shirts of varied faces.
+    pub fitted: bool,
 }
 
 /// Shape of the shoulders.
@@ -52,9 +55,8 @@ impl Build {
             half_depth: 0.112 + 0.03 * full,
             squareness: 2.15,
             shoulder_drop: 0.034,
-            slope: [
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.002, 0.008, 0.019, 0.031, 0.036, 0.0,
-            ],
+            // `shirt` has it already.
+            slope: [0.0; 11],
         }
     }
 }
@@ -66,8 +68,17 @@ const COLLAR_SLOPE: f64 = 0.12;
 
 impl Bust {
     /// Height (m) of a point above the collar plane.
-    pub fn above_collar(&self, [_, y, z]: [f64; 3]) -> f64 {
-        y + COLLAR_SLOPE * (z - self.collar_z) - self.collar_height
+    pub fn above_collar(&self, [x, y, z]: [f64; 3]) -> f64 {
+        y + COLLAR_SLOPE * (z - self.collar_z) - self.collar_height - self.rise(x, z)
+    }
+
+    /// How far (m) the collar rises over its plane. Must match `mesh.frag`.
+    fn rise(&self, x: f64, z: f64) -> f64 {
+        if self.fitted {
+            4.0 * x * x + 0.12 * (self.collar_z - z).max(0.0)
+        } else {
+            0.0
+        }
     }
 
     pub(crate) fn fit(
@@ -88,6 +99,7 @@ impl Bust {
             mesh: Mesh::default(),
             collar_height: top + 0.014,
             collar_z: cz,
+            fitted: profile.variation().is_some(),
         };
 
         // Where the collar plane cuts the neck, as (angle, radius) around its axis.
@@ -110,18 +122,25 @@ impl Bust {
         let (first, last) = (cuts[0], cuts[cuts.len() - 1]);
         cuts.insert(0, (last.0 - TAU, last.1));
         cuts.push((first.0 + TAU, first.1));
-        let neckline: Vec<Vec3> = (0..BUST_SEGMENTS)
+        let turn = |index: usize| -PI + index as f64 / BUST_SEGMENTS as f64 * TAU;
+        let mut radii: Vec<f64> = (0..BUST_SEGMENTS)
             .map(|index| {
-                let angle = -PI + index as f64 / BUST_SEGMENTS as f64 * TAU;
+                let angle = turn(index);
                 let next = 1 + cuts[1..].partition_point(|cut| cut.0 < angle);
                 let (left, right) = (cuts[next - 1], cuts[next]);
                 let t = (angle - left.0) / (right.0 - left.0).max(1e-9);
-                let radius = left.1 + (right.1 - left.1) * t;
-                [
-                    cx + angle.sin() * radius,
-                    bust.collar_height - COLLAR_SLOPE * angle.cos() * radius,
-                    cz + angle.cos() * radius,
-                ]
+                left.1 + (right.1 - left.1) * t
+            })
+            .collect();
+        if bust.fitted {
+            radii = around_neck(&radii);
+        }
+        let neckline: Vec<Vec3> = (0..BUST_SEGMENTS)
+            .map(|index| {
+                let (angle, radius) = (turn(index), radii[index]);
+                let (x, z) = (cx + angle.sin() * radius, cz + angle.cos() * radius);
+                let plane = bust.collar_height - COLLAR_SLOPE * angle.cos() * radius;
+                [x, plane + bust.rise(x, z), z]
             })
             .collect();
 
@@ -140,26 +159,44 @@ impl Bust {
             [1.0, 0.22, 0.0, 1.0],
         ];
         let round = |value: f64| value.signum() * value.abs().powf(2.0 / build.squareness);
-        let mut points = Vec::with_capacity(RINGS.len() * BUST_SEGMENTS);
-        for (row, [blend, drop, offset, v]) in RINGS.into_iter().enumerate() {
-            let drop = drop + build.slope[row];
+        // blend, drop, offset, texture v, and extra fall of every ring
+        let rings: Vec<([f64; 4], f64)> = if profile.variation().is_some() {
+            shirt()
+        } else {
+            RINGS.into_iter().zip(build.slope).collect()
+        };
+        let count = rings.len();
+        let mut points = Vec::with_capacity(count * BUST_SEGMENTS);
+        for (row, ([blend, drop, offset, v], slope)) in rings.into_iter().enumerate() {
+            let drop = drop + slope;
             for (index, &[x, y, z]) in neckline.iter().enumerate() {
                 let (sin, cos) = (x - cx).atan2(z - cz).sin_cos();
                 let shoulder_x = cx + build.half_width * round(sin);
                 let shoulder_z = cz - 0.012 + build.half_depth * round(cos);
                 let lateral = sin.abs().powf(1.6);
                 let shoulder_y = bust.collar_height - 0.026 - build.shoulder_drop * lateral;
-                let hang = if row == RINGS.len() - 1 {
+                let hang = if row == count - 1 {
                     1.0
                 } else {
                     0.35 + 0.65 * lateral
+                };
+                // Collarbones, the pit between them and the muscles from the
+                // neck to the shoulders show through the cloth.
+                let relief = if profile.variation().is_some() {
+                    let front = smooth(0.25, 0.75, cos);
+                    let bone = bell(blend, 0.36, 0.13) * bell(sin.abs(), 0.62, 0.26);
+                    let pit = bell(blend, 0.12, 0.12) * bell(sin, 0.0, 0.22);
+                    let muscle = bell(blend, 0.22, 0.20) * bell(cos, -0.15, 0.42);
+                    0.0050 * bone * front - 0.0045 * pit * front + 0.0060 * muscle
+                } else {
+                    0.0
                 };
                 points.push([
                     x + (shoulder_x - x) * blend + sin * offset,
                     if offset > 0.0 {
                         y - drop
                     } else {
-                        (y - 0.012) + (shoulder_y - (y - 0.012)) * blend - drop * hang
+                        (y - 0.012) + (shoulder_y - (y - 0.012)) * blend - drop * hang + relief
                     },
                     z + (shoulder_z - z) * blend + cos * offset,
                 ]);
@@ -169,7 +206,7 @@ impl Bust {
             }
         }
         let segments = BUST_SEGMENTS as u32;
-        for row in 0..RINGS.len() as u32 - 1 {
+        for row in 0..count as u32 - 1 {
             for index in 0..segments {
                 let a = row * segments + index;
                 let b = row * segments + (index + 1) % segments;
@@ -182,6 +219,96 @@ impl Bust {
         bust.mesh.normals = smooth_normals(&stored, bust.mesh.indices.as_chunks::<3>().0);
         bust
     }
+}
+
+/// A band around a neck spans its hollows, and has none of its corners.
+fn around_neck(radii: &[f64]) -> Vec<f64> {
+    let count = radii.len();
+    let soft = |radii: &[f64], wide: i32| -> Vec<f64> {
+        (0..count as i32)
+            .map(|index| {
+                let (mut sum, mut all) = (0.0, 0.0);
+                for off in -3 * wide..=3 * wide {
+                    let share = (-f64::from(off * off) / f64::from(wide * wide)).exp();
+                    sum += share * radii[(index + off).rem_euclid(count as i32) as usize];
+                    all += share;
+                }
+                sum / all
+            })
+            .collect()
+    };
+    let mut band = radii.to_vec();
+    for wide in [8, 6, 4] {
+        let wider = soft(&band, wide);
+        band = (radii.iter().zip(wider))
+            .map(|(&neck, band)| band.max(neck))
+            .collect();
+    }
+    soft(&band, 2)
+}
+
+fn smooth(low: f64, high: f64, value: f64) -> f64 {
+    let t = ((value - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn bell(value: f64, middle: f64, width: f64) -> f64 {
+    (-((value - middle) / width).powi(2)).exp()
+}
+
+/// Rings of the shirts of varied faces, as in [`Bust::fit`]: a ribbed collar
+/// with a thickness, and round shoulders.
+fn shirt() -> Vec<([f64; 4], f64)> {
+    const COLLAR: [[f64; 4]; 9] = [
+        [0.0, 0.004, 0.0004, 0.0],
+        [0.0, 0.0002, 0.0006, 0.01],
+        [0.0, -0.0014, 0.0016, 0.02],
+        [0.0, -0.0014, 0.0029, 0.03],
+        [0.0, 0.0004, 0.0040, 0.045],
+        [0.0, 0.0055, 0.0046, 0.07],
+        [0.0, 0.0105, 0.0043, 0.09],
+        [0.0, 0.0140, 0.0034, 0.105],
+        [0.0, 0.0150, 0.0022, 0.115],
+    ];
+    // blend, fall, texture v
+    const SHIRT: [[f64; 3]; 11] = [
+        [0.012, 0.0020, 0.125],
+        [0.05, 0.0020, 0.14],
+        [0.16, 0.0015, 0.20],
+        [0.30, 0.0035, 0.30],
+        [0.46, 0.0055, 0.40],
+        [0.62, 0.0110, 0.50],
+        [0.77, 0.0200, 0.60],
+        [0.89, 0.0340, 0.69],
+        [0.965, 0.0560, 0.77],
+        [1.0, 0.0920, 0.86],
+        [1.0, 0.2200, 1.0],
+    ];
+    const STEPS: usize = 3;
+    let mut rings: Vec<([f64; 4], f64)> = COLLAR.iter().map(|&ring| (ring, 0.0)).collect();
+    let last = SHIRT.len() - 1;
+    for from in 0..last {
+        let at = |k: usize| SHIRT[k.min(last)];
+        let (a, b, c, d) = (
+            at(from.saturating_sub(1)),
+            at(from),
+            at(from + 1),
+            at(from + 2),
+        );
+        for step in 0..STEPS {
+            // A smooth line through all of them.
+            let t = step as f64 / STEPS as f64;
+            let [blend, drop, v] = [0, 1, 2].map(|k| {
+                let bend = 2.0 * a[k] - 5.0 * b[k] + 4.0 * c[k] - d[k];
+                let turn = 3.0 * (b[k] - c[k]) + d[k] - a[k];
+                b[k] + 0.5 * t * (c[k] - a[k] + t * (bend + t * turn))
+            });
+            rings.push(([blend.min(1.0), drop, 0.0, v], 0.0));
+        }
+    }
+    let [blend, drop, v] = SHIRT[last];
+    rings.push(([blend, drop, 0.0, v], 0.0));
+    rings
 }
 
 /// Tube around a polyline.

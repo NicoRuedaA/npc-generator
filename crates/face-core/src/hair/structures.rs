@@ -14,6 +14,8 @@ use crate::random::hash_unit;
 
 /// One cornrow from the forehead to the nape.
 pub(super) struct BraidRow {
+    /// How the free end hangs: sideways, backwards, and its bend (all -1..1).
+    fall: Vec3,
     /// Angle across the head.
     lambda: f64,
     /// Angles around the ear axis where the row starts and ends.
@@ -33,10 +35,16 @@ impl BraidRow {
                 let place = (row as f64 + 0.5) / braids.rows as f64 - 0.5;
                 let lambda = place * braids.spread + (random(1) - 0.5) * 0.05;
                 Self {
+                    fall: [7, 8, 9].map(|k| 2.0 * random(k + 30) - 1.0),
                     lambda,
                     front: braids.start - 0.3 * lambda.abs() + (random(2) - 0.5) * 0.06,
                     back: -2.15 + 0.35 * lambda.abs(),
-                    tail: braids.tail_mm / 1000.0 * (0.8 + 0.4 * random(3)),
+                    tail: braids.tail_mm / 1000.0
+                        * if braids.loose {
+                            0.62 + 0.62 * random(3)
+                        } else {
+                            0.8 + 0.4 * random(3)
+                        },
                     period: braids.period_mm / 1000.0 * (0.9 + 0.2 * random(4)),
                     half_width: braids.half_width_mm / 1000.0 * (0.9 + 0.2 * random(5)),
                     phase: random(6) * TAU,
@@ -66,7 +74,73 @@ pub(super) fn row_distance(rows: &[BraidRow], point: Vec3) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// Row nearest to a point, how far along it (0..1) and the angle to it.
+fn nearest_row(rows: &[BraidRow], point: Vec3) -> Option<(&BraidRow, f64, f64)> {
+    let [dx, dy, dz] = sub(point, HEAD_CENTER);
+    let theta = atan2(dz, dy);
+    let lambda = atan2(dx, (dy * dy + dz * dz).sqrt());
+    rows.iter()
+        .map(|row| {
+            let t = (row.front - theta) / (row.front - row.back);
+            (row, t, row.lambda_at(t.clamp(0.0, 1.0)) - lambda)
+        })
+        .filter(|(_, t, _)| (0.0..0.97).contains(t))
+        .min_by(|a, b| a.2.abs().total_cmp(&b.2.abs()))
+}
+
 impl Stylist<'_> {
+    /// Hairs pulled tight over the scalp from both sides into each row.
+    pub(super) fn pull_to_rows(&self, strands: &mut StrandBuilder, chance: f64) {
+        const STEPS: usize = 4;
+        for (slot, root) in self.scalp.roots.iter().enumerate() {
+            let random = |k: u32| hash_unit(self.seed, slot as u32, self.salt ^ k);
+            if self.above(root) < 1.0 || random(21) > chance {
+                continue;
+            }
+            let Some((row, t, gap)) = nearest_row(&self.rows, root.position) else {
+                continue;
+            };
+            let (origin, _) = self.root_frame(root);
+            let start = sub(origin, HEAD_CENTER);
+            let radius = length(start);
+            // The parting between two rows stays clean.
+            let away = gap.abs() * radius;
+            if away < row.half_width * 0.4 || away > 0.012 {
+                continue;
+            }
+            let theta = atan2(start[2], start[1]);
+            let lambda = atan2(start[0], start[1].hypot(start[2]));
+            // They reach the braid a little further back.
+            let (turn, reach) = (0.05 + 0.06 * random(22), gap * lerp(0.82, 1.0, random(23)));
+            let points: [Vec3; STEPS + 1] = std::array::from_fn(|p| {
+                let u = p as f64 / STEPS as f64;
+                let (theta, lambda) = (theta - turn * u * u, lambda + reach * u);
+                let normal = [
+                    lambda.sin(),
+                    theta.cos() * lambda.cos(),
+                    theta.sin() * lambda.cos(),
+                ];
+                let surface = self.map.radius(&self.map.lookup(normal), 1.0);
+                let rise = 0.000_15 + row.half_width * 0.4 * smoothstep(0.45, 1.0, u);
+                match p {
+                    0 => origin,
+                    _ => add(HEAD_CENTER, scale(normal, surface + rise)),
+                }
+            });
+            let look = StrandLook {
+                root: root.vertex(),
+                random: random(24),
+                kind: KIND_BRAID,
+                half_width: 0.000_032
+                    * (0.8 + 0.4 * random(25))
+                    * smoothstep(-0.02, 0.05, t).max(0.5),
+                taper: Taper::Quadratic(0.3),
+                shade: [0.75, 0.6 + 0.25 * random(26)],
+            };
+            strands.add(false, &points, look, None);
+        }
+    }
+
     /// Strands coiled as flattened spirals around the bun.
     pub(super) fn wrap_bun(
         &self,
@@ -138,7 +212,7 @@ impl Stylist<'_> {
                         theta.sin() * lambda.cos(),
                     ];
                     let surface = self.map.radius(&self.map.lookup(normal), 1.0);
-                    let radius = surface + row.half_width * 0.55;
+                    let radius = surface + row.half_width * if braids.loose { 0.32 } else { 0.55 };
                     (add(HEAD_CENTER, scale(normal, radius)), normal)
                 })
                 .collect();
@@ -147,7 +221,9 @@ impl Stylist<'_> {
                 .map(|pair| length(sub(pair[1].0, pair[0].0)))
                 .sum();
             let total = path_length + row.tail;
-            let count = ((total / (row.period / 5.0)).ceil() as usize + 1).min(220);
+            // Points for each turn of the plait: with few it looks like a net.
+            let (turn, most) = if braids.loose { (9.0, 400) } else { (5.0, 220) };
+            let count = ((total / (row.period / turn)).ceil() as usize + 1).min(most);
             let root = self.nearest_vertex(path[0].0);
 
             // Center, up and tangent of the row at each point.
@@ -159,9 +235,34 @@ impl Stylist<'_> {
                         let k = (f as usize).min(SAMPLES - 2);
                         let (a, b) = (path[k].0, path[k + 1].0);
                         (s, lerp3(a, b, f - k as f64), path[k].1, sub(b, a))
-                    } else {
+                    } else if !braids.loose {
                         let down = [0.0, -1.0, -0.12];
                         let center = add(path[SAMPLES - 1].0, scale(down, s - path_length));
+                        (s, center, [0.0, 0.0, -1.0], down)
+                    } else {
+                        // From the way it leaves the nape, a free end soon
+                        // hangs down, each a little to a side of its own.
+                        let [aside, back, bend] = row.fall;
+                        let way = s - path_length;
+                        let end = path[SAMPLES - 1].0;
+                        let leave = normalize_or(sub(end, path[SAMPLES - 2].0), [0.0, -1.0, 0.0]);
+                        let loose = way / row.tail.max(1e-6);
+                        let sway = [
+                            0.010 * aside * loose + 0.006 * bend * (loose * 4.2).sin(),
+                            0.0,
+                            0.008 * back * loose - 0.10 * way,
+                        ];
+                        let turned = 0.016 * (1.0 - (-way / 0.016).exp());
+                        let center = add(
+                            add(end, scale(leave, turned)),
+                            add([0.0, turned - way, 0.0], sway),
+                        );
+                        let down = [
+                            (0.010 * aside + 0.0252 * bend * (loose * 4.2).cos())
+                                / row.tail.max(1e-6),
+                            -1.0,
+                            -0.12,
+                        ];
                         (s, center, [0.0, 0.0, -1.0], down)
                     }
                 })
@@ -171,7 +272,8 @@ impl Stylist<'_> {
                     let index = ((row_index * 3 + bundle) * 64 + fiber) as u32;
                     let random = |k: u32| hash_unit(self.seed, index, self.salt ^ k);
                     let (sin, cos) = (random(7) * TAU).sin_cos();
-                    let spread = random(8).sqrt() * row.half_width * 0.34;
+                    let spread =
+                        random(8).sqrt() * row.half_width * if braids.loose { 0.46 } else { 0.34 };
                     let points: Vec<Vec3> = frames
                         .iter()
                         .map(|&(s, center, up, tangent)| {
@@ -194,7 +296,9 @@ impl Stylist<'_> {
                         root,
                         random: random(10),
                         kind: KIND_BRAID,
-                        half_width: self.groom.width / 1000.0 * 1.4 * (0.8 + 0.4 * random(9)),
+                        half_width: self.groom.width / 1000.0
+                            * if braids.loose { 1.7 } else { 1.4 }
+                            * (0.8 + 0.4 * random(9)),
                         taper: Taper::Blunt,
                         shade: [0.66 + 0.3 * random(11); 2],
                     };

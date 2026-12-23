@@ -122,7 +122,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                                 detail,
                             };
                             let figure = bodies.generate_with(&generator, profile, look);
-                            (figure.face, Some(figure.body))
+                            (figure.face, Some((figure.body, figure.scale)))
                         }
                         None => {
                             let face = generator.generate_with(profile, expression, gaze, detail);
@@ -160,7 +160,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         let faces = faces;
         for (done, (face, body)) in faces.iter().enumerate() {
             let model = match &body {
-                Some(body) => renderer.load_figure(&face, body),
+                Some((body, scale)) => renderer.load_figure(&face, body, *scale),
                 None => renderer.load(&face),
             };
             let index = positions[&face.profile];

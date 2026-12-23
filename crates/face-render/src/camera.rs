@@ -26,15 +26,30 @@ pub enum Framing {
 /// size compared with each other, up to 2.1 m tall.
 const FIGURE: [f64; 2] = [-1.69, 0.47];
 
+/// The height that a whole player takes up.
+#[derive(Clone, Copy)]
+pub(crate) struct Extent {
+    pub ground: f64,
+    pub top: f64,
+    /// Meters for each unit of the others.
+    pub scale: f64,
+}
+
 impl Framing {
     /// Point the camera looks at, and its distance (m) for each one of
     /// [`Camera::distance`]. Raised arms make it step back.
-    fn place(self, heights: Option<[f64; 2]>) -> (DVec3, f64) {
+    fn place(self, player: Option<Extent>) -> (DVec3, f64) {
         match self {
             Self::Portrait => (TARGET, 1.0),
             Self::Figure => {
-                let [low, high] = heights.unwrap_or(FIGURE);
-                let (low, high) = (low.min(FIGURE[0]), high.max(FIGURE[1]));
+                let usual = Extent {
+                    ground: 0.0,
+                    top: 0.0,
+                    scale: 1.0,
+                };
+                let Extent { ground, top, scale } = player.unwrap_or(usual);
+                let low = ground.min(FIGURE[0] / scale);
+                let high = top.max(FIGURE[1] / scale);
                 // With a margin above and below.
                 (
                     DVec3::new(0.0, (low + high) / 2.0, 0.0),
@@ -138,8 +153,7 @@ pub(crate) struct Lens {
 }
 
 impl Lens {
-    /// `heights` (m) are those of the ground and the top of a whole player.
-    pub fn new(view: &View, heights: Option<[f64; 2]>) -> Self {
+    pub fn new(view: &View, player: Option<Extent>) -> Self {
         let Camera {
             yaw,
             pitch,
@@ -151,7 +165,7 @@ impl Lens {
             -pitch.sin(),
             yaw.cos() * pitch.cos(),
         );
-        let (target, unit) = view.framing.place(heights);
+        let (target, unit) = view.framing.place(player);
         let range = view.framing.range();
         let eye = target + direction * distance * unit * lens;
         let field_of_view = if lens == 1.0 {

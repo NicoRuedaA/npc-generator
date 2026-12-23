@@ -51,6 +51,28 @@ const KITS: [(u32, u32); 8] = [
     (0xbe123c, 0x0f172a),
 ];
 
+/// What a face with traits kept from the version of the program that made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Edition {
+    /// `SF3`: only the first shapes of the head model.
+    First,
+    /// `SF4`: every shape of the head model.
+    Broad,
+    /// `SF6`: also the usual build of a football player.
+    Athletic,
+}
+
+impl Edition {
+    /// Number in the code.
+    pub(crate) const fn version(self) -> u8 {
+        match self {
+            Self::First => 3,
+            Self::Broad => 4,
+            Self::Athletic => 6,
+        }
+    }
+}
+
 /// Complete, always-canonical description of one player's face.
 ///
 /// Every constructor and edit re-applies the compatibility rules, so equal
@@ -65,8 +87,8 @@ pub struct Profile {
     pub(crate) kit: Kit,
     /// `None` for classic faces, which look like those of the original project.
     pub(crate) variation: Option<Variation>,
-    /// Uses every shape of the head model (`SF4`) instead of the first ones.
-    pub(crate) broad: bool,
+    /// The version that made a face with traits.
+    pub(crate) edition: Edition,
     /// `None` for the body that goes with the rest.
     pub(crate) physique: Option<Physique>,
 }
@@ -76,7 +98,7 @@ impl Profile {
     pub fn new(seed: u32, age: u8, presentation: Presentation) -> Self {
         let mut face = Self::classic(seed, age, presentation);
         face.variation = Some(Variation::random(&face));
-        face.broad = true;
+        face.edition = Edition::Athletic;
         for (feature, value) in natural_values(&face) {
             face.write(feature, value);
         }
@@ -100,7 +122,7 @@ impl Profile {
                 secondary: Rgb(secondary),
             },
             variation: None,
-            broad: false,
+            edition: Edition::First,
             physique: None,
         }
         .canonical()

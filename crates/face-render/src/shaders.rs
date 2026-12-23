@@ -14,7 +14,6 @@ macro_rules! source {
 
 const CLIP: &str = source!("clip.glsl");
 const HASH: &str = source!("hash.glsl");
-const STUDIO: &str = source!("studio.glsl");
 const LENS: &str = source!("lens.glsl");
 
 /// A vertex and a fragment shader that share one uniform block.
@@ -51,54 +50,84 @@ impl Program {
     }
 }
 
-pub struct Programs {
+/// The programs that give a face its look.
+pub struct LookPrograms {
     pub mesh: Program,
     /// The same for players with a body. Apart, so that portraits keep a
     /// shader that never changes with it, nor do their pixels.
     pub figure: Program,
     pub hair: Program,
     pub background: Program,
+    pub composite: Program,
+}
+
+pub struct Programs {
+    /// For the codes of the original program. Their sources are frozen: any
+    /// change of the text can move their pixels.
+    pub classic: LookPrograms,
+    pub real: LookPrograms,
     pub depth: Program,
     pub occlusion: Program,
     pub smooth: Program,
     pub blur: Program,
     pub scatter: Program,
-    pub composite: Program,
+    pub glow: Program,
 }
 
 impl Programs {
     pub fn new(device: &wgpu::Device) -> Self {
-        let scene = source!("scene.bindings.glsl");
         let post = source!("post.bindings.glsl");
         let screen = source!("fullscreen.vert");
         let program = |name, inputs, vertex, fragment: &[&str]| {
             Program::new(device, name, inputs, vertex, fragment)
         };
+        macro_rules! look {
+            ($folder:literal) => {{
+                macro_rules! own {
+                    ($name:literal) => {
+                        include_str!(concat!("../shaders/", $folder, $name))
+                    };
+                }
+                let studio = own!("studio.glsl");
+                let scene = own!("scene.bindings.glsl");
+                let mesh = [scene, source!("mesh.uniforms.glsl")];
+                LookPrograms {
+                    mesh: program(
+                        "face mesh",
+                        mesh,
+                        own!("mesh.vert"),
+                        &[studio, own!("mesh.frag")],
+                    ),
+                    figure: program(
+                        "face figure",
+                        mesh,
+                        own!("mesh.vert"),
+                        &["#define WHOLE_BODY\n", studio, own!("mesh.frag")],
+                    ),
+                    hair: program(
+                        "face hair",
+                        [scene, source!("hair.uniforms.glsl")],
+                        own!("hair.vert"),
+                        &[studio, own!("hair.frag")],
+                    ),
+                    background: program(
+                        "face background",
+                        [scene, source!("background.uniforms.glsl")],
+                        screen,
+                        &[own!("background.frag")],
+                    ),
+                    composite: program(
+                        "face composite",
+                        [post, source!("composite.uniforms.glsl")],
+                        screen,
+                        &[HASH, LENS, own!("composite.frag")],
+                    ),
+                }
+            }};
+        }
         Self {
-            mesh: program(
-                "face mesh",
-                [scene, source!("mesh.uniforms.glsl")],
-                source!("mesh.vert"),
-                &[STUDIO, source!("mesh.frag")],
-            ),
-            figure: program(
-                "face figure",
-                [scene, source!("mesh.uniforms.glsl")],
-                source!("mesh.vert"),
-                &["#define WHOLE_BODY\n", STUDIO, source!("mesh.frag")],
-            ),
-            hair: program(
-                "face hair",
-                [scene, source!("hair.uniforms.glsl")],
-                source!("hair.vert"),
-                &[STUDIO, source!("hair.frag")],
-            ),
-            background: program(
-                "face background",
-                [scene, source!("background.uniforms.glsl")],
-                screen,
-                &[source!("background.frag")],
-            ),
+            classic: look!("classic/"),
+            real: look!(""),
             depth: program(
                 "face shadows",
                 ["", source!("depth.uniforms.glsl")],
@@ -135,11 +164,11 @@ impl Programs {
                 screen,
                 &[source!("scatter.frag")],
             ),
-            composite: program(
-                "face composite",
-                [post, source!("composite.uniforms.glsl")],
+            glow: program(
+                "face glow",
+                [post, source!("glow.uniforms.glsl")],
                 screen,
-                &[HASH, LENS, source!("composite.frag")],
+                &[source!("glow.frag")],
             ),
         }
     }

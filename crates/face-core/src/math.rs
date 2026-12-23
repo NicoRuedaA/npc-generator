@@ -104,6 +104,24 @@ pub(crate) fn linear_to_srgb(value: f64) -> f64 {
     }
 }
 
+/// Dyed cloth in linear light: it is never as dark, as bright or as pure as a
+/// color on a screen. Its luminance stays between 0.025 and 0.72.
+pub fn cloth_color(color: Vec3) -> Vec3 {
+    const DARK: f64 = 0.025;
+    const BRIGHT: f64 = 0.72;
+    let light = color.map(srgb_to_linear);
+    let [low, high] = [f64::min, f64::max].map(|pick| light.into_iter().reduce(pick).unwrap());
+    let purity = (high - low) / high.max(1e-6);
+    // A pure color is a dye that takes away most of the light.
+    let level = luminance(light) * (1.0 - 0.4 * purity * purity);
+    let soft = |value: f64| 1.0 - (-(value + 0.6 * value.powi(3))).exp();
+    let span = BRIGHT - DARK;
+    let target = DARK + span * soft(level / span) / soft(1.0 / span);
+    let kept = 1.0 - 0.12 * purity * purity;
+    let scale = target / luminance(light).max(1e-6);
+    light.map(|value| target + (value * scale - target) * kept)
+}
+
 pub(crate) fn luminance(linear: Vec3) -> f64 {
     dot(linear, [0.2126, 0.7152, 0.0722])
 }

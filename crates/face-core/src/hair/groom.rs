@@ -43,6 +43,8 @@ pub(super) struct Braids {
     pub fibers: usize,
     pub tail_mm: f64,
     pub band_mm: f64,
+    /// Free ends hang each in a way of its own.
+    pub loose: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -150,8 +152,12 @@ impl Groom {
                 braids.rows = 14;
                 braids.spread = 2.17;
                 braids.start = 0.97;
+                braids.loose = true;
+                braids.fibers = 18;
             }
             if groom.hang > 0.0 && groom.curl.is_none() {
+                // Layers instead of one straight cut.
+                groom.jitter += 0.06;
                 // Hanging hair closes in front of the neck and the collar.
                 groom.count = groom.count * 7 / 5;
                 groom.frizz *= lerp(1.0, 0.55, style.waviness);
@@ -423,6 +429,7 @@ pub(super) static GROOMS: [Groom; 16] = [
             fibers: 8,
             tail_mm: 125.0,
             band_mm: 4.2,
+            loose: false,
         }),
         ..BASE
     },

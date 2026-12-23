@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use crate::math::{Vec3, add, dot, length, lerp, scale, sub};
+use crate::math::{Vec3, add, dot, length, lerp, scale, smoothstep, sub};
 
 /// Time (s) of a step.
 const STEP: f64 = 1.0 / 300.0;
@@ -91,6 +91,35 @@ impl Support {
     }
 }
 
+impl Support {
+    /// All points of these parts.
+    pub fn points_of(&self, parts: u8) -> Vec<Vec3> {
+        (self.points.iter().zip(&self.parts))
+            .filter(|&(_, own)| own & parts != 0)
+            .map(|(&point, _)| point)
+            .collect()
+    }
+
+    /// A place, or the next one that is so far (m) outside of the body.
+    pub fn outside(&self, mut place: Vec3, parts: u8, thickness: f64) -> Vec3 {
+        for _ in 0..3 {
+            let Some(n) = self.nearest(place, parts, REACH, None) else {
+                break;
+            };
+            let (skin, normal) = (self.points[n as usize], self.normals[n as usize]);
+            let deep = thickness - dot(sub(place, skin), normal);
+            if !(1e-6..REACH).contains(&deep) {
+                break;
+            }
+            place = add(place, scale(normal, deep));
+        }
+        place
+    }
+}
+
+/// How far (m) cloth moves until it may lie on another point of the body.
+const STILL: f64 = 0.001;
+
 /// What cloth is like.
 #[derive(Clone, Copy)]
 pub struct Fabric {
@@ -144,18 +173,33 @@ fn tethers(count: usize, edges: &[(u32, u32, f64)], free: &[f64]) -> Vec<(u32, u
         .collect()
 }
 
+/// Cloth as it was cut.
+pub struct Pattern<'a> {
+    pub points: &'a [Vec3],
+    /// The pattern on the body in its pose, and how much (0 to 1) every vertex
+    /// is cut to fit that one: a shirt made for spread arms would gather
+    /// around the neck when they hang.
+    pub worn: &'a [Vec3],
+    pub fitted: &'a [f64],
+}
+
 impl Cloth {
-    /// `pattern` is the cloth as it was cut, `points` where it starts.
+    /// `points` is where the cloth starts.
     pub fn new(
         triangles: &[[u32; 3]],
-        pattern: &[Vec3],
+        pattern: &Pattern,
         points: Vec<Vec3>,
         free: Vec<f64>,
         touches: Vec<u8>,
     ) -> Self {
         let mut sides: HashMap<(u32, u32), u32> = HashMap::new();
         let (mut edges, mut folds) = (Vec::new(), Vec::new());
-        let apart = |a: u32, b: u32| length(sub(pattern[a as usize], pattern[b as usize]));
+        let apart = |a: u32, b: u32| {
+            let (a, b) = (a as usize, b as usize);
+            let own = length(sub(pattern.points[a], pattern.points[b]));
+            let worn = length(sub(pattern.worn[a], pattern.worn[b]));
+            own + (worn - own) * (pattern.fitted[a] + pattern.fitted[b]) / 2.0
+        };
         for &[a, b, c] in triangles {
             for (from, to, other) in [(a, b, c), (b, c, a), (c, a, b)] {
                 let key = (from.min(to), from.max(to));
@@ -210,10 +254,34 @@ impl Cloth {
         self.before = self.points.clone();
     }
 
+    /// Take the last vertices out of the body that a fold pushed into it.
+    pub fn clear(&mut self, body: &Support, thickness: f64) {
+        let mut close: Vec<usize> = (0..self.points.len())
+            .filter(|&v| self.free[v] > 0.0)
+            .collect();
+        for _ in 0..4 {
+            // Most of it is far enough outside, and moves no more.
+            close.retain(|&v| {
+                let Some(n) = body.nearest(self.points[v], self.touches[v], REACH, None) else {
+                    return false;
+                };
+                let (skin, normal) = (body.points[n as usize], body.normals[n as usize]);
+                let deep = thickness - dot(sub(self.points[v], skin), normal);
+                if deep > 1e-6 && deep < REACH {
+                    self.points[v] = add(self.points[v], scale(normal, deep));
+                    return true;
+                }
+                false
+            });
+        }
+    }
+
     /// Let it fall and come to rest.
     pub fn settle(&mut self, body: &Support, fabric: Fabric) {
         let count = self.points.len();
         let mut near: Vec<Option<u32>> = vec![None; count];
+        // Where every point was when its place on the body was looked up.
+        let mut looked = vec![[f64::INFINITY; 3]; count];
         let (edges, folds) = (self.edges.clone(), self.folds.clone());
         for step in 0..fabric.steps {
             // It comes to rest in the last third.
@@ -234,6 +302,11 @@ impl Cloth {
             }
             if step % 12 == 0 {
                 for v in (0..count).filter(|&v| self.free[v] > 0.0) {
+                    let way = sub(self.points[v], looked[v]);
+                    if dot(way, way) < STILL * STILL {
+                        continue;
+                    }
+                    looked[v] = self.points[v];
                     near[v] = body.nearest(self.points[v], self.touches[v], REACH, None);
                 }
             }
@@ -259,9 +332,13 @@ impl Cloth {
                     self.points[v] = add(self.points[v], scale(normal, deep));
                     // It rubs on the body, and most on arms: sleeves stay on
                     // raised ones.
-                    let arm = self.touches[v] & part::TRUNK == 0
-                        && self.touches[v] & (part::LEFT_ARM | part::RIGHT_ARM) != 0;
-                    let rub = if arm { 0.8 } else { 0.15 };
+                    let arm = body.parts[n as usize] & (part::LEFT_ARM | part::RIGHT_ARM) != 0;
+                    // Shirts rest on the shoulders.
+                    let rub = if arm {
+                        0.8
+                    } else {
+                        0.15 + 0.6 * smoothstep(0.55, 0.85, normal[1])
+                    };
                     self.before[v] = lerp(self.before[v], self.points[v], rub);
                 }
             }

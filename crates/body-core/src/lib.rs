@@ -20,6 +20,7 @@ mod data;
 mod math;
 mod piece;
 mod shoes;
+mod stance;
 mod wardrobe;
 
 use face_core::{
@@ -28,7 +29,8 @@ use face_core::{
 
 use anatomy::Anatomy;
 use data::Data;
-use math::Vec3;
+use math::{Transform, Vec3};
+use stance::Stance;
 use wardrobe::{Wardrobe, Wearer};
 
 pub use wardrobe::{Clothes, Material};
@@ -95,8 +97,12 @@ pub struct Figure {
     /// average body; on shoes, the height over their sole. The first value of
     /// the surface is the [`Material`].
     pub body: Mesh,
-    /// Height (m) of the ground: the head stays in its place.
+    /// Height of the ground: the head stays in its place.
     pub ground: f64,
+    /// Meters for each unit of the positions. Heads always have the size of the
+    /// model, as in portraits; tall players have a larger one, so multiply
+    /// everything by this to put players next to each other.
+    pub scale: f64,
 }
 
 /// Makes bodies. Building one takes a moment, so share it.
@@ -167,8 +173,68 @@ impl BodyGenerator {
     }
 
     pub fn generate_with(&self, faces: &FaceGenerator, profile: &Profile, look: Look) -> Figure {
-        let anatomy = Anatomy::of(&self.data, profile);
-        let pose = anatomy.pose(&self.data, &self.data.poses[look.pose as usize]);
+        self.dressed(faces, profile, look).0
+    }
+
+    /// A player, and the points of the skin under the clothes with their
+    /// normals.
+    fn dressed(
+        &self,
+        faces: &FaceGenerator,
+        profile: &Profile,
+        look: Look,
+    ) -> (Figure, Vec<Vec3>, Vec<[f32; 3]>) {
+        let Bare {
+            anatomy,
+            pose,
+            face,
+            points,
+        } = self.bare(faces, profile, look);
+        let normals = smooth_normals(&points, &self.triangles);
+
+        // The normals of the standing body, for all of its points.
+        let mut standing = vec![[0.0; 3]; self.numbers.len()];
+        for (rest, &number) in standing.iter_mut().zip(&self.numbers) {
+            if let Some(&point) = anatomy.points.get(number as usize) {
+                *rest = point;
+            }
+        }
+        let around = smooth_normals(&standing, &self.triangles);
+        let mut rest_normals = vec![[0.0; 3]; anatomy.points.len()];
+        for (normal, &number) in around.iter().zip(&self.numbers) {
+            if let Some(rest) = rest_normals.get_mut(number as usize) {
+                *rest = normal.map(f64::from);
+            }
+        }
+
+        let stance = (look.pose == Pose::Standing).then(|| Stance::of(profile));
+        let wearer = Wearer {
+            touching: [0, 1].map(|side| stance.is_some_and(|stance| stance.touches(side))),
+            data: &self.data,
+            anatomy: &anatomy,
+            numbers: &self.numbers,
+            pose: &pose,
+            points: &points,
+            normals: &normals,
+            rest_normals: &rest_normals,
+            above_collar: &|point| face.bust.above_collar(point),
+            fine: look.detail == Detail::Full,
+        };
+        let body = wearer.dress(&self.wardrobe, profile, look.clothes);
+        let ground = body.positions.iter().map(|point| f64::from(point[1]));
+        let figure = Figure {
+            ground: ground.fold(f64::INFINITY, f64::min),
+            scale: anatomy.unit,
+            face,
+            body,
+        };
+        (figure, points, normals)
+    }
+
+    /// The shape of a player in a pose, before the clothes.
+    fn bare(&self, faces: &FaceGenerator, profile: &Profile, look: Look) -> Bare {
+        let anatomy = Anatomy::of(&self.data, profile, faces.head_height(profile));
+        let pose = anatomy.pose(&self.data, look.pose, profile);
         let posed: Vec<Vec3> = anatomy
             .points
             .iter()
@@ -190,41 +256,260 @@ impl BodyGenerator {
         let head = head.map(|&v| face.positions[v as usize].map(f64::from));
         let body = posed[self.data.active.len()..].iter();
         let body = body.map(|&point| math::add(point, shift));
-        let points: Vec<Vec3> = head.chain(body).collect();
-        let normals = smooth_normals(&points, &self.triangles);
-
-        // The normals of the standing body, for all of its points.
-        let mut standing = vec![[0.0; 3]; self.numbers.len()];
-        for (rest, &number) in standing.iter_mut().zip(&self.numbers) {
-            if let Some(&point) = anatomy.points.get(number as usize) {
-                *rest = point;
-            }
-        }
-        let around = smooth_normals(&standing, &self.triangles);
-        let mut rest_normals = vec![[0.0; 3]; anatomy.points.len()];
-        for (normal, &number) in around.iter().zip(&self.numbers) {
-            if let Some(rest) = rest_normals.get_mut(number as usize) {
-                *rest = normal.map(f64::from);
-            }
-        }
-
-        let wearer = Wearer {
-            data: &self.data,
-            anatomy: &anatomy,
-            numbers: &self.numbers,
-            pose: &pose,
-            points: &points,
-            normals: &normals,
-            rest_normals: &rest_normals,
-            above_collar: &|point| face.bust.above_collar(point),
-            fine: look.detail == Detail::Full,
-        };
-        let body = wearer.dress(&self.wardrobe, profile, look.clothes);
-        let ground = body.positions.iter().map(|point| f64::from(point[1]));
-        Figure {
-            ground: ground.fold(f64::INFINITY, f64::min),
+        Bare {
+            points: head.chain(body).collect(),
+            anatomy,
+            pose,
             face,
-            body,
+        }
+    }
+}
+
+/// What the clothes go over.
+struct Bare {
+    anatomy: Anatomy,
+    pose: Vec<Transform>,
+    face: Face,
+    /// All points of the skin, in the pose.
+    points: Vec<Vec3>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use face_core::{Measure, Presentation};
+
+    /// Number of points of the cloth, how many are more than 2 mm under the
+    /// skin of the arm or of the trunk and legs that they cover, and the
+    /// deepest one (m). Sleeves may lie against the trunk. Then the same for the
+    /// shoes, as in [`through`].
+    fn sunk(
+        generator: &BodyGenerator,
+        faces: &FaceGenerator,
+        profile: &Profile,
+        look: Look,
+    ) -> [(usize, usize, f64); 2] {
+        let (figure, points, normals) = generator.dressed(faces, profile, look);
+        let shoes = through(&figure.body);
+        let cell = |p: Vec3| p.map(|value| (value / 0.03).floor() as i32);
+        let mut cells: std::collections::HashMap<[i32; 3], Vec<usize>> = Default::default();
+        for (v, &point) in points.iter().enumerate() {
+            cells.entry(cell(point)).or_default().push(v);
+        }
+        let (mut count, mut under, mut deepest) = (0, 0, 0.0f64);
+        for (v, surface) in figure.body.surface.iter().enumerate() {
+            let cloth = [1.0, 2.0, 5.0, 6.0, 7.0].contains(&surface[0]);
+            let point = figure.body.positions[v].map(f64::from);
+            // The waistband is tight, and rolled inwards under the shirt.
+            let waist = figure.body.uvs[v][1] > 0.97 && [2.0, 6.0, 7.0].contains(&surface[0]);
+            if !cloth
+                || waist
+                || surface[2] == -1.0
+                || (figure.body.uvs[v][0] < 0.0 && figure.face.bust.above_collar(point) > -0.002)
+            {
+                continue;
+            }
+            count += 1;
+            let [x, y, z] = cell(point);
+            let mut best = (f64::MAX, 0.0);
+            for i in 0..27 {
+                let near = [x + i % 3 - 1, y + i / 3 % 3 - 1, z + i / 9 - 1];
+                for &n in cells.get(&near).into_iter().flatten() {
+                    let [skin, cloth] = [generator.data.places[n][0], figure.body.uvs[v][0]];
+                    if (cloth > 0.07 && skin < 0.0) || (cloth < 0.0 && skin > 0.05) {
+                        continue;
+                    }
+                    let way = math::sub(point, points[n]);
+                    let distance = math::dot(way, way);
+                    if distance < best.0 {
+                        best = (distance, math::dot(way, normals[n].map(f64::from)));
+                    }
+                }
+            }
+            if best.1 < -0.002 {
+                under += 1;
+                deepest = deepest.max(-best.1);
+            }
+        }
+        [(count, under, deepest), shoes]
+    }
+
+    /// Number of points of the shoes, how many of them come out of the trousers
+    /// by more than 1 mm, and the farthest one (m).
+    fn through(body: &Mesh) -> (usize, usize, f64) {
+        let cell = |p: Vec3| p.map(|value| (value / 0.02).floor() as i32);
+        let cloth = |v: &usize| [6.0, 7.0].contains(&body.surface[*v][0]);
+        let mut cells: std::collections::HashMap<[i32; 3], Vec<usize>> = Default::default();
+        for v in (0..body.positions.len()).filter(cloth) {
+            // Not the thighs, which a raised foot comes near to.
+            if body.uvs[v][1] < 0.35 {
+                let point = body.positions[v].map(f64::from);
+                cells.entry(cell(point)).or_default().push(v);
+            }
+        }
+        let (mut count, mut out, mut farthest) = (0, 0, 0.0f64);
+        for (v, surface) in body.surface.iter().enumerate() {
+            if ![8.0, 9.0].contains(&surface[0]) {
+                continue;
+            }
+            count += 1;
+            let point = body.positions[v].map(f64::from);
+            let [x, y, z] = cell(point);
+            let mut best = (f64::MAX, 0.0, 0.0);
+            for i in 0..27 {
+                let near = [x + i % 3 - 1, y + i / 3 % 3 - 1, z + i / 9 - 1];
+                for &n in cells.get(&near).into_iter().flatten() {
+                    let way = math::sub(point, body.positions[n].map(f64::from));
+                    let distance = math::dot(way, way);
+                    if distance < best.0 {
+                        let out = math::dot(way, body.normals[n].map(f64::from));
+                        best = (distance, out, body.uvs[n][1] - body.surface[n][1]);
+                    }
+                }
+            }
+            // Straight out, not past the hem, which is turned in.
+            if best.1 > 0.001 && best.1 > 0.7 * best.0.sqrt() && best.2 > 0.015 {
+                out += 1;
+                farthest = farthest.max(best.1);
+            }
+        }
+        (count, out, farthest)
+    }
+
+    /// Proportions and body mass index of new players, against ANSUR II and
+    /// professional football players (Petri et al. 2024).
+    #[test]
+    fn players_have_the_proportions_of_athletes() {
+        let faces = FaceGenerator::new();
+        let bodies = BodyGenerator::new(&faces);
+        let skin = &faces.topology().parts.skin;
+        let skin = &faces.topology().indices[skin.start as usize..skin.end as usize];
+        // Heights of the body in heads, and body mass index.
+        let measure = |seed: u32| {
+            let kind = [Presentation::Masculine, Presentation::Feminine][seed as usize % 2];
+            let profile = Profile::new(seed * 13 + 5, 18 + (seed % 18) as u8, kind);
+            let look = Look {
+                expression: Expression::Neutral,
+                gaze: Gaze::Ahead,
+                clothes: Clothes::Kit,
+                pose: Pose::Standing,
+                detail: Detail::Reduced,
+            };
+            let Bare {
+                anatomy,
+                face,
+                points,
+                ..
+            } = bodies.bare(&faces, &profile, look);
+            let height = f64::from(profile.physique().get(Measure::Height)) / 100.0;
+            let base = points[bodies.triangles[0][0] as usize];
+            let volume = bodies.triangles.iter().map(|triangle| {
+                let [a, b, c] = triangle.map(|v| math::sub(points[v as usize], base));
+                math::dot(a, math::cross(b, c)) / 6.0
+            });
+            // A person weighs about as much as the water in the same space.
+            let mass = volume.sum::<f64>() * anatomy.unit.powi(3) * 1000.0;
+            let top = skin.iter().map(|&v| face.positions[v as usize][1]);
+            let top = f64::from(top.fold(f32::MIN, f32::max));
+            let head = top - face.landmarks[8][1];
+            [height / (head * anatomy.unit), mass / (height * height)]
+        };
+        let players: Vec<[f64; 2]> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|part| {
+                    let seeds = (0..120).filter(move |seed| seed / 2 % 4 == part);
+                    let measure = &measure;
+                    scope.spawn(move || seeds.map(|seed| (seed, measure(seed))).collect::<Vec<_>>())
+                })
+                .collect();
+            let mut all: Vec<_> = (threads.into_iter())
+                .flat_map(|thread| thread.join().unwrap())
+                .collect();
+            all.sort_by_key(|(seed, _)| *seed);
+            all.into_iter().map(|(_, player)| player).collect()
+        });
+        let mut faults = Vec::new();
+        for (sex, (heads, index)) in [([7.4, 7.8], [22.6, 24.0]), ([7.1, 7.7], [21.1, 22.5])]
+            .into_iter()
+            .enumerate()
+        {
+            let mean = |k: usize| {
+                let own = players.iter().skip(sex).step_by(2).map(|player| player[k]);
+                let values: Vec<f64> = own.collect();
+                let mean = values.iter().sum::<f64>() / values.len() as f64;
+                let spread = values
+                    .iter()
+                    .map(|value| (value - mean).powi(2))
+                    .sum::<f64>();
+                let most = values.iter().copied().fold(0.0, f64::max);
+                let least = values.iter().copied().fold(f64::MAX, f64::min);
+                let deviation = (spread / values.len() as f64).sqrt();
+                println!("{sex} {k}: {mean:.2} +- {deviation:.2}, {least:.2} to {most:.2}");
+                (mean, most)
+            };
+            let ((many, most), (mass, _)) = (mean(0), mean(1));
+            for (value, [low, high]) in [(many, heads), (most, [0.0, 8.3]), (mass, index)] {
+                if !(low..high).contains(&value) {
+                    faults.push(value);
+                }
+            }
+        }
+        assert!(faults.is_empty(), "{faults:?}");
+    }
+
+    #[test]
+    fn clothes_stay_outside_of_all_builds_and_poses() {
+        let faces = FaceGenerator::new();
+        let bodies = BodyGenerator::new(&faces);
+        let mut cases = Vec::new();
+        for (number, measure) in Measure::ALL.into_iter().enumerate() {
+            let [low, high] = [measure.range().start(), measure.range().end()].map(|v| *v);
+            for (end, value) in [low, high].into_iter().enumerate() {
+                let kind = [Presentation::Masculine, Presentation::Feminine][(number + end) % 2];
+                let profile = Profile::new(number as u32 * 7 + end as u32, 28, kind);
+                let body = profile.physique().with(measure, value);
+                for clothes in Clothes::ALL {
+                    let pose = Pose::ALL[cases.len() % Pose::ALL.len()];
+                    cases.push((profile.with_physique(body), clothes, pose));
+                }
+            }
+        }
+        let results: Vec<[(usize, usize, f64); 2]> = std::thread::scope(|scope| {
+            let parts = cases.chunks(cases.len().div_ceil(4)).map(|cases| {
+                let (bodies, faces) = (&bodies, &faces);
+                scope.spawn(move || {
+                    cases
+                        .iter()
+                        .map(|&(ref profile, clothes, pose)| {
+                            let look = Look {
+                                expression: Expression::of(profile),
+                                gaze: Gaze::of(profile),
+                                clothes,
+                                pose,
+                                detail: Detail::Full,
+                            };
+                            let result = sunk(bodies, faces, profile, look);
+                            println!("{} {profile}: {result:?}", clothes.key());
+                            result
+                        })
+                        .collect::<Vec<_>>()
+                })
+            });
+            let parts: Vec<_> = parts.collect();
+            parts
+                .into_iter()
+                .flat_map(|part| part.join().expect("no panic"))
+                .collect()
+        });
+        for (part, name) in ["cloth inside of the body", "shoes through the trousers"]
+            .into_iter()
+            .enumerate()
+        {
+            let count: usize = results.iter().map(|r| r[part].0).sum();
+            let wrong: usize = results.iter().map(|r| r[part].1).sum();
+            let share = wrong as f64 / count as f64;
+            println!("{name}: {wrong} of {count}, {:.4} %", share * 100.0);
+            assert!(share < 0.0005, "{name}: {wrong} of {count} points");
         }
     }
 }

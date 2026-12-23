@@ -66,6 +66,45 @@ impl Lighting {
     pub(crate) const fn setup(self) -> &'static Setup {
         &SETUPS[self as usize]
     }
+
+    /// Share of the color of the light that the camera does not balance away:
+    /// all of it under lamps would turn the skin blue.
+    fn tint(self) -> f64 {
+        match self {
+            Self::Studio | Self::Passport | Self::Stadium => 0.25,
+            Self::Daylight | Self::Overcast | Self::Sunset => 0.72,
+        }
+    }
+
+    /// Radius of the blur of what is behind the player, as a share of a turn.
+    /// What is farther away, and has lamps to recognize it by, gets less.
+    pub(crate) fn blur(self) -> f64 {
+        match self {
+            Self::Studio | Self::Passport => 0.0042,
+            Self::Stadium => 0.0017,
+            Self::Daylight => 0.0024,
+            Self::Overcast => 0.0026,
+            Self::Sunset => 0.0032,
+        }
+    }
+
+    /// The same place with its lamp or its sun as in the photograph.
+    pub(crate) fn photographed(self) -> Setup {
+        let lamp = Lamp::of(self);
+        let drawn = self.setup();
+        let level = luminance(drawn.key_color);
+        // Where only the clouds shine, most of the light comes from around.
+        let share = if lamp.strength > 0.0 { 1.18 } else { 0.7 };
+        Setup {
+            // The lowest sun would leave no light on the ground.
+            key: DVec3::new(lamp.towards.x, lamp.towards.y.max(0.17), lamp.towards.z),
+            key_color: lamp
+                .color
+                .map(|channel| level * share * lerp(1.0, channel, self.tint())),
+            key_size: lamp.size.clamp(0.04, 0.3),
+            ..drawn.clone()
+        }
+    }
 }
 
 impl std::str::FromStr for Lighting {
@@ -83,9 +122,11 @@ impl std::str::FromStr for Lighting {
 }
 
 /// Soft light source: direction, sharpness and color.
+#[derive(Clone, Copy)]
 struct Lobe(DVec3, f64, [f64; 3]);
 
 /// Lights of one place. Directions are relative to the camera.
+#[derive(Clone)]
 pub(crate) struct Setup {
     key: DVec3,
     key_color: [f64; 3],
@@ -96,6 +137,46 @@ pub(crate) struct Setup {
     ambient: [f64; 3],
     /// The first one is also the second reflection in the eyes.
     lobes: [Lobe; 5],
+}
+
+fn lerp(from: f64, to: f64, share: f64) -> f64 {
+    from + (to - from) * share
+}
+
+fn luminance([red, green, blue]: [f64; 3]) -> f64 {
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
+}
+
+/// Main light of a photographed place, measured by `tools/build_places.py`.
+struct Lamp {
+    towards: DVec3,
+    /// Of luminance 1.
+    color: [f64; 3],
+    /// Tangent of its apparent radius.
+    size: f64,
+    /// Light that it adds, over the mean of the place; 0 without a lamp.
+    strength: f64,
+}
+
+impl Lamp {
+    fn of(lighting: Lighting) -> Self {
+        const LAMPS: &str = include_str!("../data/places/lamps.txt");
+        // Fixed at build time: malformed data is a packaging bug.
+        let line = LAMPS
+            .lines()
+            .find_map(|line| line.strip_prefix(lighting.key()))
+            .expect("every place has a lamp");
+        let mut numbers = line
+            .split_whitespace()
+            .map(|number| number.parse::<f64>().expect("lamp"));
+        let mut next = || numbers.next().expect("lamp value");
+        Self {
+            towards: DVec3::new(next(), next(), next()),
+            color: [next(), next(), next()],
+            size: next(),
+            strength: next(),
+        }
+    }
 }
 
 /// In the order of [`Lighting::ALL`].
@@ -309,23 +390,22 @@ pub fn all_harmonics() -> [[f64; 27]; Lighting::ALL.len()] {
 
 /// Diffuse light of a photographed place, as bright on average as the drawn
 /// one (`drawn`), and how much brighter than the photograph that is.
-pub fn place_harmonics(place: &Place, drawn: &[f64; 27]) -> ([f64; 27], f64) {
+pub fn place_harmonics(lighting: Lighting, place: &Place, drawn: &[f64; 27]) -> ([f64; 27], f64) {
     // The camera balances part of the color of the place away.
     let real = diffuse_harmonics(|direction| {
         let light = place.radiance(direction);
         light.lerp(
-            DVec3::splat(light.dot(DVec3::new(0.2126, 0.7152, 0.0722))),
-            0.4,
+            DVec3::splat(luminance(light.to_array())),
+            1.0 - lighting.tint(),
         )
     });
     let level = |light: &[f64; 27]| 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
     let scale = level(drawn) / level(&real);
-    // Photographers fill the shadows in: part of the drawn light, which
-    // reaches the side away from the key, stays.
-    // A reflector adds the same from everywhere.
+    // Photographers fill the shadows in with a reflector: a little light from
+    // everywhere, and of the drawn one, which reaches the side away from the key.
     let light = std::array::from_fn(|k| {
-        let reflector = if k < 3 { 0.3 * drawn[k] } else { 0.0 };
-        0.55 * scale * real[k] + 0.7 * drawn[k] + reflector
+        let reflector = if k < 3 { 0.24 * drawn[k] } else { 0.0 };
+        0.92 * scale * real[k] + 0.22 * drawn[k] + reflector
     });
     (light, scale)
 }

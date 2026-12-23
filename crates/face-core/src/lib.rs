@@ -32,7 +32,7 @@ pub use face::{
 };
 pub use feature::Feature;
 pub use hair::{HEAD_CENTER, Part, Parting};
-pub use math::srgb_to_linear;
+pub use math::{cloth_color, srgb_to_linear};
 pub use mesh::{Detail, Mesh, REDUCED_FRACTION, StrandMesh, StrandVertex};
 pub use model::{Identity, smooth_normals};
 pub use outfit::{BUST_SEGMENTS, Bust, Glasses};

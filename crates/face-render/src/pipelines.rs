@@ -10,7 +10,7 @@ use wgpu::{
 
 use crate::PORTRAIT_FORMAT;
 use crate::model::{MeshVertex, PackedStrand};
-use crate::shaders::{Program, Programs, add, depth_copy};
+use crate::shaders::{LookPrograms, Program, Programs, add, depth_copy};
 
 pub const SCENE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
@@ -140,14 +140,22 @@ pub struct Layouts {
     pub post: wgpu::BindGroupLayout,
 }
 
-pub struct Pipelines {
-    pub layouts: Layouts,
+/// What draws one kind of face.
+pub struct LookPipelines {
     pub background: wgpu::RenderPipeline,
     pub mesh: wgpu::RenderPipeline,
     pub figure: wgpu::RenderPipeline,
     pub lashes: wgpu::RenderPipeline,
     pub glass: wgpu::RenderPipeline,
     pub hair: wgpu::RenderPipeline,
+    pub composite: wgpu::RenderPipeline,
+}
+
+pub struct Pipelines {
+    pub layouts: Layouts,
+    /// For the codes of the original program.
+    pub classic: LookPipelines,
+    pub real: LookPipelines,
     pub light_shadows: ShadowPipelines,
     pub occlusion_shadows: ShadowPipelines,
     pub occlusion: wgpu::RenderPipeline,
@@ -157,7 +165,8 @@ pub struct Pipelines {
     pub scatter: wgpu::RenderPipeline,
     pub scatter_finish: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
-    pub composite: wgpu::RenderPipeline,
+    pub glow: wgpu::RenderPipeline,
+    pub glow_finish: wgpu::RenderPipeline,
 }
 
 /// What differs between pipelines; the rest is common to all.
@@ -278,7 +287,7 @@ fn bindings(
 }
 
 impl Pipelines {
-    pub fn new(device: &wgpu::Device, programs: &Programs) -> Self {
+    pub fn new<'a>(device: &wgpu::Device, programs: &'a Programs) -> Self {
         let texture = |sample_type, view_dimension, multisampled| BindingType::Texture {
             sample_type,
             view_dimension,
@@ -309,7 +318,7 @@ impl Pipelines {
                 true,
                 &[
                     nearest, linear, compare, plain, shadow, plain, shadow, smooth, smooth, smooth,
-                    smooth, linear, smooth, smooth, layered, linear, layered,
+                    smooth, linear, smooth, smooth, layered, linear, layered, smooth, layered,
                 ],
             ),
             shadow: bindings(device, "face shadows", true, &[]),
@@ -333,10 +342,6 @@ impl Pipelines {
             ..Setup::new(name, program, &layouts.scene)
         };
         let solid = (CompareFunction::LessEqual, true);
-        let mesh = |name, depth| Setup {
-            buffer: Some(MESH_VERTEX),
-            ..scene(name, &programs.mesh, depth)
-        };
         let over = BlendComponent {
             src_factor: BlendFactor::One,
             dst_factor: BlendFactor::OneMinusSrcAlpha,
@@ -377,6 +382,46 @@ impl Pipelines {
             }
             .build(device)
         };
+        let look = |programs: &'a LookPrograms| {
+            let mesh = |name, program, depth| Setup {
+                buffer: Some(MESH_VERTEX),
+                ..scene(name, program, depth)
+            };
+            LookPipelines {
+                background: scene(
+                    "face background",
+                    &programs.background,
+                    (CompareFunction::Always, false),
+                )
+                .build(device),
+                mesh: mesh("face mesh", &programs.mesh, solid).build(device),
+                figure: mesh("face figure", &programs.figure, solid).build(device),
+                lashes: Setup {
+                    alpha_to_coverage: true,
+                    ..mesh("face lashes", &programs.mesh, solid)
+                }
+                .build(device),
+                glass: Setup {
+                    blend: Some(BlendState {
+                        color: over,
+                        alpha: over,
+                    }),
+                    ..mesh(
+                        "face glass",
+                        &programs.mesh,
+                        (CompareFunction::LessEqual, false),
+                    )
+                }
+                .build(device),
+                hair: Setup {
+                    buffer: Some(HAIR_VERTEX),
+                    alpha_to_coverage: true,
+                    ..scene("face hair", &programs.hair, solid)
+                }
+                .build(device),
+                composite: screen("face composite", &programs.composite, PORTRAIT_FORMAT),
+            }
+        };
         let copy = depth_copy(device);
         let takes = add(device);
         let sum = |src_factor| {
@@ -391,37 +436,8 @@ impl Pipelines {
             })
         };
         Self {
-            background: scene(
-                "face background",
-                &programs.background,
-                (CompareFunction::Always, false),
-            )
-            .build(device),
-            mesh: mesh("face mesh", solid).build(device),
-            figure: Setup {
-                buffer: Some(MESH_VERTEX),
-                ..scene("face figure", &programs.figure, solid)
-            }
-            .build(device),
-            lashes: Setup {
-                alpha_to_coverage: true,
-                ..mesh("face lashes", solid)
-            }
-            .build(device),
-            glass: Setup {
-                blend: Some(BlendState {
-                    color: over,
-                    alpha: over,
-                }),
-                ..mesh("face glass", (CompareFunction::LessEqual, false))
-            }
-            .build(device),
-            hair: Setup {
-                buffer: Some(HAIR_VERTEX),
-                alpha_to_coverage: true,
-                ..scene("face hair", &programs.hair, solid)
-            }
-            .build(device),
+            classic: look(&programs.classic),
+            real: look(&programs.real),
             light_shadows: shadows(2, 1.1),
             occlusion_shadows: shadows(3, 1.5),
             occlusion: points(
@@ -460,7 +476,13 @@ impl Pipelines {
             }
             .build(device),
             blur: screen("face blur", &programs.blur, SCENE_FORMAT),
-            composite: screen("face composite", &programs.composite, PORTRAIT_FORMAT),
+            glow: screen("face glow", &programs.glow, SCENE_FORMAT),
+            glow_finish: Setup {
+                color: Some(SCENE_FORMAT),
+                blend: sum(BlendFactor::One),
+                ..Setup::new("face glow", &programs.glow, &layouts.post)
+            }
+            .build(device),
             layouts,
         }
     }

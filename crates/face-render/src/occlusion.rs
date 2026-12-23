@@ -12,27 +12,30 @@ use crate::portrait::Renderer;
 use crate::uniforms::{Arena, Uniforms};
 
 const DIRECTIONS: usize = 32;
-/// Side of each depth map.
-const SIZE: u32 = 192;
+/// Side of each depth map, around a head and around a whole player.
+const SIZES: [u32; 2] = [192, 384];
 /// Vertices per row of the result.
 const WIDTH: u32 = 256;
 
 impl Renderer {
     /// Depth maps of all directions, reused by every face.
-    pub(crate) fn occlusion_depths(device: &wgpu::Device) -> wgpu::Texture {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("face occlusion depths"),
-            size: wgpu::Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: DIRECTIONS as u32,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+    pub(crate) fn occlusion_depths(device: &wgpu::Device) -> [wgpu::Texture; 2] {
+        SIZES.map(|side| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("face occlusion depths"),
+                size: wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: DIRECTIONS as u32,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
         })
     }
 
@@ -65,7 +68,6 @@ impl Renderer {
         // Everything that is drawn goes into one uniform buffer first.
         let mut arena = Arena::default();
         let texture_size = [WIDTH as i32, height as i32];
-        let texel = 1.0 / f64::from(SIZE);
         let axes: Vec<f64> = directions(DIRECTIONS).flat_map(|d| d.to_array()).collect();
         let blocks = &face.blocks;
         let head_count = self.topology.vertex_count as u32;
@@ -111,7 +113,8 @@ impl Renderer {
         let mut average = Uniforms::new(&self.programs.smooth.layout);
         average.set_int("uTarget", &texture_size);
         let mut gathered = Vec::new();
-        for (volume, blocks) in rounds {
+        for ((volume, blocks), side) in rounds.into_iter().zip(SIZES) {
+            let texel = 1.0 / f64::from(side);
             let stage = Stage {
                 layout: &self.programs.depth.layout,
                 indices: &self.head_indices,
@@ -136,7 +139,7 @@ impl Renderer {
             };
             let maps: Vec<_> = directions(DIRECTIONS)
                 .map(|direction| {
-                    stage.casters(&mut arena, pipelines, face, direction, SIZE, &casters)
+                    stage.casters(&mut arena, pipelines, face, direction, side, &casters)
                 })
                 .collect();
             let Volume { center, radius } = volume;
@@ -161,17 +164,17 @@ impl Renderer {
         let buffer = arena.upload(device);
         let layouts = &self.pipelines.layouts;
         let shadow_bindings = self.bind(&layouts.shadow, &self.programs.depth, &buffer, &[]);
-        let gather_bindings = self.bind(
-            &layouts.occlusion,
-            &self.programs.occlusion,
-            &buffer,
-            &[
-                wgpu::BindingResource::Sampler(&self.samplers.compare),
-                wgpu::BindingResource::TextureView(
-                    &self.occlusion_depths.create_view(&Default::default()),
-                ),
-            ],
-        );
+        let gather_bindings = self.occlusion_depths.each_ref().map(|depths| {
+            self.bind(
+                &layouts.occlusion,
+                &self.programs.occlusion,
+                &buffer,
+                &[
+                    wgpu::BindingResource::Sampler(&self.samplers.compare),
+                    wgpu::BindingResource::TextureView(&depths.create_view(&Default::default())),
+                ],
+            )
+        });
         let smooth_bindings = self.bind(
             &layouts.smooth,
             &self.programs.smooth,
@@ -198,14 +201,12 @@ impl Renderer {
         };
         for (round, (maps, points)) in gathered.iter().enumerate() {
             for (layer, draws) in maps.iter().enumerate() {
-                let view = self
-                    .occlusion_depths
-                    .create_view(&wgpu::TextureViewDescriptor {
-                        dimension: Some(wgpu::TextureViewDimension::D2),
-                        base_array_layer: layer as u32,
-                        array_layer_count: Some(1),
-                        ..Default::default()
-                    });
+                let view = self.occlusion_depths[round].create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer as u32,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
                 let mut pass = shadow_pass(&mut encoder, &view);
                 for draw in draws {
                     draw.record(&mut pass, &shadow_bindings);
@@ -222,7 +223,7 @@ impl Renderer {
                 load,
                 points,
                 pipeline,
-                &gather_bindings,
+                &gather_bindings[round],
             );
         }
         // Meshes without neighbors keep their raw values.

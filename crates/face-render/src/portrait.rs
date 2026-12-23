@@ -76,6 +76,8 @@ struct Surroundings {
 
 /// Images whose size depends on the portrait.
 struct Targets {
+    /// Made for whole players.
+    figure: bool,
     width: u32,
     height: u32,
     key_shadow: wgpu::Texture,
@@ -91,6 +93,8 @@ struct Targets {
     spread: TextureView,
     distance: TextureView,
     blur: wgpu::Texture,
+    /// What shines, at a quarter of the size, and the same spread out.
+    glow: [wgpu::Texture; 2],
 }
 
 fn texture(
@@ -117,7 +121,7 @@ fn texture(
 }
 
 impl Targets {
-    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+    fn new(device: &wgpu::Device, width: u32, height: u32, figure: bool) -> Self {
         let make = |size, format, samples| {
             texture(
                 device,
@@ -133,8 +137,15 @@ impl Targets {
             let usage = TextureUsages::empty();
             texture(device, full, SCENE_FORMAT, SAMPLES, usage)
         };
-        let shadow = if width.max(height) <= 320 { 1024 } else { 2048 };
+        // A whole player is four times as large as a head, and its face still
+        // needs shadows of its own.
+        let shadow = match (width.max(height) <= 320, figure) {
+            (true, false) => 1024,
+            (false, true) => 4096,
+            _ => 2048,
+        };
         Self {
+            figure,
             width,
             height,
             key_shadow: make([shadow; 2], DEPTH_FORMAT, 1),
@@ -148,6 +159,7 @@ impl Targets {
             spread: view(make(full, SCENE_FORMAT, 1)),
             distance: view(make(full, DISTANCE_FORMAT, 1)),
             blur: make(full.map(|side| side.div_ceil(2)), SCENE_FORMAT, 1),
+            glow: [(); 2].map(|()| make(full.map(|side| side.div_ceil(4)), SCENE_FORMAT, 1)),
         }
     }
 }
@@ -162,7 +174,7 @@ pub struct Renderer {
     pub(crate) samplers: Samplers,
     pub(crate) head_indices: wgpu::Buffer,
     pub(crate) head_neighbors: wgpu::Buffer,
-    pub(crate) occlusion_depths: wgpu::Texture,
+    pub(crate) occlusion_depths: [wgpu::Texture; 2],
     skin_table: TextureView,
     scatter_kernel: Vec<f64>,
     skin_scan: SkinScan,
@@ -301,16 +313,17 @@ impl Renderer {
     }
 
     /// The same with a whole body, made by `body-core`, in place of the bust.
-    pub fn load_figure(&self, face: &Face, body: &Mesh) -> FaceModel {
-        self.load_with(face, Some(body))
+    /// The scale is that of the figure: meters for each unit of its positions.
+    pub fn load_figure(&self, face: &Face, body: &Mesh, scale: f64) -> FaceModel {
+        self.load_with(face, Some((body, scale)))
     }
 
-    fn load_with(&self, face: &Face, body: Option<&Mesh>) -> FaceModel {
+    fn load_with(&self, face: &Face, body: Option<(&Mesh, f64)>) -> FaceModel {
         let loader = Loader {
             device: &self.device,
             topology: &self.topology,
-            mesh_layout: &self.programs.mesh.layout,
-            hair_layout: &self.programs.hair.layout,
+            mesh_layout: &self.programs.real.mesh.layout,
+            hair_layout: &self.programs.real.hair.layout,
         };
         let face = loader.load(face, body);
         let occlusion = self.bake_occlusion(&face);
@@ -356,11 +369,15 @@ impl Renderer {
             height: view.height.clamp(1, limit),
             draft: view.draft,
         };
+        let figure = view.framing == Framing::Figure && limit >= 4096;
         let targets = match self.targets.take() {
-            Some(targets) if (targets.width, targets.height) == (view.width, view.height) => {
+            Some(targets)
+                if (targets.width, targets.height) == (view.width, view.height)
+                    && targets.figure == figure =>
+            {
                 targets
             }
-            _ => Targets::new(&self.device, view.width, view.height),
+            _ => Targets::new(&self.device, view.width, view.height, figure),
         };
         let portrait = self.draw_into(model, view, &targets);
         self.targets = Some(targets);
@@ -375,8 +392,13 @@ impl Renderer {
     fn draw_into(&self, model: &FaceModel, view: View, targets: &Targets) -> wgpu::Texture {
         let FaceModel { face, occlusion } = model;
         let standing = face.standing.as_ref();
-        let lens = Lens::new(&view, standing.map(|player| [player.ground, player.top]));
-        let setup = view.lighting.setup();
+        let (programs, pipelines) = match face.varied {
+            true => (&self.programs.real, &self.pipelines.real),
+            false => (&self.programs.classic, &self.pipelines.classic),
+        };
+        let lens = Lens::new(&view, standing.map(|player| player.extent));
+        let photographed = face.varied.then(|| view.lighting.photographed());
+        let setup = photographed.as_ref().unwrap_or(view.lighting.setup());
         let focus = Focus::new(face, &lens, view.height);
         let lashes = focus.eye_pixel < LASH_PIXEL;
         let detail = StrandDetail::for_size(view.width, view.height);
@@ -430,7 +452,7 @@ impl Renderer {
         let rim_draws = stage.casters(&mut arena, shadows, face, rim, rim_size, &rim_casters);
 
         // Values shared by the mesh and the hair shader.
-        let mut common = Uniforms::new(&self.programs.mesh.layout);
+        let mut common = Uniforms::new(&programs.mesh.layout);
         common
             .set("uProjection", &lens.projection.to_cols_array())
             .set("uView", &lens.view.to_cols_array())
@@ -463,7 +485,7 @@ impl Renderer {
         let drawn = &self.diffuse[view.lighting as usize];
         let around = self.surroundings[view.lighting as usize].get_or_init(|| {
             let place = Place::load(&self.device, &self.queue, view.lighting);
-            let (diffuse, brightness) = place_harmonics(&place, drawn);
+            let (diffuse, brightness) = place_harmonics(view.lighting, &place, drawn);
             Surroundings {
                 place,
                 diffuse,
@@ -476,18 +498,18 @@ impl Renderer {
             photographed,
             around.brightness,
             f64::from(around.place.levels),
-            0.0,
+            view.lighting.blur(),
         ];
         common.set("uPlaceMap", &map);
         setup.set_lights(
             &mut common,
-            if face.varied { &around.diffuse } else { drawn },
+            &if face.varied { &around.diffuse } else { drawn }.map(|light| light * face.fill),
             // Less of a white line along the jaw.
             if face.varied { 0.6 } else { 1.0 },
         );
         setup.set_environment(&mut common);
 
-        let mut paper = Uniforms::new(&self.programs.background.layout);
+        let mut paper = Uniforms::new(&programs.background.layout);
         paper
             .set("uPaper", &face.paper)
             .set("uAspect", &[f64::from(view.width) / f64::from(view.height)])
@@ -517,7 +539,7 @@ impl Renderer {
                 .feet
                 .map(|[_, _, _, turn, lifted]| [turn.sin(), turn.cos(), lifted, 0.0]);
             paper
-                .set("uFloor", &[1.0, player.ground])
+                .set("uFloor", &[1.0, player.extent.ground])
                 .set("uEye", &lens.eye.to_array())
                 .set("uRight", &turn(DVec3::X))
                 .set("uUp", &turn(DVec3::Y))
@@ -596,7 +618,21 @@ impl Renderer {
         } else {
             0.018
         };
-        let mut finish = Uniforms::new(&self.programs.composite.layout);
+        let quarter = [targets.glow[0].width(), targets.glow[0].height()].map(f64::from);
+        let full = [f64::from(view.width), height];
+        let glow = [(quarter, full), (quarter, quarter), (full, quarter)];
+        let mut stage = 0.0;
+        let glow = glow.map(|(size, read)| {
+            let mut glow = Uniforms::new(&self.programs.glow.layout);
+            glow.set("uOutputSize", &size)
+                .set("uTexel", &read.map(|side| 1.0 / side))
+                .set("uStage", &[stage])
+                .set("uReach", &[0.02 * quarter[1]])
+                .set("uStrength", &[0.10]);
+            stage += 1.0;
+            arena.push(&glow)
+        });
+        let mut finish = Uniforms::new(&programs.composite.layout);
         finish
             .set("uVignette", &[0.2, 2.4])
             .set("uGrainAmplitude", &[grain])
@@ -639,8 +675,9 @@ impl Renderer {
             view_of(&self.skin_scan.micro),
             BindingResource::Sampler(&self.samplers.tiles),
             view_of(&self.skin_scan.hats),
+            view_of(&self.skin_scan.wrinkles),
+            view_of(&self.skin_scan.fabrics),
         ];
-        let programs = &self.programs;
         let [mesh_bindings, hair_bindings, paper_bindings] =
             [&programs.mesh, &programs.hair, &programs.background]
                 .map(|program| self.bind(&layouts.scene, program, &buffer, &inputs));
@@ -668,11 +705,11 @@ impl Renderer {
                 )),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.pipelines.background);
+            pass.set_pipeline(&pipelines.background);
             pass.set_bind_group(0, &paper_bindings, &[paper]);
             pass.draw(0..3, 0..1);
             for draw in draws {
-                let hair = std::ptr::eq(draw.pipeline, &self.pipelines.hair);
+                let hair = std::ptr::eq(draw.pipeline, &pipelines.hair);
                 draw.record(
                     &mut pass,
                     if hair { &hair_bindings } else { &mesh_bindings },
@@ -712,6 +749,8 @@ impl Renderer {
             TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
         );
         let portrait_view = portrait.create_view(&Default::default());
+        let [shine, shine_spread] =
+            (targets.glow.each_ref()).map(|image| image.create_view(&Default::default()));
         let mut screen = |target, load, pipeline, program, uniforms: u32, color, blur| {
             let inputs = [
                 nearest.clone(),
@@ -733,7 +772,7 @@ impl Renderer {
                 &targets.spread,
                 clear,
                 &self.pipelines.scatter,
-                &programs.scatter,
+                &self.programs.scatter,
                 spread,
                 skin,
                 color,
@@ -742,18 +781,49 @@ impl Renderer {
                 color,
                 LoadOp::Load,
                 &self.pipelines.scatter_finish,
-                &programs.scatter,
+                &self.programs.scatter,
                 spread_finish,
                 skin,
                 &targets.spread,
             );
+        }
+        if fine {
+            for (target, load, pipeline, uniforms, read, other) in [
+                (&shine, clear, &self.pipelines.glow, glow[0], color, skin),
+                (
+                    &shine_spread,
+                    clear,
+                    &self.pipelines.glow,
+                    glow[1],
+                    &shine,
+                    skin,
+                ),
+                (
+                    color,
+                    LoadOp::Load,
+                    &self.pipelines.glow_finish,
+                    glow[2],
+                    &shine_spread,
+                    skin,
+                ),
+            ] {
+                screen(
+                    target,
+                    load,
+                    pipeline,
+                    &self.programs.glow,
+                    uniforms,
+                    read,
+                    other,
+                );
+            }
         }
         if blurred {
             screen(
                 &blur_view,
                 clear,
                 &self.pipelines.blur,
-                &programs.blur,
+                &self.programs.blur,
                 blur,
                 color,
                 skin,
@@ -762,7 +832,7 @@ impl Renderer {
         screen(
             &portrait_view,
             clear,
-            &self.pipelines.composite,
+            &pipelines.composite,
             &programs.composite,
             finish,
             color,
@@ -830,7 +900,10 @@ impl Renderer {
         detail: StrandDetail,
         lashes: bool,
     ) -> Vec<Draw<'a>> {
-        let pipelines = &self.pipelines;
+        let pipelines = match face.varied {
+            true => &self.pipelines.real,
+            false => &self.pipelines.classic,
+        };
         let mut look = face.look.clone();
         look.adopt(common)
             .set("uStrandRootFactor", &[0.55])

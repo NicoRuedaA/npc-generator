@@ -147,10 +147,10 @@ struct Shape {
     detail: Detail,
 }
 
-/// A face, and the body of a whole player.
+/// A face, and the body of a whole player with its scale.
 struct Player {
     face: Face,
-    body: Option<Mesh>,
+    body: Option<(Mesh, f64)>,
 }
 
 impl Shape {
@@ -170,7 +170,7 @@ impl Shape {
         let figure = bodies.generate_with(faces, &self.profile, look);
         Player {
             face: figure.face,
-            body: Some(figure.body),
+            body: Some((figure.body, figure.scale)),
         }
     }
 }
@@ -304,7 +304,7 @@ impl Job {
         {
             let (shape, _) = self.generation.take().expect("a face was being generated");
             let model = match &player.body {
-                Some(body) => renderer.load_figure(&player.face, body),
+                Some((body, scale)) => renderer.load_figure(&player.face, body, *scale),
                 None => renderer.load(&player.face),
             };
             self.model = Some((shape, model));

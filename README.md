@@ -36,11 +36,11 @@ The colors of the kit are those of the face code:
 
 ![Twelve players in their kit](docs/bodies.jpg)
 
-`--clothes street` dresses them in T-shirt or sweatshirt, trousers or shorts, and sneakers, chosen by the seed:
+`--clothes street` dresses them in T-shirt or sweatshirt, trousers or shorts, and court or running shoes, chosen by the seed:
 
 ![The same players in street clothes](docs/bodies-street.jpg)
 
-There are seven poses (`Pose::ALL`): standing, ready, waving, celebrating, talking, walking and running. The last six:
+There are seven poses (`Pose::ALL`): standing, ready, waving, celebrating, talking, walking and running. Whoever just stands does so in one of five ways, chosen by the seed: arms hanging, one or both hands on the hips, hands behind the back or clasped in front. The other six poses:
 
 ![Six poses](docs/poses.jpg)
 
@@ -49,23 +49,25 @@ There are seven poses (`Pose::ALL`): standing, ready, waving, celebrating, talki
 ![Editor with a whole body](docs/editor-body.jpg)
 
 - **Measures** (`Measure::ALL`): height in centimeters (140 to 210), and weight, muscle, shoulders, waist and legs from 0 to 100 with the average at 50.
-- **Usual body.** Every code already has one, by seed, presentation and age. The mean stature is that of 19-year-olds in Spain: 176.1 cm for men and 162.0 cm for women [1]. Its spread, and the girths of chest, waist and buttocks, come from ANSUR II [2].
+- **Usual body.** Every code already has one, by seed, presentation and age. The mean stature is that of 19-year-olds in Spain: 176.1 cm for men and 162.0 cm for women [1]. Its spread, and the girths of chest, waist and buttocks, come from ANSUR II [2]. New players weigh about as much for their height as professional football players do [6]: a mean body mass index of 23.3 for men and 21.6 for women, measured on 120 of them. Those with older codes keep their usual body.
+- **Proportions.** The head follows the stature as in ANSUR II, so players are on average 7.6 heads tall. `Figure::scale` gives the meters per unit of the mesh, because the head keeps its size there and the body changes; `PortraitRenderer::load_figure` takes it with the body.
 - **Chosen body.** Changing a measure gives an `SF5` code: the code of the face plus the six measures. The face stays the same, and "Usual body" goes back to the shorter code.
 - **Cloth** falls on every body anew, by position based dynamics [3, 4, 5], and always the same way for the same player.
 
-Limits: ANSUR II measured US Army personnel, so it does not represent other populations or players of 16. There are no skirts or dresses. The hands are in one shape per pose. In the running pose, the shirt of very heavy players can bunch up at the back.
+Limits: ANSUR II measured US Army personnel, so it does not represent other populations or players of 16. There are no skirts or dresses. Except when standing, the fingers have one shape per pose.
 
 1. NCD Risk Factor Collaboration, "Height and body-mass index trajectories of school-aged children and adolescents from 1985 to 2019", *The Lancet* 396 (2020), 1511-1524.
 2. C. C. Gordon et al., *2012 Anthropometric Survey of U.S. Army Personnel: Methods and Summary Statistics*, NATICK/TR-15/007 (2014).
 3. M. Müller et al., "Position Based Dynamics", *J. Vis. Commun. Image R.* 18 (2007).
 4. M. Macklin et al., "Small Steps in Physics Simulation", SCA 2019.
 5. T.-Y. Kim et al., "Long Range Attachments", SCA 2012.
+6. C. Petri et al., *Sports* 12(3):69 (2024), [table 1](https://pmc.ncbi.nlm.nih.gov/articles/PMC10975034): 184 men and 173 women.
 
 ## Codes and traits
 
-New faces have an `SF4` code. On top of the catalog (head, nose, hairstyle, ...) it stores 26 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length, untidiness, waves and frizz of the hair, density of the brows and lashes, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
+New faces have an `SF6` code. On top of the catalog (head, nose, hairstyle, ...) it stores 26 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length, untidiness, waves and frizz of the hair, density of the brows and lashes, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
 
-`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face, which keeps its head shape. `SF4` faces use the 170 head shapes of the model instead of the first 32; saved `SF3` codes still load and keep their head shape, with the newer skin, eyes, hair, glasses, light and expressions. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names.
+`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face, which keeps its head shape. `SF4` and `SF6` faces use the 170 head shapes of the model instead of the first 32, and `SF6` ones have the build of an athlete; saved `SF3`, `SF4` and `SF5` codes still load and keep their head shape and measures, with the newer skin, eyes, hair, glasses, light and expressions. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names. Versions of this program before `SF6` cannot read those codes.
 
 There are 16 hairstyles, here on the same face. Each player wears them with a different length, volume and hairline:
 
@@ -81,7 +83,7 @@ The expression (`Expression::ALL`) and the direction of the eyes (`Gaze::ALL`) b
 
 ![Neutral, alert, soft, focused, smile, angry, sad and tired](docs/expressions.jpg)
 
-The place and the lens also belong to the picture, not to the face. Photographs of real places light the faces, except classic ones, and are the background outdoors; the stadium at night is drawn:
+The place and the lens also belong to the picture, not to the face. Photographs of real places light the faces, except classic ones, and are the background outdoors. The stadium at night is a daytime photograph made dark, with drawn floodlights, lamps and boards:
 
 ![The six places: studio, passport, stadium, daylight, overcast and sunset](docs/places.jpg)
 
@@ -134,8 +136,9 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that project in `/mnt/dev/face-generator`; another path can be given as an argument.
 
 - `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_skin_ages.py` does it with the color of the skin at each age, `tools/build_irises.py` with the irises, `tools/build_places.py` with the photographs of places, `tools/build_brows.py` with the eyebrows, `tools/build_accessories.py` (in Blender) with the glasses and hats, and `tools/build_identities.py` with the head shapes of `SF4`.
+- `tools/build_fabrics.py` builds the cloth from its photographs, `tools/build_wrinkles.py` draws the folds of the expressions, and `tools/build_thickness.py` measures how thick the head is at each point.
 - `tools/build_body.py` builds the body from Google's GNM Body v4.0, whose head has the same mesh as the generated ones. `tools/fit_body.py` finds the builds and poses that it uses (`tools/body-fits.json`) in ten reference bodies, which are not part of the repository; `tools/body-poses.json` lists the poses.
-- `tools/compare_realism.sh <face-app> <folder> [earlier folder]` takes the pictures of a fixed group of faces (`reference/realism-codes.txt`), next to earlier ones, and prints the time. It needs ImageMagick.
+- `tools/compare_realism.sh <face-app> <folder> [earlier folder]` takes the pictures of a fixed group of faces (`reference/realism-codes.txt`) up close, small, in every place, with every expression, and as whole players in both clothes and all poses, next to earlier ones, and prints the time and the size of the data. It needs ImageMagick.
 
 ## Credits
 
@@ -148,6 +151,8 @@ Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that proje
 - Patterns of the irises: photographs by Thomas Tolkien, Iskra22, Lizapopova143 and Cristian Ibarra Santillan, [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified. Keep this credit too; details in `crates/face-render/data/LICENSE-IRISES.txt`.
 - Finest pores and lines of the lips: estimated from pictures made with an image generator (Google Gemini); see `crates/face-render/data/LICENSE-MICRO.txt`.
 - Photographs of places: [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/places/LICENSE.txt`.
+- Cloth and leather: photographs from [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/LICENSE-FABRICS.txt`.
+- Folds of the expressions and shoes: own work. Thickness of the head: derived from Google GNM Head, Apache-2.0.
 
 ## License
 

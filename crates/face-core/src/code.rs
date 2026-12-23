@@ -1,4 +1,5 @@
-//! Text codes: `SF5` for faces with a chosen body, `SF4`, `SF3` with fewer head shapes, `SF2` for classic faces, and the older `SF1` (read only).
+//! Text codes: `SF6`, `SF5` for faces with a chosen body, `SF4` with an average
+//! build, `SF3` with fewer head shapes, `SF2` for classic faces, and the older `SF1` (read only).
 
 use std::fmt;
 use std::str::FromStr;
@@ -6,7 +7,7 @@ use std::str::FromStr;
 use crate::feature::Feature;
 use crate::physique::Physique;
 use crate::profile::{
-    Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb, random_appearance, random_identity,
+    Edition, Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb, random_appearance, random_identity,
 };
 use crate::random::hash_seed;
 use crate::variation::Variation;
@@ -16,7 +17,7 @@ pub const STYLE: &str = "sports/default-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeError {
-    /// Not one of the codes SF1 to SF5.
+    /// Not one of the codes SF1 to SF6.
     Unrecognized,
     /// The checksum does not match: mistyped or truncated.
     Damaged,
@@ -46,11 +47,7 @@ impl fmt::Display for Profile {
             Presentation::Neutral => "n",
         };
         // Classic faces keep the code of the original project.
-        let version = match (&self.variation, self.broad) {
-            (None, _) => 2,
-            (Some(_), false) => 3,
-            (Some(_), true) => 4,
-        };
+        let version = self.variation.map_or(2, |_| self.edition.version());
         let mut payload = format!(
             "SF{version}~{STYLE}~{}~{}~{}~{}~{presentation}~{:06x}~{:06x}",
             base36(self.identity),
@@ -80,15 +77,17 @@ impl FromStr for Profile {
         if code.starts_with("SF5~") {
             parse_with_body(code)
         } else if code.starts_with("SF3~") {
-            parse_varied(code, false)
+            parse_varied(code, Edition::First)
         } else if code.starts_with("SF4~") {
-            parse_varied(code, true)
+            parse_varied(code, Edition::Broad)
+        } else if code.starts_with("SF6~") {
+            parse_varied(code, Edition::Athletic)
         } else if code.starts_with("SF2~") {
             if code.split('~').count() != 10 {
                 return Err(CodeError::Unrecognized);
             }
             verify_checksum(code, '~')?;
-            parse_fields(code, None, false)
+            parse_fields(code, None, Edition::First)
         } else if code.starts_with("SF1-") {
             parse_v1(code)
         } else {
@@ -106,7 +105,7 @@ fn parse_with_body(code: &str) -> Result<Profile, CodeError> {
     verify_checksum(code, '~')?;
     let version = body
         .get(..1)
-        .filter(|version| ["2", "3", "4"].contains(version));
+        .filter(|version| ["2", "3", "4", "6"].contains(version));
     let version = version.ok_or(CodeError::InvalidField("body"))?;
     let physique = Physique::decode(&body[1..]).ok_or(CodeError::InvalidField("body"))?;
     let face = format!("SF{version}{}", &face[3..]);
@@ -115,21 +114,21 @@ fn parse_with_body(code: &str) -> Result<Profile, CodeError> {
 }
 
 /// An `SF2` code with the continuous traits as last field.
-fn parse_varied(code: &str, broad: bool) -> Result<Profile, CodeError> {
+fn parse_varied(code: &str, edition: Edition) -> Result<Profile, CodeError> {
     let split = code
         .rsplit_once('~')
         .and_then(|(payload, _)| payload.rsplit_once('~'));
     let (fields, traits) = split.ok_or(CodeError::Unrecognized)?;
     verify_checksum(code, '~')?;
     let variation = Variation::decode(traits).ok_or(CodeError::InvalidField("traits"))?;
-    parse_fields(&format!("{fields}~"), Some(variation), broad)
+    parse_fields(&format!("{fields}~"), Some(variation), edition)
 }
 
 /// The fields that `SF2` and later codes share, up to the checksum.
 fn parse_fields(
     code: &str,
     variation: Option<Variation>,
-    broad: bool,
+    edition: Edition,
 ) -> Result<Profile, CodeError> {
     let parts: Vec<&str> = code.split('~').collect();
     let [
@@ -163,7 +162,7 @@ fn parse_fields(
         },
         kit: parse_kit(primary, secondary)?,
         variation,
-        broad,
+        edition,
         physique: None,
     }
     .canonical())
@@ -216,7 +215,7 @@ fn parse_v1(code: &str) -> Result<Profile, CodeError> {
         presentation,
         kit: parse_kit(primary, secondary)?,
         variation: None,
-        broad: false,
+        edition: Edition::First,
         physique: None,
     }
     .canonical())

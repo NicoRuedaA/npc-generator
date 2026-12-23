@@ -19,6 +19,12 @@ const IRISES: &[u8] = include_bytes!("../data/irises.png");
 /// `tools/build_accessories.py`.
 const HATS: &[u8] = include_bytes!("../data/hats.png");
 
+/// Folds of forehead, brows, eyes and cheeks; see `tools/build_wrinkles.py`.
+const WRINKLES: &[u8] = include_bytes!("../data/wrinkles.png");
+/// Slope, tone and roughness of cloth, a layer for each; see
+/// `tools/build_fabrics.py`.
+const FABRICS: &[u8] = include_bytes!("../data/fabrics.png");
+
 /// Height (one channel) and tone (brightness, redness, shine) of the skin.
 pub struct SkinScan {
     pub relief: TextureView,
@@ -31,6 +37,8 @@ pub struct SkinScan {
     /// Patterns of four irises.
     pub irises: TextureView,
     pub hats: TextureView,
+    pub wrinkles: TextureView,
+    pub fabrics: TextureView,
 }
 
 /// The two layers of `micro` next to an age, the share of the second and the
@@ -201,6 +209,14 @@ impl SkinScan {
             ),
             hats: Pixels::upload_layers(
                 Pixels::decode(HATS).opaque().layers(),
+                device,
+                queue,
+                TextureFormat::Rgba8Unorm,
+                TextureViewDimension::D2Array,
+            ),
+            wrinkles: Pixels::decode(WRINKLES).upload(device, queue, TextureFormat::Rgba8Unorm),
+            fabrics: Pixels::upload_layers(
+                Pixels::decode(FABRICS).layers(),
                 device,
                 queue,
                 TextureFormat::Rgba8Unorm,

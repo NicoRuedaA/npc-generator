@@ -51,6 +51,8 @@ pub struct HeadTopology {
     pub neighbors: Vec<[i32; NEIGHBORS]>,
     /// Nose tip, alae, lower lids, mouth, chin and brow centers of the average head.
     pub region_anchors: [[f64; 3]; 8],
+    /// How thick the average head is behind each vertex (m).
+    pub thickness: Vec<f32>,
     /// Point of the surface of each vertex: vertices along texture seams share one.
     pub sources: Vec<u32>,
     /// First vertex of each point of the surface.
@@ -313,6 +315,10 @@ impl FaceGenerator {
             parts,
             neighbors: neighbors(&all, sources, &representative),
             region_anchors: region_anchors.map(average),
+            thickness: crate::model::THICKNESS
+                .iter()
+                .map(|&value| f32::from(value) / 255.0 * crate::model::THICKEST)
+                .collect(),
             sources: sources.clone(),
             points: representative.clone(),
         };
@@ -353,6 +359,13 @@ impl FaceGenerator {
         self.build(profile, expression, gaze, detail, None).0
     }
 
+    /// From the chin to the top of the head (m), without the hair.
+    pub fn head_height(&self, profile: &Profile) -> f64 {
+        let points = self.model.positions(profile, Expression::Neutral);
+        let heights = self.skin.iter().flatten().map(|&v| points[v as usize][1]);
+        heights.fold(f64::MIN, f64::max) - self.model.landmarks(&points)[8][1]
+    }
+
     /// A face whose neck goes over into that of a body, and how far (m) the
     /// body moves to meet it.
     pub fn generate_on(
@@ -379,6 +392,9 @@ impl FaceGenerator {
         let mut points = self.model.positions(profile, expression);
         if gaze != Gaze::Ahead {
             self.eyes.turn(&mut points, gaze.angles());
+            if profile.variation().is_some() {
+                self.model.follow_gaze(gaze.angles()[1], &mut points);
+            }
         }
         let shift = neck.map_or([0.0; 3], |neck| neck.join(&mut points));
         let points: Vec<Vec3> = points

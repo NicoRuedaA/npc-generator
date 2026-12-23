@@ -17,7 +17,7 @@ fn codes_keep_every_trait() {
         let age = 16 + (seed % 45) as u8;
         let profile = Profile::new(seed, age, PRESENTATIONS[seed as usize % 3]);
         let code = profile.to_string();
-        assert!(code.starts_with("SF4~"));
+        assert!(code.starts_with("SF6~"));
         assert_eq!(code.parse(), Ok(profile), "{code}");
     }
 }
@@ -46,7 +46,7 @@ fn new_faces_use_more_head_shapes() {
     };
     let broad = Profile::new(7, 30, Presentation::Neutral);
     let narrow = Profile::classic(7, 30, Presentation::Neutral).enriched();
-    assert!(broad.to_string().starts_with("SF4~"));
+    assert!(broad.to_string().starts_with("SF6~"));
     assert!(narrow.to_string().starts_with("SF3~"));
     let (a, b) = (positions(&broad), positions(&narrow));
     let farthest = a
@@ -135,20 +135,38 @@ fn neutral_traits_leave_the_classic_shape_and_colors() {
     let generator = FaceGenerator::new();
     let classic = Profile::classic(11, 24, Presentation::Neutral);
     let neutral = classic.with_trait(Trait::Moles, 0);
-    // New faces have stronger expressions, and close their lips without one.
+    // New faces have stronger expressions, close their lips without one and
+    // have folds of their own over the eyes.
     let [a, b] = [classic, neutral].map(|profile| {
         generator.generate_with(&profile, Expression::Neutral, Gaze::Ahead, Detail::Reduced)
     });
     let mouth = a.landmarks[62];
-    let mut compared = 0;
+    let eyes = [36, 42].map(|first| {
+        let corners = [a.landmarks[first], a.landmarks[first + 3]];
+        [0, 1].map(|axis| (corners[0][axis] + corners[1][axis]) / 2.0)
+    });
+    let (mut compared, mut moved) = (0u32, 0.0f32);
     for (a, b) in a.positions.iter().zip(&b.positions) {
-        let [x, y, _] = [0, 1, 2].map(|axis| (f64::from(a[axis]) - mouth[axis]).abs());
-        if x > 0.04 || y > 0.03 {
-            assert_eq!(a, b);
+        let [x, y] = [0, 1].map(|axis| (f64::from(a[axis]) - mouth[axis]).abs());
+        let lid = eyes.iter().any(|eye| {
+            let [x, y] = [0, 1].map(|axis| (f64::from(a[axis]) - eye[axis]).abs());
+            x < 0.036 && y < 0.030
+        });
+        if !lid && (x > 0.05 || y > 0.036) {
+            // What moves the lips and the lids fades out within 5 micrometers.
+            assert!(
+                (0..3).all(|axis| (a[axis] - b[axis]).abs() < 5e-6),
+                "{a:?} {b:?}"
+            );
             compared += 1;
         }
+        moved = (0..3).fold(moved, |most, axis| most.max((a[axis] - b[axis]).abs()));
     }
-    assert!(compared * 2 > a.positions.len());
+    let share = f64::from(compared) / a.positions.len() as f64;
+    // Most vertices of the head are around the eyes and the mouth.
+    assert!(share > 0.3, "only {share:.3} compared");
+    // Lids and lips settle, the inside of the lips the most.
+    assert!(moved < 0.009, "{moved}");
     // Fair skin is rosier in new faces.
     for (a, b, tolerance) in [
         (a.appearance.skin, b.appearance.skin, 0.05),

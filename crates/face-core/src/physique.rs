@@ -2,11 +2,13 @@
 //!
 //! Stature: mean at 19 in Spain (NCD Risk Factor Collaboration, *Lancet* 2020,
 //! 396:1511-24) with the deviations of ANSUR II (Gordon et al. 2014,
-//! NATICK/TR-15/007), whose girths by age also set the usual weight.
+//! NATICK/TR-15/007), whose girths by age also set the usual weight. Newer
+//! players have the build of professional football: a body mass index of 23.3
+//! for men and 21.8 for women (Petri et al. 2024, *Sports* 12(3):69).
 
 use std::ops::RangeInclusive;
 
-use crate::profile::{Presentation, Profile};
+use crate::profile::{Edition, Presentation, Profile};
 use crate::random::{Randomizer, hash_seed};
 use crate::variation::Trait;
 
@@ -63,6 +65,10 @@ impl Measure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Physique([u8; Measure::ALL.len()]);
 
+/// Usual weight and muscle of a football player, man and woman, in deviations
+/// from the average of ANSUR II.
+const LEAN: [(f64, f64); 2] = [(-1.48, 0.4), (-0.95, 0.3)];
+
 impl Physique {
     /// The body that a player has by default; the same one always gets the same.
     pub fn of(profile: &Profile) -> Self {
@@ -86,7 +92,19 @@ impl Physique {
         });
         // Waists grow by about 0.9 deviations from the twenties to the fifties.
         let age = f64::from(profile.age());
-        let weight = weight + ((age - 25.0) / 20.0).clamp(-0.2, 1.2) * 0.75 - 0.23;
+        let mut weight = weight + ((age - 25.0) / 20.0).clamp(-0.2, 1.2) * 0.75 - 0.23;
+        let mut muscle = deviation(Measure::Muscle);
+        if profile.edition >= Edition::Athletic {
+            let (lean, strong) = match profile.presentation() {
+                Presentation::Masculine => LEAN[0],
+                Presentation::Feminine => LEAN[1],
+                Presentation::Neutral => {
+                    ((LEAN[0].0 + LEAN[1].0) / 2.0, (LEAN[0].1 + LEAN[1].1) / 2.0)
+                }
+            };
+            weight = lean + 0.35 * weight;
+            muscle = strong + 0.6 * muscle;
+        }
         let level = |deviations: f64| 50.0 + 20.0 * deviations;
         Measure::ALL
             .into_iter()
@@ -94,6 +112,7 @@ impl Physique {
                 let value = match measure {
                     Measure::Height => mean + spread * deviation(measure),
                     Measure::Weight => level(weight),
+                    Measure::Muscle => level(muscle),
                     _ => level(deviation(measure)),
                 };
                 body.with(measure, value.round().clamp(0.0, 255.0) as u8)

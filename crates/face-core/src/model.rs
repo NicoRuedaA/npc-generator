@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::math::{Vec3, narrow, normalize, smoothstep, wide};
+use crate::appearance::LidCrease;
+use crate::math::{Vec3, narrow, normalize, smoothstep, sub, wide};
+use crate::profile::Edition;
 use crate::random::{Randomizer, hash_seed};
 use crate::{Expression, Feature, Presentation, Profile, Trait};
 
@@ -16,6 +18,9 @@ const PAYLOAD: &[u8] = include_bytes!("../data/gnm-player-generator.bin");
 const EXPRESSIONS: &[u8] = include_bytes!("../data/gnm-expressions.bin");
 /// The head shapes after the first ones; see `tools/build_identities.py`.
 const IDENTITIES: &[u8] = include_bytes!("../data/gnm-identities.bin");
+/// Up to [`THICKEST`], a byte per render vertex; see `tools/build_thickness.py`.
+pub(crate) const THICKNESS: &[u8] = include_bytes!("../data/gnm-thickness.bin");
+pub(crate) const THICKEST: f32 = 0.03;
 const HEAD: &[u8] = include_bytes!("../data/gnm-official-head-render.glb");
 
 /// Standard deviation of the noise around each label's target.
@@ -440,6 +445,17 @@ impl Model {
         field.min + raw / 255.0 * (field.max - field.min)
     }
 
+    /// Point of an eyeball in front of its pupil.
+    fn pupil(&self, name: &str) -> usize {
+        let part = self.head.parts.iter().find(|part| part.name == name);
+        let vertices = &part.expect("eyeball").indices;
+        let sources = vertices.iter().map(|&v| self.head.sources[v as usize]);
+        sources
+            .map(|vertex| vertex as usize)
+            .max_by(|&a, &b| self.template[a][2].total_cmp(&self.template[b][2]))
+            .expect("eyeballs have points")
+    }
+
     /// The 68 standard facial landmarks, in meters.
     pub fn landmarks(&self, positions: &[Vec3]) -> Vec<Vec3> {
         self.landmarks
@@ -466,7 +482,7 @@ impl Model {
         let mut coefficients: Vec<f64> = (0..self.prior_count)
             .map(|_| normal(&mut random).clamp(-PRIOR_LIMIT, PRIOR_LIMIT))
             .collect();
-        if profile.broad {
+        if profile.edition >= Edition::Broad {
             // The first shapes stay the same as in a face without the others.
             let mut random = Randomizer::new(hash_seed(&format!("gnm-player:more:{seed}")));
             let more = (self.prior_count..self.head_count)
@@ -514,7 +530,7 @@ impl Model {
                 *coefficient += weight * gradient;
             }
         }
-        if profile.broad {
+        if profile.edition >= Edition::Broad {
             // Chance and labels may add up to measures that hardly anyone has.
             for _ in 0..4 {
                 for (row, weight) in feature_weights.iter_mut().enumerate() {
@@ -642,17 +658,30 @@ impl Model {
                 }
             }
         }
+        let still = self.landmarks(&positions);
         for &(preset, weight) in expression.presets(profile.variation().is_some()) {
             self.add_vector(&mut positions, self.presets[preset], weight);
         }
         if profile.variation().is_some() {
+            let moved = self.landmarks(&positions).into_iter().zip(still);
+            let moved: Vec<Vec3> = moved.map(|(now, still)| sub(now, still)).collect();
             let template: Vec<Vec3> = self.template.iter().map(|&p| wide(p)).collect();
             let landmarks = self.landmarks(&template);
             crate::aging::reshape(profile, &template, &landmarks, &mut positions);
             crate::aging::move_brows(expression.brows(), &landmarks, &template, &mut positions);
-            crate::aging::drop_lids(expression.lids(), &landmarks, &template, &mut positions);
+            let lid = LidCrease::of(profile);
+            crate::aging::fold_lids(&lid, &landmarks, &template, &mut positions);
             crate::aging::raise_cheeks(expression.cheeks(), &landmarks, &template, &mut positions);
-            if profile.broad {
+            crate::aging::settle(
+                expression,
+                profile.age(),
+                &moved,
+                |points| self.landmarks(points),
+                ["right_eye", "left_eye"].map(|name| self.pupil(name)),
+                [&landmarks, &template],
+                &mut positions,
+            );
+            if profile.edition >= Edition::Broad {
                 // A smile may stretch the mouth further.
                 let most = match expression {
                     Expression::Smile => 1.3,
@@ -675,6 +704,15 @@ impl Model {
 }
 
 impl Model {
+    /// The lids go up and down with the eyes.
+    pub fn follow_gaze(&self, up: f64, positions: &mut [Vec3]) {
+        let template: Vec<Vec3> = self.template.iter().map(|&p| wide(p)).collect();
+        let landmarks = self.landmarks(&template);
+        let drop = -up * if up < 0.0 { 0.2 } else { 0.1 };
+        crate::aging::drop_lids([drop; 2], &landmarks, &template, positions);
+        crate::aging::move_lower_lids([up * 0.05; 2], &landmarks, &template, positions);
+    }
+
     /// A smile shows the upper teeth; the lower ones stay behind the lip.
     fn hide_lower_teeth(&self, positions: &mut [Vec3]) {
         let parts = self.head.parts.iter();
@@ -903,5 +941,70 @@ mod tests {
         }
         println!("50 heads, worst distance {worst} mm");
         assert!(worst < TOLERANCE_MM, "worst distance {worst} mm");
+    }
+
+    /// Eyes as open and mouths as level as those of people (Rana et al. 2023:
+    /// 9.3 mm with a deviation of 1.1 between 20 and 39 years).
+    #[test]
+    fn faces_look_awake_and_calm() {
+        const PEOPLE: u32 = 90;
+        let model = Model::load();
+        let kinds = [
+            Presentation::Masculine,
+            Presentation::Feminine,
+            Presentation::Neutral,
+        ];
+        let middle = |points: &[Vec3], a: usize, b: usize| {
+            [0, 1, 2].map(|k| (points[a][k] + points[b][k]) / 2.0)
+        };
+        let measure = |profile: &Profile, expression: Expression| {
+            let points = model.landmarks(&model.positions(profile, expression));
+            let gap = |a: [usize; 2], b: [usize; 2]| {
+                let way = sub(middle(&points, a[0], a[1]), middle(&points, b[0], b[1]));
+                way.iter().map(|v| v * v).sum::<f64>().sqrt() * 1000.0
+            };
+            let open = (gap([37, 38], [40, 41]) + gap([43, 44], [46, 47])) / 2.0;
+            let corners = middle(&points, 48, 54)[1] - middle(&points, 62, 66)[1];
+            [open, corners * 1000.0]
+        };
+        let faces: Vec<Profile> = (0..PEOPLE)
+            .map(|k| Profile::new(k * 13 + 5, 18 + (k % 23) as u8, kinds[k as usize % 3]))
+            .collect();
+        let results: Vec<Vec<[f64; 2]>> = std::thread::scope(|scope| {
+            let (faces, measure) = (&faces, &measure);
+            let threads = Expression::ALL.map(|expression| {
+                scope.spawn(move || faces.iter().map(|f| measure(f, expression)).collect())
+            });
+            threads.map(|one| one.join().expect("no panic")).into()
+        });
+        let mut means = Vec::new();
+        for (expression, all) in Expression::ALL.into_iter().zip(&results) {
+            let mean = [0, 1].map(|k| all.iter().map(|v| v[k]).sum::<f64>() / all.len() as f64);
+            let spread = [0, 1].map(|k| {
+                let square: f64 = all.iter().map(|v| (v[k] - mean[k]).powi(2)).sum();
+                (square / all.len() as f64).sqrt()
+            });
+            println!(
+                "{}: eyes {:.2} ± {:.2} mm, corners {:.2} ± {:.2} mm",
+                expression.key(),
+                mean[0],
+                spread[0],
+                mean[1],
+                spread[1]
+            );
+            means.push(mean);
+        }
+        let usual = faces.iter().enumerate();
+        let usual = usual.map(|(k, face)| results[Expression::of(face) as usize][k][0]);
+        let closed = usual.filter(|&open| open < 6.1).count();
+        println!("{closed} of {PEOPLE} have their eyes half closed");
+        let [neutral, .., smile, _, sad, _] = means[..] else {
+            panic!("eight expressions");
+        };
+        assert!((8.2..9.3).contains(&neutral[0]), "eyes {} mm", neutral[0]);
+        assert!((-0.8..0.3).contains(&neutral[1]), "mouth {} mm", neutral[1]);
+        assert!(smile[1] > 3.0, "smile {} mm", smile[1]);
+        assert!(neutral[1] - sad[1] > 2.0, "sad {} mm", sad[1]);
+        assert!(closed * 10 < PEOPLE as usize, "{closed} faces look sleepy");
     }
 }

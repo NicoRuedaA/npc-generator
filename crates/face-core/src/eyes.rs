@@ -678,6 +678,8 @@ struct LashStyle {
     root_depth: [f64; 2],
     /// How far the tips of a clump come together, 0..1.
     pull: f64,
+    /// Lashes keep their width longer the higher this is.
+    taper: f64,
 }
 
 const UPPER_LASHES: LashStyle = LashStyle {
@@ -692,6 +694,7 @@ const UPPER_LASHES: LashStyle = LashStyle {
     half_width_mm: 0.068,
     root_depth: [-1.15, -0.65],
     pull: LASH_CLUMP_PULL,
+    taper: 0.8,
 };
 
 const LOWER_LASHES: LashStyle = LashStyle {
@@ -706,6 +709,7 @@ const LOWER_LASHES: LashStyle = LashStyle {
     half_width_mm: 0.03,
     root_depth: [-1.15, -0.7],
     pull: LASH_CLUMP_PULL,
+    taper: 0.8,
 };
 
 impl LashStyle {
@@ -713,8 +717,9 @@ impl LashStyle {
     fn finer(self, fill: f64) -> Self {
         Self {
             count: (self.count as f64 * 1.5 * fill).round() as usize,
-            half_width_mm: self.half_width_mm * if self.lower { 0.8 } else { 0.66 },
-            pull: 0.55,
+            half_width_mm: self.half_width_mm.max(0.042),
+            pull: 0.62,
+            taper: 2.2,
             ..self
         }
     }
@@ -948,7 +953,7 @@ fn add_lashes(
             let t = index as f64 / LASH_SEGMENTS as f64;
             let next = lash.points[(index + 1).min(LASH_SEGMENTS)];
             let tangent = sub(next, lash.points[index.saturating_sub(1)]);
-            let half_width = lash.half_width * (1.0 - 0.9 * t.powf(0.8));
+            let half_width = lash.half_width * (1.0 - 0.9 * t.powf(style.taper));
             let lower = if style.lower { 1.0 } else { 0.0 };
             for side in [0.0, 1.0] {
                 mesh.push(point, normalize_or(tangent, [0.0, 0.0, 1.0]), [side, t]);

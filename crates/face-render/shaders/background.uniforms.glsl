@@ -4,7 +4,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   float uAspect;
   vec2 uPan; // camera yaw and pitch: the place turns with the camera
   float uHalfView; // tangent of half the vertical field of view
-  vec4 uPlaceMap; // photographed place on, brightness, levels, unused
+  vec4 uPlaceMap; // photographed place on, brightness, levels, blur
   int uPlace; // see Lighting in lighting.rs
   // Floor under a whole player: on, and its height (m).
   vec2 uFloor;
