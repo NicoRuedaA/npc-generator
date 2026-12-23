@@ -110,6 +110,19 @@ impl Piece {
         piece
     }
 
+    /// A piece that is not part of the surface.
+    pub fn free(count: usize, triangles: Vec<[u32; 3]>) -> Self {
+        let mut piece = Self {
+            source: vec![(0, 0, 0.0); count],
+            drop: vec![0.0; count],
+            triangles,
+            middles: Vec::new(),
+            fine: Vec::new(),
+        };
+        piece.refine();
+        piece
+    }
+
     /// Lengthen the piece below the open edges that `chosen` accepts.
     pub fn lengthened(
         mut self,

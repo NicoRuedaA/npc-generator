@@ -7,7 +7,7 @@ use super::{
     BrowSpot, CLEARANCE, FacialHair, Skin, Walker, Zone, brow::Axes, draws, walker::smooth,
 };
 use crate::appearance::BrowStyle;
-use crate::math::{Vec3, add, lerp, scale, smoothstep};
+use crate::math::{Vec3, add, dot, lerp, scale, smoothstep, sub};
 use crate::mesh::{Detail, REDUCED_FRACTION, StrandBuilder, StrandLook, StrandMesh, Taper};
 use crate::random::hash_seed;
 
@@ -182,8 +182,22 @@ impl Covered {
     }
 }
 
+/// Whether a hair would grow on a scar between two points.
+fn on_scar(&[from, to]: &[Vec3; 2], root: Vec3) -> bool {
+    let (way, out) = (sub(to, from), sub(root, from));
+    let t = (dot(out, way) / dot(way, way)).clamp(0.0, 1.0);
+    // Seen from the front: the ends are not exactly on the skin.
+    let [x, y, _] = sub(out, scale(way, t));
+    x.hypot(y) < 0.0011
+}
+
 impl FacialHair {
-    pub(super) fn modelled_brows(&self, style: &BrowStyle, skin: &Skin) -> StrandMesh {
+    pub(super) fn modelled_brows(
+        &self,
+        style: &BrowStyle,
+        skin: &Skin,
+        scar: Option<&[Vec3; 2]>,
+    ) -> StrandMesh {
         let wear = Wear::of(style);
         let hairs = &models()[style.model].hairs;
         let salt = hash_seed("modelled brows");
@@ -212,6 +226,9 @@ impl FacialHair {
             };
             let follicle = &self.brow.follicles[follicle];
             let mut walker = skin.walker(&self.brow, follicle);
+            if scar.is_some_and(|scar| on_scar(scar, walker.point().0)) {
+                continue;
+            }
             // Walks (mm) along and across the brow.
             let walk = |walker: &mut Walker, along: f64, across: f64| {
                 let distance = along.hypot(across);
@@ -278,8 +295,8 @@ impl FacialHair {
             strands.add(slot < reduced, &points, look, None);
         }
         if skin.detail == Detail::Full {
-            self.fill_brows(style, skin, &covered, &mut strands);
-            self.fine_brows(style, skin, &mut strands);
+            self.fill_brows(style, skin, &covered, scar, &mut strands);
+            self.fine_brows(style, skin, scar, &mut strands);
         }
         strands.finish(0.6, 0.19)
     }
@@ -291,6 +308,7 @@ impl FacialHair {
         style: &BrowStyle,
         skin: &Skin,
         covered: &Covered,
+        scar: Option<&[Vec3; 2]>,
         strands: &mut StrandBuilder,
     ) {
         let salt = hash_seed("filled brows");
@@ -301,7 +319,11 @@ impl FacialHair {
         };
         for (slot, _) in self.brow.accept(skin, salt, chance, |_| true) {
             let follicle = &self.brow.follicles[slot];
-            let left = skin.walker(&self.brow, follicle).point().0[0] > 0.0;
+            let root = skin.walker(&self.brow, follicle).point().0;
+            if scar.is_some_and(|scar| on_scar(scar, root)) {
+                continue;
+            }
+            let left = root[0] > 0.0;
             if covered.has(left, follicle.spot.t * LENGTH, follicle.spot.d) {
                 continue;
             }
@@ -317,7 +339,13 @@ impl FacialHair {
     }
 
     /// Short fine hairs that soften the edges and the head of the brow.
-    fn fine_brows(&self, style: &BrowStyle, skin: &Skin, strands: &mut StrandBuilder) {
+    fn fine_brows(
+        &self,
+        style: &BrowStyle,
+        skin: &Skin,
+        scar: Option<&[Vec3; 2]>,
+        strands: &mut StrandBuilder,
+    ) {
         let salt = hash_seed("fine brows");
         let chance = |spot: &BrowSpot| {
             let around = |t: f64, d: f64| {
@@ -342,6 +370,13 @@ impl FacialHair {
             0.6 * edge * smoothstep(-0.12, 0.04, spot.t) * style.fill.min(1.2)
         };
         for (slot, _) in self.brow.accept(skin, salt, chance, |_| true) {
+            let root = skin
+                .walker(&self.brow, &self.brow.follicles[slot])
+                .point()
+                .0;
+            if scar.is_some_and(|scar| on_scar(scar, root)) {
+                continue;
+            }
             let look = Fine {
                 length: [0.0018, 0.0042],
                 height: [0.000_08, 0.000_3],

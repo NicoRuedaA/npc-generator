@@ -1,6 +1,8 @@
 """Extract the body of Google's GNM Body v4.0 (Apache-2.0) that goes under the head.
 
-    uv run --with numpy --with scipy python tools/build_body.py <gnm_body.npz>
+    uv run --with numpy --with scipy python tools/build_body.py <gnm_body.npz> [--poses]
+
+With --poses only the poses at the end of the file are written again.
 
 The file is v4_0/gnm_body.npz of https://huggingface.co/google/gnm-v4. Its head
 is the one of the generator with the vertices in another order; this finds which
@@ -146,6 +148,7 @@ def distances(points, triangles, start):
 
 
 FITS = json.loads((Path(__file__).resolve().parent / "body-fits.json").read_text())
+BODY = "body-core/data/body.bin"
 POSES = json.loads((Path(__file__).resolve().parent / "body-poses.json").read_text())
 
 
@@ -300,6 +303,17 @@ def pose(model, entry):
     turns[at["neck"]] = turn(half[:3] / max(np.linalg.norm(half[:3]), 1e-9), angle) if angle > 1e-4 else np.eye(3)
     for k in (head, at["left_eye"], at["right_eye"]):
         turns[k] = np.eye(3)
+    # The trunk further ahead, and the arms with it.
+    lean = turn(np.array([1.0, 0.0, 0.0]), np.radians(entry.get("lean", 0)))
+    for k, name in enumerate(names):
+        if "lean" in entry and name.startswith(("hips", "spine", "left_shoulder", "right_shoulder")):
+            turns[k] = lean @ turns[k]
+    for side, more in entry.get("legs", {}).items():
+        # Thigh, shin and foot further ahead than in the animation (degrees).
+        for names_of, angle in zip((("leg",), ("knee",), ("foot", "toe_base")), np.radians(more)):
+            for name in names_of:
+                k = at[f"{side}_{name}"]
+                turns[k] = turn(np.array([1.0, 0.0, 0.0]), -angle) @ turns[k]
     for side, sign in (("left", 1), ("right", -1)):
         hand = at[f"{side}_hand"]
         # Arms of the references hang far out, palms ahead.
@@ -432,11 +446,23 @@ def main(path):
         output += struct.pack("<f", step) + joints_moved.astype("<f4").tobytes() + steps + bytes(-len(steps) % 4)
     output += parts.astype("<u4").tobytes() + weights
     output += np.array(poses).astype("<f4").tobytes()
-    file = DATA / "body-core/data/body.bin"
+    file = DATA / BODY
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_bytes(output)
     print(f"{len(rest)} vertices, {len(joined)} triangles, {len(shapes)} shapes and {len(poses)} poses, {len(output) / 1e6:.1f} MB")
 
 
+def write_poses(path):
+    """Put the poses of now at the end of a body that is already built."""
+    model = np.load(path, allow_pickle=False)
+    poses = np.array([pose(model, entry | FITS["poses"][name]) for name, entry in POSES.items()]).astype("<f4")
+    file = DATA / BODY
+    data = file.read_bytes()
+    *_, parts, before = struct.unpack("<8I", data[8:40])
+    assert parts == poses.shape[1]
+    file.write_bytes(data[:36] + struct.pack("<I", len(poses)) + data[40 : len(data) - before * parts * 16] + poses.tobytes())
+    print(f"{before} poses before, {len(poses)} now")
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    (write_poses if "--poses" in sys.argv else main)(Path(sys.argv[1]))

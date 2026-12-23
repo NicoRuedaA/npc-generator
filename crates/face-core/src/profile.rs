@@ -1,3 +1,4 @@
+use crate::extras::{Extra, Extras, natural_extras};
 use crate::feature::{Domain, Feature};
 use crate::physique::Physique;
 use crate::random::{Randomizer, hash_seed};
@@ -91,6 +92,8 @@ pub struct Profile {
     pub(crate) edition: Edition,
     /// `None` for the body that goes with the rest.
     pub(crate) physique: Option<Physique>,
+    /// `None` when every [`Extra`] is 0, as on faces from before them.
+    pub(crate) extras: Option<Extras>,
 }
 
 impl Profile {
@@ -102,7 +105,28 @@ impl Profile {
         for (feature, value) in natural_values(&face) {
             face.write(feature, value);
         }
+        face.dress_up(None);
         face.canonical()
+    }
+
+    /// Take the usual [`Extra`]s of this face, except those to `keep`.
+    fn dress_up(&mut self, keep: Option<Extras>) {
+        let natural = natural_extras(self);
+        self.write(Feature::Hair, natural.hair);
+        self.write(Feature::Headwear, natural.headwear);
+        let mut extras = natural.extras;
+        match keep {
+            Some(old) => {
+                for &item in Extra::ALL.iter().filter(|item| !item.is_styling()) {
+                    extras.set(item, old.get(item));
+                }
+            }
+            None => {
+                let (primary, secondary) = natural.colors;
+                self.kit = Kit { primary, secondary };
+            }
+        }
+        self.extras = Some(extras);
     }
 
     /// Generate the face that the original project gives, without the
@@ -124,6 +148,7 @@ impl Profile {
             variation: None,
             edition: Edition::First,
             physique: None,
+            extras: None,
         }
         .canonical()
     }
@@ -165,6 +190,79 @@ impl Profile {
                 self
             }
             None => self.varied(Variation::NEUTRAL.with(item, level)),
+        }
+    }
+
+    /// Value of an option; 0 on faces from before them.
+    pub fn extra(&self, item: Extra) -> u8 {
+        self.extras.map_or(0, |extras| extras.get(item))
+    }
+
+    /// The same player without what is not worn in a match: jewels (Law 4 of
+    /// the game), sunglasses, and hats other than a goalkeeper's cap.
+    pub fn on_the_pitch(&self) -> Self {
+        let mut face = *self;
+        if let Some(extras) = &mut face.extras {
+            extras.set(Extra::Earrings, 0);
+            extras.set(Extra::Lenses, 0);
+            let keeper = extras.get(Extra::Role) >= 2;
+            let allowed = if keeper { 1..=2 } else { 0..=0 };
+            if !allowed.contains(&face.get(Feature::Headwear)) {
+                face.write(Feature::Headwear, 0);
+            }
+        }
+        face
+    }
+
+    /// Whether it uses any [`Extra`]. Faces without them are drawn as before.
+    pub fn has_extras(&self) -> bool {
+        self.extras.is_some()
+    }
+
+    /// Set an option, clamped to its last valid value. A classic face also
+    /// gets neutral traits; others keep everything else.
+    #[must_use]
+    pub fn with_extra(self, item: Extra, value: u8) -> Self {
+        let mut face = match self.variation {
+            Some(_) => self,
+            None => self.varied(Variation::NEUTRAL),
+        };
+        let mut extras = face.extras.unwrap_or(Extras::NEUTRAL);
+        extras.set(item, value);
+        face.extras = Some(extras);
+        face.canonical()
+    }
+
+    /// Haircut among all of them: those of [`Feature::Hair`], and then those
+    /// of [`Extra::Cut`]. `None` for shaved heads.
+    pub fn haircut(&self) -> Option<usize> {
+        let first = Feature::Hair.assets().len();
+        (self.get(Feature::HairVisible) == 1).then(|| match self.extra(Extra::Cut) {
+            0 => self.get(Feature::Hair) as usize,
+            cut => first + usize::from(cut) - 1,
+        })
+    }
+
+    /// Asset name of the haircut, such as `hair/locs-01`; `None` for shaved heads.
+    pub fn haircut_name(&self) -> Option<&'static str> {
+        let catalog = Feature::Hair.assets().iter();
+        let all = catalog.chain(&Extra::Cut.names()[1..]);
+        self.haircut().and_then(|cut| all.copied().nth(cut))
+    }
+
+    /// Whether an option does something on this player: a tattoo does not
+    /// before 18, nor a haircut on a shaved head.
+    pub fn is_extra_active(&self, item: Extra) -> bool {
+        self.with_extra(item, 1).extra(item) == 1
+    }
+
+    /// Beard among all of them: those of [`Feature::Beard`], and then those of
+    /// [`Extra::BeardCut`].
+    pub fn beard_cut(&self) -> usize {
+        let first = Feature::Beard.assets().len();
+        match self.extra(Extra::BeardCut) {
+            0 => self.get(Feature::Beard) as usize,
+            cut => first + usize::from(cut) - 1,
         }
     }
 
@@ -257,7 +355,7 @@ impl Profile {
         match feature {
             Feature::Hair => hair,
             // A bald player's beard still needs a color.
-            Feature::HairColor => hair || self.get(Feature::Beard) != 0,
+            Feature::HairColor => hair || self.beard_cut() != 0,
             _ => true,
         }
     }
@@ -266,6 +364,14 @@ impl Profile {
     #[must_use]
     pub fn with(mut self, feature: Feature, value: u32) -> Self {
         self.write(feature, value);
+        // A cut from the catalog replaces a later one.
+        if let Some(extras) = &mut self.extras {
+            match feature {
+                Feature::Hair => extras.set(Extra::Cut, 0),
+                Feature::Beard => extras.set(Extra::BeardCut, 0),
+                _ => {}
+            }
+        }
         self.canonical()
     }
 
@@ -297,6 +403,9 @@ impl Profile {
                     self.write(feature, value);
                 }
             }
+        }
+        if self.extras.is_some() {
+            self.dress_up(self.extras);
         }
         self.canonical()
     }
@@ -330,6 +439,31 @@ impl Profile {
         }
         if self.age < 18 {
             self.write(Feature::Beard, self.get(Feature::Beard).min(2));
+        }
+        if let Some(mut extras) = self.extras {
+            let shaved = self.get(Feature::HairVisible) == 0;
+            let off = |item: Extra, extras: &Extras| match item {
+                // Shaved heads have no cut; nobody has tattoos before 18.
+                Extra::Cut | Extra::Highlights | Extra::Baldness | Extra::Sideburns => shaved,
+                Extra::HighlightColor => matches!(extras.get(Extra::Highlights), 0 | 4),
+                Extra::TattooRight | Extra::TattooLeft | Extra::TattooLeg | Extra::TattooNeck => {
+                    self.age < 18
+                }
+                Extra::TattooInk => Extra::TATTOOS.iter().all(|&item| extras.get(item) == 0),
+                Extra::BeardCut => self.age < 18,
+                Extra::ScarPlace => self.get(Feature::Scar) == 0,
+                Extra::CrestParts | Extra::CrestSymbol => extras.get(Extra::Crest) == 0,
+                _ => false,
+            };
+            for &item in Extra::ALL {
+                if off(item, &extras) {
+                    extras.set(item, 0);
+                }
+            }
+            if extras.get(Extra::Cut) != 0 {
+                self.write(Feature::Hair, 0);
+            }
+            self.extras = (extras != Extras::NEUTRAL).then_some(extras);
         }
         for feature in [Feature::Hair, Feature::HairColor] {
             if !self.is_active(feature) {

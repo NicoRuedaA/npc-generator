@@ -23,6 +23,8 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec3 uHairCenter; // head centre (world): the volume normal is radial from it
   vec2 uTake; // rounding of the coverage (-1: one take), shift of the noise
   float uStrandReal; // 1: soft light through fine strands, as in photographs
+  float uSurroundings; // share of the light around that reaches the hair: the reflector for dark skin does not
   float uStrandDither; // 1: overlapping thin strands add up to a solid edge
+  vec4 uHairDye; // color (linear), and where: 1 tips, 2 locks, 3 fading down, 4 grey temples; 5 more for tied hair
   vec2 uStrandOpacity; // body opacity floor of terminal strands, of wisps (fine and stray hairs)
 };

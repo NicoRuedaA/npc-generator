@@ -1,9 +1,10 @@
-//! Text codes: `SF6`, `SF5` for faces with a chosen body, `SF4` with an average
-//! build, `SF3` with fewer head shapes, `SF2` for classic faces, and the older `SF1` (read only).
+//! Text codes: `SF7` for faces with any [`crate::Extra`], `SF6` for those without,
+//! `SF5` for faces with a chosen body, `SF4` with an average build, `SF3` with fewer head shapes, `SF2` for classic faces, and the older `SF1` (read only).
 
 use std::fmt;
 use std::str::FromStr;
 
+use crate::extras::Extras;
 use crate::feature::Feature;
 use crate::physique::Physique;
 use crate::profile::{
@@ -17,7 +18,7 @@ pub const STYLE: &str = "sports/default-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeError {
-    /// Not one of the codes SF1 to SF6.
+    /// Not one of the codes SF1 to SF7.
     Unrecognized,
     /// The checksum does not match: mistyped or truncated.
     Damaged,
@@ -47,7 +48,9 @@ impl fmt::Display for Profile {
             Presentation::Neutral => "n",
         };
         // Classic faces keep the code of the original project.
-        let version = self.variation.map_or(2, |_| self.edition.version());
+        let made = self.variation.map_or(2, |_| self.edition.version());
+        // Extras come after the version that they were added to.
+        let version = if self.extras.is_some() { 7 } else { made };
         let mut payload = format!(
             "SF{version}~{STYLE}~{}~{}~{}~{}~{presentation}~{:06x}~{:06x}",
             base36(self.identity),
@@ -59,6 +62,9 @@ impl fmt::Display for Profile {
         );
         if let Some(variation) = &self.variation {
             payload = format!("{payload}~{}", variation.encode());
+        }
+        if let Some(extras) = &self.extras {
+            payload = format!("{payload}~{made}{}", extras.encode());
         }
         if let Some(physique) = &self.physique {
             // The code of the face, whose version goes in front of the body.
@@ -76,6 +82,8 @@ impl FromStr for Profile {
         let code = code.trim();
         if code.starts_with("SF5~") {
             parse_with_body(code)
+        } else if code.starts_with("SF7~") {
+            parse_with_extras(code)
         } else if code.starts_with("SF3~") {
             parse_varied(code, Edition::First)
         } else if code.starts_with("SF4~") {
@@ -105,12 +113,31 @@ fn parse_with_body(code: &str) -> Result<Profile, CodeError> {
     verify_checksum(code, '~')?;
     let version = body
         .get(..1)
-        .filter(|version| ["2", "3", "4", "6"].contains(version));
+        .filter(|version| ["2", "3", "4", "6", "7"].contains(version));
     let version = version.ok_or(CodeError::InvalidField("body"))?;
     let physique = Physique::decode(&body[1..]).ok_or(CodeError::InvalidField("body"))?;
     let face = format!("SF{version}{}", &face[3..]);
     let face: Profile = format!("{face}~{}", checksum(&face)).parse()?;
     Ok(face.with_physique(physique))
+}
+
+/// The code of a face with its extras as last field.
+fn parse_with_extras(code: &str) -> Result<Profile, CodeError> {
+    const WRONG: CodeError = CodeError::InvalidField("extras");
+    let split = code
+        .rsplit_once('~')
+        .and_then(|(payload, _)| payload.rsplit_once('~'));
+    let (face, extras) = split.ok_or(CodeError::Unrecognized)?;
+    verify_checksum(code, '~')?;
+    let made = extras
+        .get(..1)
+        .filter(|made| ["3", "4", "6"].contains(made));
+    let made = made.ok_or(WRONG)?;
+    let extras = Extras::decode(&extras[1..]).ok_or(WRONG)?;
+    let face = format!("SF{made}{}", &face[3..]);
+    let mut face: Profile = format!("{face}~{}", checksum(&face)).parse()?;
+    face.extras = Some(extras);
+    Ok(face.canonical())
 }
 
 /// An `SF2` code with the continuous traits as last field.
@@ -164,6 +191,7 @@ fn parse_fields(
         variation,
         edition,
         physique: None,
+        extras: None,
     }
     .canonical())
 }
@@ -217,6 +245,7 @@ fn parse_v1(code: &str) -> Result<Profile, CodeError> {
         variation: None,
         edition: Edition::First,
         physique: None,
+        extras: None,
     }
     .canonical())
 }

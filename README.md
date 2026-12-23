@@ -11,16 +11,18 @@ Up close, with skin detail from a scanned head:
 ## The program
 
 ```sh
-cargo run -p face-app                       # editor and gallery
+cargo run -p face-app                       # editor, gallery and teams
 cargo run -p face-app -- batch --count 1000 --size 256 --output portraits
 cargo run -p face-app -- batch --codes codes.txt
+cargo run -p face-app -- batch --team 25 --colors 1d4ed8,facc15 --body yes
+cargo run -p face-app -- batch --presentation feminine --age 18-35 --skin 5-8 --hair box-braids-01
 cargo run -p face-app -- batch --lighting stadium --turn 0 --lens 1.5
 cargo run -p face-app -- batch --expression smile --gaze left
 cargo run -p face-app -- batch --body yes --size 1024      # head to toe
 cargo run -p face-app -- batch --body yes --clothes street --pose walking
 ```
 
-The editor changes every trait, and the gallery offers new faces to start from:
+`cargo run -p face-app -- --help` lists all the options. The editor changes every trait, and the gallery offers new faces to start from:
 
 ![Editor with a face and its traits](docs/editor.jpg)
 
@@ -32,17 +34,17 @@ The same heads also come on a whole body, always dressed. Seven random players, 
 
 ![Seven random players: face and whole body](docs/players.jpg)
 
-The colors of the kit are those of the face code:
+The colors of the kit are those of the face code, and so are its design, number and crest:
 
 ![Twelve players in their kit](docs/bodies.jpg)
 
-`--clothes street` dresses them in T-shirt or sweatshirt, trousers or shorts, and court or running shoes, chosen by the seed:
+`--clothes street` dresses them in one of six tops (T-shirt, sweatshirt, hoodie, shirt, polo or track jacket) in 20 colors, plain, striped or checked; one of seven bottoms (jeans, slim jeans, chinos, joggers, shorts, skirt or dress), and one of four pairs of shoes. The seed chooses, and the code can too:
 
 ![The same players in street clothes](docs/bodies-street.jpg)
 
-There are seven poses (`Pose::ALL`): standing, ready, waving, celebrating, talking, walking and running. Whoever just stands does so in one of five ways, chosen by the seed: arms hanging, one or both hands on the hips, hands behind the back or clasped in front. The other six poses:
+There are ten poses (`Pose::ALL`): standing, ready, waving, celebrating, talking, walking, running, sprinting, jumping and guarding, for goalkeepers. New players walk and run each in their own way: one of three moments of the step, with their own stride, arms and lean. Whoever just stands does so in one of five ways, chosen by the seed: arms hanging, one or both hands on the hips, hands behind the back or clasped in front. The other nine poses:
 
-![Six poses](docs/poses.jpg)
+![Nine poses](docs/poses.jpg)
 
 "Whole body" in the editor shows the body, with its clothes, pose and measures:
 
@@ -54,7 +56,7 @@ There are seven poses (`Pose::ALL`): standing, ready, waving, celebrating, talki
 - **Chosen body.** Changing a measure gives an `SF5` code: the code of the face plus the six measures. The face stays the same, and "Usual body" goes back to the shorter code.
 - **Cloth** falls on every body anew, by position based dynamics [3, 4, 5], and always the same way for the same player.
 
-Limits: ANSUR II measured US Army personnel, so it does not represent other populations or players of 16. There are no skirts or dresses. Except when standing, the fingers have one shape per pose.
+Limits: ANSUR II measured US Army personnel, so it does not represent other populations or players of 16. Skirts and dresses reach the knee and have opaque shorts under them. Except when standing, the fingers have one shape per pose.
 
 1. NCD Risk Factor Collaboration, "Height and body-mass index trajectories of school-aged children and adolescents from 1985 to 2019", *The Lancet* 396 (2020), 1511-1524.
 2. C. C. Gordon et al., *2012 Anthropometric Survey of U.S. Army Personnel: Methods and Summary Statistics*, NATICK/TR-15/007 (2014).
@@ -63,19 +65,45 @@ Limits: ANSUR II measured US Army personnel, so it does not represent other popu
 5. T.-Y. Kim et al., "Long Range Attachments", SCA 2012.
 6. C. Petri et al., *Sports* 12(3):69 (2024), [table 1](https://pmc.ncbi.nlm.nih.gov/articles/PMC10975034): 184 men and 173 women.
 
+## Kits and teams
+
+A shirt has one of twelve designs (`Extra::Design`), short sleeves, long sleeves or an undershirt, a number from 1 to 99 and a crest. Here from the front and from behind:
+
+![The twelve designs, front and back](docs/kits.jpg)
+
+- **Crests** combine 8 outlines, 6 partitions and 16 symbols. They, the figures and the tattoos are drawn by `tools/build_marks.py`; none is a real badge or a copy of one, but nobody has searched the registers of trademarks.
+- **Numbers** are as high as UEFA asks for [7]: about 30 cm on the back for men and 27 cm for women, 13 cm on the chest and 10 cm on the shorts, measured in pictures of players from 140 to 210 cm tall. Between a number and what is behind it there are at least 30 units of lightness (L*), computed from the colors of the code; on mixed patterns the number stands on a patch.
+- **Goalkeepers** wear other colors than their team, with gloves, and one in five has long trousers. **Captains** wear an armband with a C.
+- With the kit, nobody wears earrings, sunglasses, or hats other than a goalkeeper's cap, as Law 4 asks [8].
+
+`Team::new` makes a whole squad, and so do `batch --team` and the page "Team" of the program: the same kit and crest, every number once, one captain, three goalkeepers in 25, at most two players with the same haircut, and no two with the same haircut, hair color and beard.
+
+![Sixteen players of one team](docs/team.jpg)
+
+![Page with a team of 25](docs/editor-team.jpg)
+
+7. UEFA, *Equipment Regulations* (2024), [article 10](https://documents.uefa.com/r/kAuxpRxKhaqJDwAnTtB4CQ/_xmVDZGRigAabXoSDMpTsw) (numbers), [article 14](https://documents.uefa.com/r/kAuxpRxKhaqJDwAnTtB4CQ/2dWICY3_T9o~YJ2WnRZ3VA) (crests) and [article 54](https://documents.uefa.com/r/kAuxpRxKhaqJDwAnTtB4CQ/vSisGTV0rni~xadRa23HGw) (contrast).
+8. IFAB, *Laws of the Game 2026/27*, [Law 4](https://www.thefa.com/-/media/files/thefaportal/governance-docs/laws-of-the-game/2026-27/law-4-the-players-equipment.ashx).
+
 ## Codes and traits
 
-New faces have an `SF6` code. On top of the catalog (head, nose, hairstyle, ...) it stores 26 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length, untidiness, waves and frizz of the hair, density of the brows and lashes, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
+New faces have an `SF7` code. On top of the catalog (head, nose, hairstyle, ...) it stores 26 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length, untidiness, waves and frizz of the hair, density of the brows and lashes, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
 
-`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face, which keeps its head shape. `SF4` and `SF6` faces use the 170 head shapes of the model instead of the first 32, and `SF6` ones have the build of an athlete; saved `SF3`, `SF4` and `SF5` codes still load and keep their head shape and measures, with the newer skin, eyes, hair, glasses, light and expressions. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names. Versions of this program before `SF6` cannot read those codes.
+`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face, which keeps its head shape. `SF4` and `SF6` faces use the 170 head shapes of the model instead of the first 32, and `SF6` ones have the build of an athlete; saved `SF3`, `SF4` and `SF5` codes still load and keep their head shape and measures, with the newer skin, eyes, hair, glasses, light and expressions. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names. An `SF7` code is an `SF6` one with up to 66 more characters for the options below (`Extra::ALL`, changed with `Profile::with_extra`); with all of them at zero, it stays an older code with the same picture. Versions of this program before `SF7` cannot read those codes.
 
-There are 16 hairstyles, here on the same face. Each player wears them with a different length, volume and hairline:
+There are 32 hairstyles, here on the same face. Each player wears them with a different length, volume and hairline:
 
-![The 16 hairstyles](docs/hairstyles.jpg)
+![The 32 hairstyles](docs/hairstyles.jpg)
+
+New players can also have tattoos on arms, calf and neck, vitiligo, scars in five places, baldness in degrees of the Norwood scale, dyed or streaked hair, sideburns, four more beards and a beard of its own color, earrings, a headband, and sunglasses:
+
+![Marks and accessories up close, and tattoos on the arms](docs/marks.jpg)
+
+Tattoos (34 % of the players, never under 18), vitiligo (0.67 %) and baldness follow published counts; the other shares are choices of this generator. `docs/plan-variedad.md`, in Spanish, lists them all with their sources.
 
 Masculine, feminine and neutral new faces also differ in shape: jaw, chin, brows, nose, lips, neck and shoulders.
 
-Glasses come in five models, and new faces sometimes wear a cap, a knitted hat, a bucket hat or a trilby, with their hair pressed under it. The seed chooses the model of the glasses and the colors; faces with saved codes stay without a hat:
+Glasses come in five models, and players sometimes wear a cap, a knitted hat, a bucket hat or a trilby, with their hair pressed under it. The seed chooses the model of the glasses and the colors; faces with saved codes stay without a hat:
 
 ![Five pairs of glasses and five ways to wear a hat](docs/accessories.jpg)
 
@@ -135,7 +163,7 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 
 Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that project in `/mnt/dev/face-generator`; another path can be given as an argument.
 
-- `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_skin_ages.py` does it with the color of the skin at each age, `tools/build_irises.py` with the irises, `tools/build_places.py` with the photographs of places, `tools/build_brows.py` with the eyebrows, `tools/build_accessories.py` (in Blender) with the glasses and hats, and `tools/build_identities.py` with the head shapes of `SF4`.
+- `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_skin_ages.py` does it with the color of the skin at each age, `tools/build_irises.py` with the irises, `tools/build_marks.py` with the numbers, crests and tattoos, `tools/build_places.py` with the photographs of places, `tools/build_brows.py` with the eyebrows, `tools/build_accessories.py` (in Blender) with the glasses and hats, and `tools/build_identities.py` with the head shapes of `SF4`.
 - `tools/build_fabrics.py` builds the cloth from its photographs, `tools/build_wrinkles.py` draws the folds of the expressions, and `tools/build_thickness.py` measures how thick the head is at each point.
 - `tools/build_body.py` builds the body from Google's GNM Body v4.0, whose head has the same mesh as the generated ones. `tools/fit_body.py` finds the builds and poses that it uses (`tools/body-fits.json`) in ten reference bodies, which are not part of the repository; `tools/body-poses.json` lists the poses.
 - `tools/compare_realism.sh <face-app> <folder> [earlier folder]` takes the pictures of a fixed group of faces (`reference/realism-codes.txt`) up close, small, in every place, with every expression, and as whole players in both clothes and all poses, next to earlier ones, and prints the time and the size of the data. It needs ImageMagick.
@@ -148,11 +176,11 @@ Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that proje
 - Color of the skin at each age: MakeHuman system assets, CC0; see `crates/face-render/data/LICENSE-AGES.txt`.
 - Eyebrows modelled hair by hair: Mindfront for MakeHuman, CC0; see `crates/face-core/data/LICENSE-BROWS.txt`.
 - Glasses and hats: models by Elvaerwyn, punkduck and Mindfront for MakeHuman, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified, and others that are CC0. Keep this credit too; details in `crates/face-core/data/LICENSE-ACCESSORIES.txt`.
-- Patterns of the irises: photographs by Thomas Tolkien, Iskra22, Lizapopova143 and Cristian Ibarra Santillan, [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified. Keep this credit too; details in `crates/face-render/data/LICENSE-IRISES.txt`.
+- Patterns of the irises: photographs by Thomas Tolkien, Iskra22, Lizapopova143, Cristian Ibarra Santillan and Matt Ming, [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified. Keep this credit too; details in `crates/face-render/data/LICENSE-IRISES.txt`.
 - Finest pores and lines of the lips: estimated from pictures made with an image generator (Google Gemini); see `crates/face-render/data/LICENSE-MICRO.txt`.
 - Photographs of places: [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/places/LICENSE.txt`.
 - Cloth and leather: photographs from [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/LICENSE-FABRICS.txt`.
-- Folds of the expressions and shoes: own work. Thickness of the head: derived from Google GNM Head, Apache-2.0.
+- Folds of the expressions, shoes, street clothes, numbers, crests and tattoos: own work. Thickness of the head: derived from Google GNM Head, Apache-2.0.
 
 ## License
 

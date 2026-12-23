@@ -19,7 +19,72 @@ pub(super) enum Comb {
     LongSide,
     Quiff,
     Braid,
+    /// Towards the ties.
     Bun,
+    /// The upper half towards the tie, the rest down.
+    HalfUp,
+    /// Up, and towards the middle.
+    Crest,
+}
+
+/// Outline of hair that does not follow the head.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Shape {
+    Round,
+    /// Height (m) over the crown of a flat top with upright sides.
+    Flat(f64),
+    /// Half-width and height (m) of a strip along the middle.
+    Strip(f64, f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cord {
+    Loc,
+    /// Two strands around each other.
+    Twist,
+    /// Three-strand plait.
+    Plait,
+}
+
+/// Closed locks, each from a parting of its own.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Cords {
+    pub cord: Cord,
+    /// Distance (m) between their roots.
+    pub spacing: f64,
+    /// As in [`Groom::length`].
+    pub length: [f64; 5],
+    /// Height (m) where long ones end.
+    pub hem: Option<f64>,
+    pub half_width_mm: f64,
+    pub period_mm: f64,
+    /// Hairs in each strand of a cord, and their half-width.
+    pub fibers: usize,
+    pub fiber_mm: f64,
+    /// Width at the end, compared with the start.
+    pub end: f64,
+}
+
+/// Hair that hangs from a tie.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Tail {
+    /// Loose strands, or hairs in each strand of a plait.
+    pub strands: usize,
+    pub length_mm: f64,
+    pub half_width_mm: f64,
+    pub plaited: bool,
+    /// How much it goes up before it falls, and how soon it falls.
+    pub rises: f64,
+    pub falls: f64,
+}
+
+/// Where hair is tied together on the average head: to the side, over the
+/// ears and behind them (m).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tie {
+    pub place: [f64; 3],
+    /// Radius of the core (m).
+    pub radius: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +165,13 @@ pub(super) struct Groom {
     pub hem: Option<f64>,
     pub braids: Option<Braids>,
     pub bun: Option<BunWrap>,
+    pub shape: Shape,
+    pub cords: Option<Cords>,
+    pub tail: Option<Tail>,
+    /// A tie, or one on each side.
+    pub tie: Option<Tie>,
+    /// Hair cut by a straight line over the eyes.
+    pub blunt: bool,
 }
 
 impl Groom {
@@ -113,10 +185,10 @@ impl Groom {
             ..
         } = *style;
         // Braids and buns keep their build.
-        if groom.braids.is_none() && groom.bun.is_none() {
+        if groom.is_loose() {
             let [.., back, nape] = groom.length;
             groom.length = groom.length.map(|length| length * length_scale);
-            if varied && groom.curl.is_some() {
+            if varied && groom.curl.is_some() && groom.gravity < 0.3 {
                 // Curls stand off the neck: longer ones would stick out there.
                 groom.length[3] = back * length_scale.min(1.0) * 0.8;
                 groom.length[4] = nape * length_scale.min(1.0) * 0.5;
@@ -134,7 +206,7 @@ impl Groom {
             };
             groom.baby += 0.32;
             let longest = groom.length.iter().copied().fold(0.0, f64::max);
-            if groom.braids.is_none() && groom.bun.is_none() && longest > 12.0 {
+            if groom.is_loose() && longest > 12.0 {
                 // Real hair falls in uneven locks, not in one smooth shell.
                 groom.jitter += 0.12;
                 groom.bumps += 0.16;
@@ -142,7 +214,9 @@ impl Groom {
                 groom.clump = (groom.clump * 1.35).min(0.7);
                 groom.frizz *= 1.2;
             }
-            if matches!(groom.comb, Comb::Bun | Comb::Quiff) {
+            if matches!(groom.comb, Comb::Bun | Comb::Quiff) && groom.tail.is_some() {
+                groom.count = groom.count * 8 / 5;
+            } else if matches!(groom.comb, Comb::Bun | Comb::Quiff) {
                 // Hair combed back leaves the hairline in full view.
                 groom.count = groom.count * 8 / 5;
                 groom.length[3] *= 0.75;
@@ -171,7 +245,7 @@ impl Groom {
                 }
             }
         }
-        if style.frizz > 0.0 && groom.braids.is_none() && groom.bun.is_none() {
+        if style.frizz > 0.0 && groom.is_loose() {
             groom.frizz *= 1.0 + 3.0 * style.frizz;
             groom.flyaway += 0.05 * style.frizz;
             groom.clump *= 1.0 - 0.6 * style.frizz;
@@ -188,6 +262,12 @@ impl Groom {
             groom.lift = groom.lift.map(|angle| angle + 12.0 * mess);
         }
         groom
+    }
+
+    /// Without braids, cords or ties that hold it.
+    fn is_loose(&self) -> bool {
+        let tied = self.tie.is_some() && self.comb != Comb::HalfUp;
+        self.braids.is_none() && self.cords.is_none() && !tied
     }
 }
 
@@ -220,10 +300,22 @@ const BASE: Groom = Groom {
     hem: None,
     braids: None,
     bun: None,
+    shape: Shape::Round,
+    cords: None,
+    tail: None,
+    tie: None,
+    blunt: false,
 };
 
-/// One groom per value of [`crate::Feature::Hair`].
-pub(super) static GROOMS: [Groom; 16] = [
+/// The tie of a bun.
+const BUN: Tie = Tie {
+    place: [0.0, 0.072, -0.062],
+    radius: crate::outfit::BUN_RADIUS,
+};
+
+/// One groom per value of [`crate::Feature::Hair`], and then one per value of
+/// [`crate::Extra::Cut`].
+pub(super) static GROOMS: [Groom; 32] = [
     // Buzz cut
     Groom {
         count: 12600,
@@ -451,6 +543,7 @@ pub(super) static GROOMS: [Groom; 16] = [
             strands: 1200,
             turns: 2.2,
         }),
+        tie: Some(BUN),
         ..BASE
     },
     // Afro
@@ -535,4 +628,368 @@ pub(super) static GROOMS: [Groom; 16] = [
         hang: 1.15,
         ..BASE
     },
+    // Undercut
+    Groom {
+        count: 9900,
+        segments: 9,
+        length: [96.0, 108.0, 3.6, 3.4, 3.0],
+        jitter: 0.14,
+        lift: [34.0, 16.0],
+        comb: Comb::Quiff,
+        follow: 0.5,
+        clump: 0.42,
+        frizz: 0.8,
+        width: 0.054,
+        fade_floor: 0.7,
+        ..BASE
+    },
+    // Blunt fringe
+    Groom {
+        count: 8200,
+        segments: 13,
+        length: [215.0, 170.0, 165.0, 165.0, 120.0],
+        jitter: 0.06,
+        lift: [14.0, 8.0],
+        follow: 0.5,
+        gravity: 0.65,
+        clump: 0.16,
+        frizz: 0.8,
+        width: 0.07,
+        volume_scale: 0.5,
+        hang: 1.15,
+        blunt: true,
+        ..BASE
+    },
+    // Curtains
+    Groom {
+        count: 8600,
+        segments: 10,
+        length: [118.0, 112.0, 62.0, 44.0, 22.0],
+        jitter: 0.16,
+        lift: [40.0, 12.0],
+        comb: Comb::CenterPart,
+        follow: 0.4,
+        gravity: 0.5,
+        clump: 0.34,
+        frizz: 1.3,
+        width: 0.064,
+        part: Parting::Center,
+        volume_scale: 0.7,
+        hang: 1.0,
+        ..BASE
+    },
+    // Curls with faded sides
+    Groom {
+        count: 7600,
+        segments: 15,
+        length: [52.0, 46.0, 9.0, 8.0, 4.0],
+        jitter: 0.24,
+        lift: [66.0, 30.0],
+        comb: Comb::Outward,
+        follow: 0.3,
+        clump: 0.6,
+        clump_power: 1.0,
+        frizz: 1.4,
+        flyaway: 0.02,
+        width: 0.056,
+        curl: Some([2.6, 7.5]),
+        layer: [0.2, 1.0],
+        fade_floor: 0.06,
+        scalp_tint: 0.86,
+        bumps: 0.28,
+        tangent: false,
+        hang: 0.6,
+        ..BASE
+    },
+    // Long curls
+    Groom {
+        count: 6200,
+        segments: 26,
+        length: [215.0, 195.0, 200.0, 205.0, 150.0],
+        jitter: 0.2,
+        lift: [44.0, 28.0],
+        comb: Comb::Long,
+        follow: 0.32,
+        gravity: 0.6,
+        clump: 0.62,
+        clump_power: 0.9,
+        frizz: 2.0,
+        flyaway: 0.025,
+        width: 0.064,
+        curl: Some([5.0, 23.0]),
+        part: Parting::Natural,
+        layer: [0.2, 1.0],
+        bumps: 0.22,
+        volume_scale: 0.8,
+        hang: 1.25,
+        ..BASE
+    },
+    // Cornrows to the nape
+    Groom {
+        count: 4700,
+        segments: 4,
+        length: [20.0, 18.0, 18.0, 18.0, 14.0],
+        jitter: 0.25,
+        lift: [8.0, 6.0],
+        comb: Comb::Braid,
+        follow: 0.8,
+        clump: 0.2,
+        frizz: 0.25,
+        flyaway: 0.006,
+        width: 0.05,
+        scalp_tint: 0.5,
+        baby: 0.25,
+        braids: Some(Braids {
+            rows: 14,
+            spread: 2.17,
+            start: 0.97,
+            period_mm: 9.0,
+            half_width_mm: 4.0,
+            fibers: 18,
+            tail_mm: 11.0,
+            band_mm: 4.2,
+            loose: true,
+        }),
+        ..BASE
+    },
+    // High top with a fade
+    Groom {
+        count: 12600,
+        segments: 17,
+        length: [92.0, 84.0, 7.0, 6.0, 3.0],
+        jitter: 0.08,
+        lift: [84.0, 50.0],
+        comb: Comb::Round,
+        follow: 0.35,
+        clump: 0.35,
+        clump_power: 1.0,
+        frizz: 1.5,
+        flyaway: 0.0,
+        width: 0.058,
+        baby: 0.1,
+        curl: Some([1.3, 4.0]),
+        layer: [0.1, 1.0],
+        fade_floor: 0.12,
+        bumps: 0.02,
+        scalp_tint: 0.86,
+        tangent: false,
+        hang: 0.8,
+        shape: Shape::Flat(0.011),
+        ..BASE
+    },
+    // Mohawk
+    Groom {
+        count: 11000,
+        segments: 7,
+        length: [62.0, 58.0, 2.6, 58.0, 34.0],
+        jitter: 0.14,
+        lift: [78.0, 40.0],
+        comb: Comb::Crest,
+        follow: 0.3,
+        clump: 0.5,
+        clump_power: 1.0,
+        frizz: 1.0,
+        width: 0.056,
+        layer: [0.35, 1.0],
+        fade_floor: 0.6,
+        scalp_tint: 0.7,
+        tangent: false,
+        hang: 0.5,
+        shape: Shape::Strip(0.024, 0.044),
+        ..BASE
+    },
+    // Short locs
+    Groom {
+        cords: Some(Cords {
+            cord: Cord::Loc,
+            spacing: 0.0125,
+            length: [74.0, 60.0, 56.0, 58.0, 36.0],
+            hem: None,
+            half_width_mm: 3.7,
+            period_mm: 24.0,
+            fibers: 46,
+            fiber_mm: 0.16,
+            end: 0.8,
+        }),
+        lift: [58.0, 30.0],
+        gravity: 0.35,
+        follow: 0.3,
+        layer: [0.35, 1.0],
+        ..PARTED
+    },
+    // Long locs
+    Groom {
+        comb: Comb::Long,
+        part: Parting::Natural,
+        cords: Some(Cords {
+            cord: Cord::Loc,
+            spacing: 0.0122,
+            length: [420.0, 420.0, 330.0, 330.0, 200.0],
+            hem: Some(0.140),
+            half_width_mm: 3.8,
+            period_mm: 30.0,
+            fibers: 46,
+            fiber_mm: 0.17,
+            end: 0.75,
+        }),
+        lift: [26.0, 12.0],
+        gravity: 0.75,
+        layer: [0.25, 1.0],
+        ..PARTED
+    },
+    // Two-strand twists
+    Groom {
+        cords: Some(Cords {
+            cord: Cord::Twist,
+            spacing: 0.0120,
+            length: [92.0, 74.0, 66.0, 66.0, 40.0],
+            hem: None,
+            half_width_mm: 3.5,
+            period_mm: 11.0,
+            fibers: 20,
+            fiber_mm: 0.17,
+            end: 0.7,
+        }),
+        lift: [50.0, 26.0],
+        gravity: 0.45,
+        follow: 0.3,
+        layer: [0.35, 1.0],
+        ..PARTED
+    },
+    // Box braids
+    Groom {
+        comb: Comb::Long,
+        part: Parting::Natural,
+        cords: Some(Cords {
+            cord: Cord::Plait,
+            spacing: 0.0125,
+            length: [460.0, 460.0, 360.0, 360.0, 230.0],
+            hem: Some(0.115),
+            half_width_mm: 3.5,
+            period_mm: 12.0,
+            fibers: 8,
+            fiber_mm: 0.26,
+            end: 0.7,
+        }),
+        lift: [22.0, 10.0],
+        gravity: 0.8,
+        layer: [0.25, 1.0],
+        ..PARTED
+    },
+    // High ponytail
+    Groom {
+        length: [130.0, 165.0, 160.0, 190.0, 200.0],
+        tail: Some(Tail {
+            strands: 6000,
+            length_mm: 290.0,
+            half_width_mm: 28.0,
+            plaited: false,
+            rises: 0.5,
+            falls: 0.24,
+        }),
+        tie: Some(Tie {
+            place: [0.0, 0.088, -0.058],
+            radius: 0.0115,
+        }),
+        ..TIED
+    },
+    // Low ponytail
+    Groom {
+        length: [250.0, 280.0, 200.0, 150.0, 110.0],
+        segments: 13,
+        tail: Some(Tail {
+            strands: 5400,
+            length_mm: 230.0,
+            half_width_mm: 25.0,
+            plaited: false,
+            rises: -0.3,
+            falls: 0.3,
+        }),
+        tie: Some(Tie {
+            place: [0.0, -0.012, -0.085],
+            radius: 0.0115,
+        }),
+        ..TIED
+    },
+    // Half up
+    Groom {
+        count: 7400,
+        segments: 13,
+        length: [205.0, 210.0, 200.0, 210.0, 175.0],
+        jitter: 0.12,
+        lift: [14.0, 6.0],
+        comb: Comb::HalfUp,
+        follow: 0.5,
+        gravity: 0.75,
+        clump: 0.26,
+        frizz: 1.8,
+        width: 0.07,
+        volume_scale: 0.45,
+        hang: 1.15,
+        tail: Some(Tail {
+            strands: 2600,
+            length_mm: 175.0,
+            half_width_mm: 18.0,
+            plaited: false,
+            rises: 0.1,
+            falls: 0.3,
+        }),
+        tie: Some(Tie {
+            place: [0.0, 0.062, -0.075],
+            radius: 0.0095,
+        }),
+        ..BASE
+    },
+    // Two braids
+    Groom {
+        length: [220.0, 235.0, 150.0, 130.0, 110.0],
+        segments: 12,
+        part: Parting::Center,
+        tail: Some(Tail {
+            strands: 90,
+            length_mm: 250.0,
+            half_width_mm: 16.0,
+            plaited: true,
+            rises: -0.6,
+            falls: 0.5,
+        }),
+        tie: Some(Tie {
+            place: [0.052, -0.022, -0.052],
+            radius: 0.0100,
+        }),
+        ..TIED
+    },
 ];
+
+/// Scalp between closed locks: only the roots.
+const PARTED: Groom = Groom {
+    count: 5200,
+    segments: 2,
+    length: [2.2, 2.0, 2.0, 2.0, 1.8],
+    jitter: 0.3,
+    clump: 0.0,
+    frizz: 0.05,
+    flyaway: 0.0,
+    width: 0.036,
+    scalp_tint: 0.42,
+    baby: 0.2,
+    hang: 1.0,
+    volume_scale: 1.0,
+    ..BASE
+};
+
+/// Hair pulled tight to one or two ties.
+const TIED: Groom = Groom {
+    count: 6600,
+    segments: 11,
+    jitter: 0.05,
+    lift: [10.0, 6.0],
+    comb: Comb::Bun,
+    follow: 0.75,
+    frizz: 0.5,
+    flyaway: 0.01,
+    width: 0.052,
+    layer: [0.35, 1.0],
+    scalp_tint: 0.88,
+    ..BASE
+};

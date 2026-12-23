@@ -357,6 +357,23 @@ const UPWARDS: usize = 24;
 struct Globe(Vec<f64>);
 
 impl Globe {
+    /// How far the skin reaches.
+    fn of(skin: &[Vec3]) -> Self {
+        let mut head = Self(vec![0.0; AROUND * UPWARDS]);
+        for &p in skin {
+            let from = sub(p, HEAD_CENTER);
+            let radius = &mut head.0[Self::cell(from)];
+            *radius = radius.max(length(from));
+        }
+        head.spread(|values| {
+            if values[0] > 0.0 {
+                values[0]
+            } else {
+                values.into_iter().fold(0.0, f64::max)
+            }
+        })
+    }
+
     fn coordinates(direction: Vec3) -> (f64, f64) {
         let [x, y, z] = direction;
         let around = x.atan2(z) / std::f64::consts::TAU + 0.5;
@@ -405,6 +422,9 @@ impl Globe {
 
 /// Room for the hair between a hat and the head.
 pub(crate) struct Cover {
+    /// Half the width (m) of a band that leaves the hair on both sides free;
+    /// hats have none.
+    band: Option<f64>,
     head: Globe,
     /// Middle of the edge of the hat, and the direction out of it.
     middle: Vec3,
@@ -420,21 +440,58 @@ impl Cover {
         crate::math::dot(sub(point, self.middle), self.up)
     }
 
+    /// Way of a cord as it comes out under the edge; `None` if it stays inside.
+    pub fn lead_out(&self, path: &[Vec3]) -> Option<Vec<Vec3>> {
+        const INSIDE: f64 = 0.002;
+        if self.is_open() {
+            return Some(path.iter().map(|&point| self.press(point)).collect());
+        }
+        let first = match path.iter().rposition(|&point| self.above(point) > INSIDE) {
+            // It hangs from inside.
+            Some(last) if last + 3 > path.len() => return None,
+            Some(last) => last,
+            None => 0,
+        };
+        Some(
+            path[first..]
+                .iter()
+                .map(|&point| self.press(point))
+                .collect(),
+        )
+    }
+
+    /// Move a point of a tail down to the edge.
+    pub fn under(&self, point: Vec3) -> Vec3 {
+        if self.is_open() {
+            return point;
+        }
+        let over = self.above(point) + 0.006;
+        add(point, scale(self.up, -over.max(0.0)))
+    }
+
+    /// Whether hair goes on over it.
+    pub fn is_open(&self) -> bool {
+        self.band.is_some()
+    }
+
     /// Completely hidden.
     pub fn hides(&self, point: Vec3) -> bool {
-        self.above(point) > 0.012
+        self.band.is_none() && self.above(point) > 0.012
     }
 
     /// Press a point of the hair under the hat.
     pub fn press(&self, point: Vec3) -> Vec3 {
         let above = self.above(point);
-        if above < -0.05 {
+        if above < -0.05 || (self.band.is_some() && above > 0.05) {
             return point;
         }
         let from = sub(point, HEAD_CENTER);
         let radius = length(from);
         // Below the edge the hair comes out little by little.
-        let room = Self::PRESSED + (-above).max(0.0) * 0.7;
+        let room = match self.band {
+            Some(half) => 0.0012 + (above.abs() - half).max(0.0) * 1.1,
+            None => Self::PRESSED + (-above).max(0.0) * 0.7,
+        };
         let limit = self.head.at(from) + room;
         if radius <= limit {
             return point;
@@ -500,19 +557,7 @@ impl Hat {
             .collect();
 
         // Radius of the head, and of the inside of the hat, in all directions.
-        let mut head = Globe(vec![0.0; AROUND * UPWARDS]);
-        for &p in &skin {
-            let from = sub(p, HEAD_CENTER);
-            let radius = &mut head.0[Globe::cell(from)];
-            *radius = radius.max(length(from));
-        }
-        let head = head.spread(|values| {
-            if values[0] > 0.0 {
-                values[0]
-            } else {
-                values.into_iter().fold(0.0, f64::max)
-            }
-        });
+        let head = Globe::of(&skin);
         let mut push = Globe(vec![0.0; AROUND * UPWARDS]);
         for (&p, shape) in positions.iter().zip(&shape.positions) {
             // The brim is not on the head.
@@ -564,8 +609,198 @@ impl Hat {
             ribbon: style.ribbon,
             cloth: style.shape,
         };
-        (hat, Cover { head, middle, up })
+        let band = None;
+        (
+            hat,
+            Cover {
+                band,
+                head,
+                middle,
+                up,
+            },
+        )
     }
+}
+
+impl Hat {
+    /// Elastic band over the hairline and behind the ears, `width` (m) wide.
+    pub(crate) fn band(wearer: &Wearer, width: f64, color: Vec3, hairy: bool) -> (Self, Cover) {
+        const COUNT: usize = 144;
+        // Across the band: place (half widths) and height (m) over the hair.
+        const ROWS: [[f64; 2]; 9] = [
+            [-0.96, -0.0010],
+            [-1.0, 0.0002],
+            [-0.93, 0.0011],
+            [-0.5, 0.0014],
+            [0.0, 0.0015],
+            [0.5, 0.0014],
+            [0.93, 0.0011],
+            [1.0, 0.0002],
+            [0.96, -0.0010],
+        ];
+        let skin = wearer.skin_points();
+        let brow =
+            (wearer.landmarks[17..27].iter()).fold(f64::NEG_INFINITY, |top, p| top.max(p[1]));
+        let front_y = brow + 0.040 + width * 0.3;
+        let front_z = (skin.iter())
+            .filter(|p| p[0].abs() < 0.01 && (p[1] - front_y).abs() < 0.005)
+            .fold(0.0, |front: f64, p| front.max(p[2]));
+        let [right, left] = wearer.ear_tops;
+        let ear = lerp3(right, left, 0.5);
+        let ear_y = right[1].max(left[1]) + 0.007 + width * 0.5;
+        let slope = ((front_y - ear_y) / (front_z - ear[2])).clamp(0.0, 0.75);
+        let up = normalize_or([0.0, 1.0, -slope], [0.0, 1.0, 0.0]);
+        let ahead = [0.0, -up[2], up[1]];
+        // The point of the band's plane that is nearest to the middle of the head.
+        let origin = [0.0, front_y, front_z];
+        let away = crate::math::dot(sub(HEAD_CENTER, origin), up);
+        let middle = sub(HEAD_CENTER, scale(up, away));
+
+        let head = Globe::of(&skin);
+        let half = width / 2.0;
+        let mut mesh = Mesh::default();
+        for [across, lift] in ROWS {
+            let center = add(middle, scale(up, across * half));
+            let mut radii: Vec<f64> = (0..COUNT)
+                .map(|k| {
+                    let (sin, cos) = (k as f64 / COUNT as f64 * std::f64::consts::TAU).sin_cos();
+                    let way = add([sin, 0.0, 0.0], scale(ahead, cos));
+                    // Where this way leaves the head.
+                    (0..12).fold(0.09, |radius, _| {
+                        let from = sub(add(center, scale(way, radius)), HEAD_CENTER);
+                        radius + head.at(from) - length(from)
+                    })
+                })
+                .collect();
+            // It spans the hollows.
+            for _ in 0..3 {
+                let own = radii.clone();
+                for (k, radius) in radii.iter_mut().enumerate() {
+                    let sides = own[(k + 2) % COUNT] + own[(k + COUNT - 2) % COUNT];
+                    *radius = own[k].max(sides / 2.0) * 0.6 + sides / 2.0 * 0.4;
+                }
+            }
+            let over = lift + if hairy { 0.0016 } else { 0.0003 };
+            for (k, radius) in radii.into_iter().enumerate() {
+                let turn = k as f64 / COUNT as f64;
+                let (sin, cos) = (turn * std::f64::consts::TAU).sin_cos();
+                let way = add([sin, 0.0, 0.0], scale(ahead, cos));
+                let point = add(center, scale(way, radius + over));
+                mesh.push(point, way, [turn, across * half]);
+                mesh.surface.push([2.0, 0.0, 0.0, 0.0]);
+            }
+        }
+        let count = COUNT as u32;
+        for row in 0..ROWS.len() as u32 - 1 {
+            for k in 0..count {
+                let (a, b) = (row * count + k, row * count + (k + 1) % count);
+                mesh.indices
+                    .extend([a, b, a + count, b, b + count, a + count]);
+            }
+        }
+        let points: Vec<Vec3> = mesh.positions.iter().map(|&p| wide(p)).collect();
+        mesh.normals = crate::model::smooth_normals(&points, mesh.indices.as_chunks::<3>().0);
+        let hat = Self {
+            mesh,
+            color,
+            ribbon: 1.0,
+            cloth: 0,
+        };
+        let band = Some(half);
+        (
+            hat,
+            Cover {
+                band,
+                head,
+                middle,
+                up,
+            },
+        )
+    }
+}
+
+/// Studs or small rings, on the right ear, the left one or both. The first
+/// value of the surface says gold (4) or silver (5).
+pub(crate) fn earrings(wearer: &Wearer, kind: u8, random: u32) -> Mesh {
+    let metal = 4.0 + (random % 2) as f32;
+    let ring = kind > 3;
+    let sides = match (kind - 1) % 3 {
+        0 => [true, false],
+        1 => [false, true],
+        _ => [true; 2],
+    };
+    let mut mesh = Mesh::default();
+    for (side, _) in [-1.0, 1.0].into_iter().zip(sides).filter(|(_, on)| *on) {
+        let ear = || {
+            (wearer.points.iter().zip(wearer.is_ear))
+                .filter(|&(p, &is_ear)| is_ear && p[0] * side > 0.0)
+                .map(|(&p, _)| p)
+        };
+        let low = ear().fold(f64::INFINITY, |low, p| low.min(p[1]));
+        // The middle of the lobe, on its outside.
+        let near = |p: &Vec3| (low + 0.0025..low + 0.0075).contains(&p[1]);
+        let (sum, count) = (ear().filter(near)).fold(([0.0; 3], 0.0), |(sum, count), p| {
+            (add(sum, p), count + 1.0)
+        });
+        let lobe = scale(sum, 1.0 / f64::max(count, 1.0));
+        let out = (ear().filter(near)).fold(0.0, |out: f64, p| out.max(p[0] * side));
+        let hole = [out * side, lobe[1], lobe[2]];
+        let start = mesh.positions.len();
+        if ring {
+            const RADIUS: f64 = 0.0066;
+            const TUBE: f64 = 0.00085;
+            const AROUND: u32 = 40;
+            const SIDES: u32 = 10;
+            // Through the lobe, and down from it.
+            let across = normalize_or([side, 0.0, 0.35], [side, 0.0, 0.0]);
+            let middle = add(hole, [-side * 0.0012, -RADIUS + 0.0006, 0.0]);
+            for k in 0..AROUND {
+                let (sin, cos) =
+                    (f64::from(k) / f64::from(AROUND) * std::f64::consts::TAU).sin_cos();
+                let way = add(scale(across, cos), [0.0, sin, 0.0]);
+                let flat = [-across[2], 0.0, across[0]];
+                for j in 0..SIDES {
+                    let (rise, round) =
+                        (f64::from(j) / f64::from(SIDES) * std::f64::consts::TAU).sin_cos();
+                    let normal = add(scale(way, round), scale(flat, rise));
+                    let point = add(add(middle, scale(way, RADIUS)), scale(normal, TUBE));
+                    mesh.push(point, normal, [0.0; 2]);
+                }
+            }
+            let vertex = |k: u32, j: u32| start as u32 + (k % AROUND) * SIDES + j % SIDES;
+            for k in 0..AROUND {
+                for j in 0..SIDES {
+                    let [a, b] = [vertex(k, j), vertex(k, j + 1)];
+                    let [c, d] = [vertex(k + 1, j), vertex(k + 1, j + 1)];
+                    mesh.indices.extend([a, c, b, b, c, d]);
+                }
+            }
+        } else {
+            const RADIUS: f64 = 0.0022;
+            const AROUND: u32 = 16;
+            const DOWN: u32 = 9;
+            let middle = add(hole, [side * 0.0006, 0.0, 0.0]);
+            for j in 0..=DOWN {
+                let (ring, up) = (f64::from(j) / f64::from(DOWN) * std::f64::consts::PI).sin_cos();
+                for k in 0..AROUND {
+                    let (sin, cos) =
+                        (f64::from(k) / f64::from(AROUND) * std::f64::consts::TAU).sin_cos();
+                    let normal = [ring * sin, up, ring * cos];
+                    mesh.push(add(middle, scale(normal, RADIUS)), normal, [0.0; 2]);
+                }
+            }
+            for j in 0..DOWN {
+                for k in 0..AROUND {
+                    let at = |j: u32, k: u32| start as u32 + j * AROUND + k % AROUND;
+                    let [a, b, c, d] = [at(j, k), at(j, k + 1), at(j + 1, k), at(j + 1, k + 1)];
+                    mesh.indices.extend([a, c, b, b, c, d]);
+                }
+            }
+        }
+    }
+    let count = mesh.positions.len();
+    mesh.surface.resize(count, [metal, 0.0, 0.0, 0.0]);
+    mesh
 }
 
 /// Press the points of the solid hair under a hat.

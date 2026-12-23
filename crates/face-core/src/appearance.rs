@@ -2,7 +2,7 @@
 
 use crate::math::{Vec3, lerp, luminance, round_to, smoothstep, srgb_to_linear};
 use crate::random::{Randomizer, hash_seed};
-use crate::{Feature, Presentation, Profile, Rgb, Trait, Variation};
+use crate::{Extra, Feature, Presentation, Profile, Rgb, Strip, Trait, Variation};
 
 const SKIN_TONES: [u32; 8] = [
     0xe6bc9e, 0xdba684, 0xcc9570, 0xb67e5e, 0x9b6546, 0x7c4c33, 0x5e3a27, 0x44291d,
@@ -10,6 +10,10 @@ const SKIN_TONES: [u32; 8] = [
 const IRIS_COLORS: [u32; 4] = [0x4a2c1a, 0x7a5a31, 0x4b7fae, 0x4e7c55];
 const HAIR_COLORS: [u32; 8] = [
     0x1b1612, 0x33231a, 0x4f3524, 0x7a5a3e, 0xbca076, 0xa47b48, 0x743a27, 0x8c8984,
+];
+/// In the order of [`Extra::HighlightColor`].
+const DYES: [u32; 7] = [
+    0xc9a566, 0xe4dcc8, 0xb5622c, 0xa01d22, 0x2b55b5, 0xd4689a, 0x2f8f55,
 ];
 const GREY_HAIR: u32 = 0xbdbab3;
 
@@ -130,7 +134,7 @@ pub enum HairPattern {
 /// Hair region and volume, in millimeters around the hairline.
 #[derive(Clone, Copy, Debug)]
 pub struct HairStyle {
-    /// Catalog value of [`Feature::Hair`].
+    /// See [`Profile::haircut`].
     pub index: usize,
     pub hairline: f64,
     pub thickness: f64,
@@ -152,6 +156,13 @@ pub struct HairStyle {
     pub(crate) frizz: f64,
     /// From straight to wavy, 0..1.
     pub(crate) waviness: f64,
+    /// Radius (m) of the part of the crown without hair.
+    pub(crate) bare_crown: f64,
+    /// Some locks are dyed.
+    pub(crate) streaked: bool,
+    /// Height (m) of the crown of this head, half of its width, and how far
+    /// it goes to the front and to the back of its center.
+    pub(crate) extent: [f64; 4],
     /// Styled by continuous traits, not as in the original project.
     pub(crate) varied: bool,
 }
@@ -177,6 +188,22 @@ impl HairStyle {
             ([0.0, 5.0, 9.0, 0.0, -10.0, 0.2], Plain),
             ([-2.0, 4.0, 11.0, 0.45, -34.0, 0.4], Plain),
             ([-4.0, 13.0, 14.0, 0.0, -34.0, 0.5], CenterPart),
+            ([0.0, 1.5, 17.0, 1.0, 3.0, 0.3], Plain),
+            ([-4.0, 12.0, 9.0, 0.0, -30.0, 0.3], Plain),
+            ([-3.0, 8.0, 16.0, 0.0, -10.0, 0.35], CenterPart),
+            ([-1.0, 2.5, 22.0, 0.9, 2.0, 1.0], Curly),
+            ([-3.0, 20.0, 16.0, 0.0, -34.0, 1.0], Curly),
+            ([-1.0, 5.0, 2.0, 0.0, -12.0, 0.5], Braids),
+            ([-1.0, 3.0, 3.0, 0.55, 0.0, 1.0], Curly),
+            ([-1.0, 1.4, 3.0, 0.85, 0.0, 0.5], Plain),
+            ([-1.0, 11.0, 10.0, 0.0, -10.0, 0.6], Plain),
+            ([-1.0, 11.0, 7.0, 0.0, -30.0, 0.6], Plain),
+            ([-1.0, 11.0, 11.0, 0.0, -8.0, 0.6], Plain),
+            ([-1.0, 10.0, 6.0, 0.0, -30.0, 0.5], Plain),
+            ([-1.0, 4.0, 3.0, 0.0, -14.0, 0.3], Bun),
+            ([-1.0, 4.0, 3.0, 0.0, -26.0, 0.3], Bun),
+            ([-3.0, 11.0, 8.0, 0.0, -42.0, 0.4], Plain),
+            ([-1.0, 5.0, 3.0, 0.0, -26.0, 0.3], Bun),
         ][index];
         let [hairline, thickness, top, fade, back, texture] = values;
         Self {
@@ -195,6 +222,9 @@ impl HairStyle {
             peak: 0.0,
             frizz: 0.0,
             waviness: 0.0,
+            bare_crown: 0.0,
+            streaked: false,
+            extent: [0.405, 0.075, 0.09, 0.1],
             varied: false,
         }
     }
@@ -215,6 +245,21 @@ impl HairStyle {
             self.waviness = 0.5 + 0.5 * self.waviness;
         }
         self.waviness = (self.waviness + variation.offset(Trait::HairWaves)).clamp(0.0, 1.0);
+        // Grades of the Norwood scale: hairline (mm), temples (mm), crown (m).
+        let [hairline, temples, crown] = [
+            [0.0; 3],
+            [1.0, 4.0, 0.030],
+            [9.0, 9.0, 0.036],
+            [22.0, 11.0, 0.050],
+            [40.0, 8.0, 0.072],
+        ][usize::from(profile.extra(Extra::Baldness))];
+        self.hairline += hairline;
+        self.recession += temples;
+        self.bare_crown = crown;
+        if crown > 0.0 {
+            self.peak *= 0.4;
+        }
+        self.streaked = profile.extra(Extra::Highlights) == 2;
         self.frizz = variation.amount(Trait::HairFrizz);
         self.length_scale = 1.6f64.powf(variation.offset(Trait::HairLength));
         self.volume_scale = 1.5f64.powf(variation.offset(Trait::HairVolume));
@@ -321,7 +366,7 @@ impl BrowStyle {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BeardStyle {
-    /// Catalog value of [`Feature::Beard`].
+    /// See [`Profile::beard_cut`].
     pub index: usize,
     /// Length compared with the catalog.
     pub length_scale: f64,
@@ -331,6 +376,8 @@ pub(crate) struct BeardStyle {
     pub seed: u32,
     /// Groomed like a real beard, not as in the original project.
     pub varied: bool,
+    /// Height (mm) over the mouth where the sideburns end.
+    pub sideburns: Option<f64>,
 }
 
 /// Hair pigment; aging replaces a fraction of the strands with grey ones.
@@ -357,6 +404,8 @@ pub struct Appearance {
     pub hair: Pigment,
     pub beard: Pigment,
     pub brow: Pigment,
+    /// Dyed hair: the value of [`Extra::Highlights`] and the color.
+    pub dye: Option<(u8, Vec3)>,
     pub hair_style: Option<HairStyle>,
     pub(crate) beard_style: BeardStyle,
     pub(crate) brow_style: BrowStyle,
@@ -365,6 +414,8 @@ pub struct Appearance {
     pub glasses: bool,
     /// Wrinkle strength, 0..1.
     pub age_shading: f64,
+    /// Colors, number and crest of the clothes for a match.
+    pub strip: Strip,
     pub kit_primary: Vec3,
     pub kit_secondary: Vec3,
 }
@@ -387,6 +438,7 @@ impl Appearance {
         ]
         .map(|channel| channel.clamp(0.0, 1.0));
 
+        let strip = Strip::of(profile);
         let variation = profile.variation();
         let hair = hair_color(profile);
         let pigment = |shade: f64, start: f64, years: f64, limit: f64| Pigment {
@@ -394,8 +446,8 @@ impl Appearance {
             grey: color(GREY_HAIR),
             grey_fraction: ((age - start) / years).clamp(0.0, limit),
         };
-        let hair_style = (get(Feature::HairVisible) == 1).then(|| {
-            let mut style = HairStyle::catalog(get(Feature::Hair));
+        let hair_style = profile.haircut().map(|cut| {
+            let mut style = HairStyle::catalog(cut);
             let recession = if seed.is_multiple_of(3) { 9.0 } else { 3.0 };
             style.hairline += ((age - 30.0) / 30.0).clamp(0.0, 1.0) * recession;
             if let Some(variation) = variation {
@@ -429,7 +481,25 @@ impl Appearance {
             }),
             iris: iris_color(profile),
             hair: pigment(1.0, 34.0, 30.0, 0.75),
-            beard: pigment(0.86, 30.0, 32.0, 0.8),
+            beard: {
+                let beard = pigment(0.86, 30.0, 32.0, 0.8);
+                let tone = match profile.extra(Extra::BeardTone) {
+                    1 => [1.75, 1.5, 1.3],
+                    2 => [0.55, 0.55, 0.58],
+                    // Black hair has red to show as well.
+                    3 => [1.75, 1.05, 0.8],
+                    _ => [1.0; 3],
+                };
+                let base = [0, 1, 2].map(|k| (beard.base[k] * tone[k]).min(0.85));
+                Pigment { base, ..beard }
+            },
+            dye: match profile.extra(Extra::Highlights) {
+                0 => None,
+                kind => {
+                    let shade = DYES[usize::from(profile.extra(Extra::HighlightColor))];
+                    Some((kind, color(shade)))
+                }
+            },
             brow: match variation {
                 Some(_) => Pigment {
                     base: brow_color(profile, hair, skin).map(|channel| channel * 0.86),
@@ -439,7 +509,7 @@ impl Appearance {
             },
             hair_style,
             beard_style: BeardStyle {
-                index: get(Feature::Beard),
+                index: profile.beard_cut(),
                 length_scale: variation.map_or(1.0, |variation| {
                     1.8f64.powf(variation.offset(Trait::BeardLength))
                 }),
@@ -447,6 +517,12 @@ impl Appearance {
                     .map_or(0.0, |variation| variation.amount(Trait::BeardPatchiness)),
                 seed,
                 varied: variation.is_some(),
+                sideburns: match profile.extra(Extra::Sideburns) {
+                    1 => Some(38.0),
+                    2 => Some(20.0),
+                    3 => Some(2.0),
+                    _ => None,
+                },
             },
             brow_style,
             freckles: get(Feature::Freckles) == 1,
@@ -454,8 +530,9 @@ impl Appearance {
             glasses: get(Feature::Glasses) == 1,
             age_shading: ((age - 28.0) / 32.0).clamp(0.0, 1.0)
                 * variation.map_or(1.0, |variation| 2.0 * variation.amount(Trait::Wrinkles)),
-            kit_primary: color(profile.kit().primary.0),
-            kit_secondary: color(profile.kit().secondary.0),
+            strip,
+            kit_primary: color(strip.shirt.0),
+            kit_secondary: color(strip.detail.0),
         }
     }
 }

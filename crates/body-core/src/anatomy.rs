@@ -5,7 +5,7 @@ use face_core::{Measure, Presentation, Profile, Randomizer, hash_seed};
 use crate::Pose;
 use crate::data::{Data, GROUND, STATURE, Shape, joint};
 use crate::math::{
-    Transform, Vec3, add, dot, length, lerp, scale, smoothstep, sub, times, turn_around,
+    Transform, Vec3, add, dot, length, lerp, scale, smoothstep, sub, times, turn_around, turned,
 };
 use crate::stance::Stance;
 
@@ -208,17 +208,86 @@ impl Anatomy {
         result
     }
 
+    /// Whoever moves is seen at one of three moments of a step, which is longer
+    /// or shorter, and leans more or less.
+    fn step(&self, data: &Data, pose: Pose, profile: &Profile) -> Vec<[f32; 4]> {
+        /// Where the other moments are in the file.
+        const WALKING: usize = Pose::ALL.len();
+        const RUNNING: usize = WALKING + 2;
+        let first = data.poses[pose as usize].clone();
+        let (others, longest, lean) = match pose {
+            Pose::Walking => (Some(WALKING), 0.16, 2.0),
+            Pose::Running => (Some(RUNNING), 0.12, 4.0),
+            Pose::Sprinting => (None, 0.10, 4.0),
+            Pose::Jumping => (None, 0.12, 5.0),
+            _ => return first,
+        };
+        if !profile.has_extras() {
+            return first;
+        }
+        let text = format!("{}:body:step", profile.seed());
+        let mut random = Randomizer::new(hash_seed(&text));
+        let turns = match (others, random.below(3) as usize) {
+            (None, _) | (_, 0) => first,
+            (Some(others), moment) => data.poses[others + moment - 1].clone(),
+        };
+        let mut around = |range: f64| (random.next_f64() + random.next_f64() - 1.0) * range;
+        let (longer, wider) = (around(longest), around(longest * 1.6));
+        let lean = around(lean).to_radians();
+        let mut own = turns.clone();
+        for (part, turn) in own.iter_mut().enumerate() {
+            let joint = data.parts[part];
+            let mut more = |angle: f64| {
+                let now = turn.map(f64::from);
+                *turn = times(turn_around(0, angle), now).map(|value| value as f32);
+            };
+            // How far a bone points ahead of straight down.
+            let ahead = |from: usize, to: usize| {
+                let bone = sub(self.joints[to], self.joints[from]);
+                let [_, y, z] = turned(turns[from].map(f64::from), bone);
+                z.atan2(-y)
+            };
+            let leg = (0..2).find_map(|side| {
+                let [hip, knee, ankle] = joint::LEGS[side];
+                match joint {
+                    _ if joint == hip => Some(ahead(hip, knee)),
+                    _ if joint == knee => Some(ahead(knee, ankle)),
+                    _ if joint == ankle || joint == joint::TOES[side] => {
+                        Some(ahead(knee, ankle) * 0.6)
+                    }
+                    _ => None,
+                }
+            });
+            let arm = joint::ARMS
+                .iter()
+                .find(|[shoulder, _, wrist]| (*shoulder..=wrist + 20).contains(&joint));
+            match (leg, arm) {
+                // Around the other way: a positive turn takes a bone back.
+                (Some(ahead), _) => more(-ahead * longer),
+                (_, Some(&[shoulder, elbow, _])) => {
+                    more(-ahead(shoulder, elbow) * wider + lean);
+                }
+                // The head and its eyes stay upright.
+                _ if joint == joint::NECK => more(lean * 0.5),
+                _ if !(joint::HEAD..joint::HEAD + 3).contains(&joint) => more(lean),
+                _ => {}
+            }
+        }
+        own
+    }
+
     /// Nobody stands like the next one: the weight rests on one leg, the hips
     /// and the shoulders lean against each other, and arms and feet differ.
     fn at_ease(&self, data: &Data, pose: Pose, profile: &Profile) -> Vec<[f32; 4]> {
-        let mut turns = data.poses[pose as usize].clone();
+        let mut turns = self.step(data, pose, profile);
         let amount = match pose {
             Pose::Standing => 1.0,
             Pose::Waving => 0.8,
             Pose::Talking => 0.6,
             Pose::Celebrating => 0.5,
             Pose::Ready => 0.4,
-            Pose::Walking | Pose::Running => 0.0,
+            Pose::Guarding => 0.35,
+            Pose::Walking | Pose::Running | Pose::Sprinting | Pose::Jumping => 0.0,
         };
         let text = format!("{}:body:stance", profile.seed());
         let mut random = Randomizer::new(hash_seed(&text));

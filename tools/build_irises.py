@@ -5,7 +5,7 @@
 The photographs come from Wikimedia Commons; names and authors are in
 crates/face-render/data/LICENSE-IRISES.txt. Needs numpy, scipy and Pillow.
 
-Writes irises.png: one strip per iris, around it from left to right and from
+Writes irises.png and irises-more.png: one strip per iris, around it from left to right and from
 the pupil (top) to the white (bottom). Red - logarithm of the brightness,
 green - logarithm of red over blue, both relative to the whole iris; 128 is
 no change. Hidden parts are filled with other parts of the same iris.
@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image, ImageOps
 from scipy.ndimage import gaussian_filter, map_coordinates
 
-OUTPUT = Path(__file__).resolve().parents[1] / "crates/face-render/data/irises.png"
+OUTPUT = Path(__file__).resolve().parents[1] / "crates/face-render/data"
 WIDTH, HEIGHT = 512, 128
 BRIGHTNESS_RANGE = 1.6
 WARMTH_RANGE = 1.6
@@ -31,6 +31,12 @@ IRISES = [
     ("struktura_oko.jpg", (-89, -48, 60), (-70, -33, 252), (-50, 145)),
     ("green_iris.jpg", (1, -2, 101), (0, 0, 312), (-180, 180)),
     ("iris_4959.jpg", (-60, -17, 156), (-60, -17, 470), (-48, 52)),
+]
+# Only for players with the options of SF7; one light, two dark.
+MORE = [
+    ("iris_macro.jpg", (-109, -3, 104), (-100, -5, 257), (15, 190)),
+    ("occhio_nocciola.jpg", (12, 27, 47), (5, 30, 184), (75, 320)),
+    ("brown_eye.jpg", (26, 40, 66), (34, 34, 184), (-15, 95)),
 ]
 
 
@@ -96,12 +102,19 @@ def encode(value, reach):
 
 def main():
     folder = Path(sys.argv[1])
+    for name, irises in (("irises.png", IRISES), ("irises-more.png", MORE)):
+        write(folder, OUTPUT / name, irises)
+
+
+def write(folder, output, irises):
     strips = []
-    for iris in IRISES:
+    for iris in irises:
         brightness, warmth = strip(folder, *iris)
         print(iris[0], "contrast", round(float(brightness.std()), 2))
         strips.append(np.stack([encode(brightness, BRIGHTNESS_RANGE), encode(warmth, WARMTH_RANGE), np.full_like(brightness, 128, np.uint8)], -1))
-    Image.fromarray(np.concatenate(strips)).save(OUTPUT, optimize=True)
+    # The program reads squares.
+    empty = np.full((WIDTH - HEIGHT * len(strips), WIDTH, 3), 128, np.uint8)
+    Image.fromarray(np.concatenate([*strips, empty])).save(output, optimize=True)
 
 
 main()

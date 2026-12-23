@@ -94,6 +94,24 @@ impl Last {
         room: 0.010,
         laces: (6, 0.52),
     };
+    /// Sneaker of canvas over the ankle.
+    pub const HIGH: Self = Self {
+        opening: 0.122,
+        padding: 0.0025,
+        laces: (7, 0.56),
+        ..Self::COURT
+    };
+    /// Leather boot over the ankle, on a sole with a heel.
+    pub const ANKLE: Self = Self {
+        opening: 0.128,
+        sole: 0.024,
+        upper: 0.006,
+        padding: 0.002,
+        edge: 0.003,
+        wall: [0.004, -0.001, 0.002],
+        laces: (6, 0.50),
+        ..Self::COURT
+    };
 }
 
 pub struct Shoe {
@@ -108,7 +126,7 @@ pub struct Shoe {
 }
 
 /// Convex outline of points, counterclockwise.
-fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+pub(crate) fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
     let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
@@ -130,7 +148,7 @@ fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 }
 
 /// Distance from the origin to the outline in some direction.
-fn reach(outline: &[[f64; 2]], direction: [f64; 2]) -> f64 {
+pub(crate) fn reach(outline: &[[f64; 2]], direction: [f64; 2]) -> f64 {
     let mut far = 0.0f64;
     for (k, &a) in outline.iter().enumerate() {
         let b = outline[(k + 1) % outline.len()];

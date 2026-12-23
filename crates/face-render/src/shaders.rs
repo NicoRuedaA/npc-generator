@@ -65,7 +65,10 @@ pub struct Programs {
     /// For the codes of the original program. Their sources are frozen: any
     /// change of the text can move their pixels.
     pub classic: LookPrograms,
+    /// Faces with traits. Their shaders are as before the options of `Extra`,
+    /// for the same reason: what those need is under `STYLED`.
     pub real: LookPrograms,
+    pub styled: LookPrograms,
     pub depth: Program,
     pub occlusion: Program,
     pub smooth: Program,
@@ -82,7 +85,7 @@ impl Programs {
             Program::new(device, name, inputs, vertex, fragment)
         };
         macro_rules! look {
-            ($folder:literal) => {{
+            ($folder:literal, $define:literal) => {{
                 macro_rules! own {
                     ($name:literal) => {
                         include_str!(concat!("../shaders/", $folder, $name))
@@ -96,19 +99,19 @@ impl Programs {
                         "face mesh",
                         mesh,
                         own!("mesh.vert"),
-                        &[studio, own!("mesh.frag")],
+                        &[$define, studio, own!("mesh.frag")],
                     ),
                     figure: program(
                         "face figure",
                         mesh,
                         own!("mesh.vert"),
-                        &["#define WHOLE_BODY\n", studio, own!("mesh.frag")],
+                        &["#define WHOLE_BODY\n", $define, studio, own!("mesh.frag")],
                     ),
                     hair: program(
                         "face hair",
                         [scene, source!("hair.uniforms.glsl")],
                         own!("hair.vert"),
-                        &[studio, own!("hair.frag")],
+                        &[$define, studio, own!("hair.frag")],
                     ),
                     background: program(
                         "face background",
@@ -126,8 +129,9 @@ impl Programs {
             }};
         }
         Self {
-            classic: look!("classic/"),
-            real: look!(""),
+            classic: look!("classic/", ""),
+            real: look!("", ""),
+            styled: look!("", "#define STYLED\n"),
             depth: program(
                 "face shadows",
                 ["", source!("depth.uniforms.glsl")],

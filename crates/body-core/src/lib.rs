@@ -21,6 +21,7 @@ mod math;
 mod piece;
 mod shoes;
 mod stance;
+mod street;
 mod wardrobe;
 
 use face_core::{
@@ -48,11 +49,17 @@ pub enum Pose {
     Talking,
     Walking,
     Running,
+    Sprinting,
+    /// In the air, arms up, as for a header.
+    Jumping,
+    /// Low and ready to dive, as a goalkeeper.
+    Guarding,
 }
 
 impl Pose {
-    /// In the order of `tools/body-poses.json`.
-    pub const ALL: [Self; 7] = [
+    /// In the order of `tools/body-poses.json`, which goes on with other moments
+    /// of the steps.
+    pub const ALL: [Self; 10] = [
         Self::Standing,
         Self::Ready,
         Self::Waving,
@@ -60,6 +67,9 @@ impl Pose {
         Self::Talking,
         Self::Walking,
         Self::Running,
+        Self::Sprinting,
+        Self::Jumping,
+        Self::Guarding,
     ];
 
     /// Stable textual key.
@@ -72,6 +82,17 @@ impl Pose {
             Self::Talking => "talking",
             Self::Walking => "walking",
             Self::Running => "running",
+            Self::Sprinting => "sprinting",
+            Self::Jumping => "jumping",
+            Self::Guarding => "guarding",
+        }
+    }
+
+    /// How far (m) the feet are over the ground.
+    const fn lift(self) -> f64 {
+        match self {
+            Self::Jumping => 0.24,
+            _ => 0.0,
         }
     }
 }
@@ -184,6 +205,13 @@ impl BodyGenerator {
         profile: &Profile,
         look: Look,
     ) -> (Figure, Vec<Vec3>, Vec<[f32; 3]>) {
+        let on_the_pitch;
+        let profile = if look.clothes == Clothes::Kit {
+            on_the_pitch = profile.on_the_pitch();
+            &on_the_pitch
+        } else {
+            profile
+        };
         let Bare {
             anatomy,
             pose,
@@ -219,11 +247,13 @@ impl BodyGenerator {
             rest_normals: &rest_normals,
             above_collar: &|point| face.bust.above_collar(point),
             fine: look.detail == Detail::Full,
+            printed: profile.has_extras(),
+            raised: matches!(look.pose, Pose::Sprinting | Pose::Jumping | Pose::Guarding),
         };
         let body = wearer.dress(&self.wardrobe, profile, look.clothes);
         let ground = body.positions.iter().map(|point| f64::from(point[1]));
         let figure = Figure {
-            ground: ground.fold(f64::INFINITY, f64::min),
+            ground: ground.fold(f64::INFINITY, f64::min) - look.pose.lift() / anatomy.unit,
             scale: anatomy.unit,
             face,
             body,
@@ -277,43 +307,113 @@ struct Bare {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use face_core::{Measure, Presentation};
+    use face_core::{Extra, Measure, Presentation};
+
+    type Sunk = (usize, usize, f64);
+
+    fn total(parts: impl IntoIterator<Item = Sunk>) -> Sunk {
+        (parts.into_iter()).fold((0, 0, 0.0), |sum, part| {
+            (sum.0 + part.0, sum.1 + part.1, sum.2.max(part.2))
+        })
+    }
+
+    /// Trunk and legs as a closed surface. The skin next to a place says little
+    /// about its side where a fold of skin is what is next to it.
+    struct Trunk<'a> {
+        points: &'a [Vec3],
+        /// Triangles over every square centimeter, seen from the front.
+        columns: std::collections::HashMap<[i32; 2], Vec<[u32; 3]>>,
+    }
+
+    impl<'a> Trunk<'a> {
+        fn new(generator: &BodyGenerator, points: &'a [Vec3]) -> Self {
+            let mut columns: std::collections::HashMap<_, Vec<_>> = Default::default();
+            let places = &generator.data.places;
+            for &triangle in &generator.triangles {
+                if triangle.iter().any(|&v| places[v as usize][0] > 0.05) {
+                    continue;
+                }
+                let ends = |axis: usize| {
+                    let own = triangle.map(|v| (points[v as usize][axis] * 100.0).floor() as i32);
+                    own.into_iter().min().unwrap_or(0)..=own.into_iter().max().unwrap_or(0)
+                };
+                for x in ends(0) {
+                    for y in ends(1) {
+                        columns.entry([x, y]).or_default().push(triangle);
+                    }
+                }
+            }
+            Self { points, columns }
+        }
+
+        /// Whether more surfaces that face ahead than back are before a place.
+        fn holds(&self, place: Vec3) -> bool {
+            let cell = [place[0], place[1]].map(|value| (value * 100.0).floor() as i32);
+            let mut around = 0;
+            for triangle in self.columns.get(&cell).into_iter().flatten() {
+                let [a, b, c] = triangle.map(|v| math::sub(self.points[v as usize], place));
+                let area = |p: Vec3, q: Vec3| p[0] * q[1] - p[1] * q[0];
+                let shares = [area(b, c), area(c, a), area(a, b)];
+                let all: f64 = shares.iter().sum();
+                if shares.iter().all(|share| share * all > 0.0) {
+                    let ahead = (shares[0] * a[2] + shares[1] * b[2] + shares[2] * c[2]) / all;
+                    if ahead > 0.0 {
+                        around += if all > 0.0 { 1 } else { -1 };
+                    }
+                }
+            }
+            around > 0
+        }
+    }
 
     /// Number of points of the cloth, how many are more than 2 mm under the
     /// skin of the arm or of the trunk and legs that they cover, and the
-    /// deepest one (m). Sleeves may lie against the trunk. Then the same for the
-    /// shoes, as in [`through`].
+    /// deepest one (m), for every material. Sleeves may lie against the trunk.
+    /// Then the same for the shoes, as in [`through`].
     fn sunk(
         generator: &BodyGenerator,
         faces: &FaceGenerator,
         profile: &Profile,
         look: Look,
-    ) -> [(usize, usize, f64); 2] {
+    ) -> ([Sunk; 24], Sunk) {
         let (figure, points, normals) = generator.dressed(faces, profile, look);
         let shoes = through(&figure.body);
+        let trunk = Trunk::new(generator, &points);
         let cell = |p: Vec3| p.map(|value| (value / 0.03).floor() as i32);
         let mut cells: std::collections::HashMap<[i32; 3], Vec<usize>> = Default::default();
         for (v, &point) in points.iter().enumerate() {
             cells.entry(cell(point)).or_default().push(v);
         }
-        let (mut count, mut under, mut deepest) = (0, 0, 0.0f64);
+        let mut around: Vec<(i32, [i32; 3])> = (0..343)
+            .map(|k| [k % 7 - 3, k / 7 % 7 - 3, k / 49 - 3])
+            .map(|step| (step.map(i32::abs).into_iter().max().unwrap_or(0), step))
+            .collect();
+        around.sort_by_key(|(ring, _)| *ring);
+        let mut parts = [(0, 0, 0.0f64); 24];
         for (v, surface) in figure.body.surface.iter().enumerate() {
-            let cloth = [1.0, 2.0, 5.0, 6.0, 7.0].contains(&surface[0]);
+            let cloth = [1.0, 2.0, 5.0, 6.0, 7.0].contains(&surface[0])
+                || (12.0..=20.0).contains(&surface[0]);
             let point = figure.body.positions[v].map(f64::from);
             // The waistband is tight, and rolled inwards under the shirt.
-            let waist = figure.body.uvs[v][1] > 0.97 && [2.0, 6.0, 7.0].contains(&surface[0]);
+            let waist =
+                figure.body.uvs[v][1] > 0.97 && [2.0, 6.0, 7.0, 18.0, 19.0].contains(&surface[0]);
             if !cloth
                 || waist
-                || surface[2] == -1.0
+                || surface[2] <= -1.0
                 || (figure.body.uvs[v][0] < 0.0 && figure.face.bust.above_collar(point) > -0.002)
             {
                 continue;
             }
-            count += 1;
+            let (count, under, deepest) = &mut parts[surface[0] as usize];
+            *count += 1;
             let [x, y, z] = cell(point);
-            let mut best = (f64::MAX, 0.0);
-            for i in 0..27 {
-                let near = [x + i % 3 - 1, y + i / 3 % 3 - 1, z + i / 9 - 1];
+            let mut best = (f64::MAX, 0.0, 0);
+            // Up to 9 cm away, until the next cells cannot have a nearer one.
+            for &(ring, [i, j, k]) in &around {
+                if best.0 < (f64::from(ring - 1) * 0.03).powi(2) {
+                    break;
+                }
+                let near = [x + i, y + j, z + k];
                 for &n in cells.get(&near).into_iter().flatten() {
                     let [skin, cloth] = [generator.data.places[n][0], figure.body.uvs[v][0]];
                     if (cloth > 0.07 && skin < 0.0) || (cloth < 0.0 && skin > 0.05) {
@@ -322,22 +422,33 @@ mod tests {
                     let way = math::sub(point, points[n]);
                     let distance = math::dot(way, way);
                     if distance < best.0 {
-                        best = (distance, math::dot(way, normals[n].map(f64::from)));
+                        best = (distance, math::dot(way, normals[n].map(f64::from)), n);
                     }
                 }
             }
+            // Farther than a thumb, only what is before the place tells.
+            if best.0 < f64::MAX && best.0.sqrt() > 0.01 && figure.body.uvs[v][0] < 0.0 {
+                // Behind a bent knee the skin itself goes into the leg, and
+                // there is no place for cloth.
+                let normal = normals[best.2].map(f64::from);
+                let over = math::add(points[best.2], math::scale(normal, 0.002));
+                let buried = trunk.holds(over);
+                let inside = trunk.holds(point) && !buried;
+                best.1 = best.0.sqrt() * if inside { -1.0 } else { 1.0 };
+            }
             if best.1 < -0.002 {
-                under += 1;
-                deepest = deepest.max(-best.1);
+                *under += 1;
+                *deepest = deepest.max(-best.1);
             }
         }
-        [(count, under, deepest), shoes]
+        (parts, shoes)
     }
 
     /// Number of points of the shoes, how many of them come out of the trousers
     /// by more than 1 mm, and the farthest one (m).
     fn through(body: &Mesh) -> (usize, usize, f64) {
         let cell = |p: Vec3| p.map(|value| (value / 0.02).floor() as i32);
+        // The cuffs of joggers go into the shoes.
         let cloth = |v: &usize| [6.0, 7.0].contains(&body.surface[*v][0]);
         let mut cells: std::collections::HashMap<[i32; 3], Vec<usize>> = Default::default();
         for v in (0..body.positions.len()).filter(cloth) {
@@ -349,7 +460,7 @@ mod tests {
         }
         let (mut count, mut out, mut farthest) = (0, 0, 0.0f64);
         for (v, surface) in body.surface.iter().enumerate() {
-            if ![8.0, 9.0].contains(&surface[0]) {
+            if ![8.0, 9.0, 21.0, 22.0].contains(&surface[0]) {
                 continue;
             }
             count += 1;
@@ -457,6 +568,104 @@ mod tests {
         assert!(faults.is_empty(), "{faults:?}");
     }
 
+    fn measured(
+        bodies: &BodyGenerator,
+        faces: &FaceGenerator,
+        cases: &[(Profile, Clothes, Pose)],
+    ) -> Vec<([Sunk; 24], Sunk)> {
+        std::thread::scope(|scope| {
+            let parts = cases.chunks(cases.len().div_ceil(6)).map(|cases| {
+                scope.spawn(move || {
+                    let one = |&(ref profile, clothes, pose): &(Profile, Clothes, Pose)| {
+                        let look = Look {
+                            expression: Expression::of(profile),
+                            gaze: Gaze::of(profile),
+                            clothes,
+                            pose,
+                            detail: Detail::Full,
+                        };
+                        sunk(bodies, faces, profile, look)
+                    };
+                    cases.iter().map(one).collect::<Vec<_>>()
+                })
+            });
+            let parts: Vec<_> = parts.collect();
+            (parts.into_iter())
+                .flat_map(|part| part.join().expect("no panic"))
+                .collect()
+        })
+    }
+
+    /// Every top and bottom in every pose, on a light and on a heavy player, and
+    /// the match kit.
+    #[test]
+    fn all_garments_stay_outside_in_every_pose() {
+        let faces = FaceGenerator::new();
+        let bodies = BodyGenerator::new(&faces);
+        let mut cases = Vec::new();
+        for (row, pose) in Pose::ALL.into_iter().enumerate() {
+            for (seed, kind) in [(0, Presentation::Masculine), (1, Presentation::Feminine)] {
+                let profile = Profile::new(row as u32 * 17 + seed, 24, kind);
+                cases.push((profile, Clothes::Kit, pose));
+            }
+            for bottom in 1..8u8 {
+                for (turn, weight) in [(0, 0.0), (3, 1.0)] {
+                    let top = (usize::from(bottom) + row + turn) % 6 + 1;
+                    let kind = [Presentation::Feminine, Presentation::Masculine]
+                        [usize::from(bottom < 6) * (turn + row) % 2];
+                    let seed = (row * 31 + usize::from(bottom) * 7 + turn) as u32;
+                    let profile = Profile::new(seed, 26, kind)
+                        .with_extra(Extra::StreetTop, top as u8)
+                        .with_extra(Extra::StreetBottom, bottom);
+                    let range = Measure::Weight.range();
+                    let [low, high] = [*range.start(), *range.end()].map(f64::from);
+                    let body = profile.physique();
+                    let own = f64::from(body.get(Measure::Weight));
+                    // Halfway from the own weight to the ends.
+                    let weight = (own + low + (high - low) * weight) / 2.0;
+                    let body = body.with(Measure::Weight, weight as _);
+                    cases.push((profile.with_physique(body), Clothes::Street, pose));
+                }
+            }
+        }
+        let results = measured(&bodies, &faces, &cases);
+        let mut faults = Vec::new();
+        for pose in Pose::ALL {
+            let own = || {
+                cases
+                    .iter()
+                    .zip(&results)
+                    .filter(|(case, _)| case.2 == pose)
+            };
+            for material in 0..24 {
+                let (count, under, deepest) = total(own().map(|(_, r)| r.0[material]));
+                if count == 0 {
+                    continue;
+                }
+                let share = under as f64 / count as f64 * 100.0;
+                println!(
+                    "{:>12} {material:>2}: {share:.4} %, {:.1} mm",
+                    pose.key(),
+                    deepest * 1000.0
+                );
+                if share >= 0.05 {
+                    faults.push((pose.key(), material, share));
+                }
+            }
+            let (count, out, farthest) = total(own().map(|(_, r)| r.1));
+            let share = out as f64 / count as f64 * 100.0;
+            println!(
+                "{:>12} shoes: {share:.4} %, {:.1} mm",
+                pose.key(),
+                farthest * 1000.0
+            );
+            if share >= 0.05 {
+                faults.push((pose.key(), 99, share));
+            }
+        }
+        assert!(faults.is_empty(), "{faults:?}");
+    }
+
     #[test]
     fn clothes_stay_outside_of_all_builds_and_poses() {
         let faces = FaceGenerator::new();
@@ -474,33 +683,13 @@ mod tests {
                 }
             }
         }
-        let results: Vec<[(usize, usize, f64); 2]> = std::thread::scope(|scope| {
-            let parts = cases.chunks(cases.len().div_ceil(4)).map(|cases| {
-                let (bodies, faces) = (&bodies, &faces);
-                scope.spawn(move || {
-                    cases
-                        .iter()
-                        .map(|&(ref profile, clothes, pose)| {
-                            let look = Look {
-                                expression: Expression::of(profile),
-                                gaze: Gaze::of(profile),
-                                clothes,
-                                pose,
-                                detail: Detail::Full,
-                            };
-                            let result = sunk(bodies, faces, profile, look);
-                            println!("{} {profile}: {result:?}", clothes.key());
-                            result
-                        })
-                        .collect::<Vec<_>>()
-                })
-            });
-            let parts: Vec<_> = parts.collect();
-            parts
-                .into_iter()
-                .flat_map(|part| part.join().expect("no panic"))
-                .collect()
-        });
+        let results = measured(&bodies, &faces, &cases);
+        let results: Vec<[Sunk; 2]> = (results.into_iter())
+            .map(|(cloth, shoes)| [total(cloth), shoes])
+            .collect();
+        for ((profile, clothes, pose), result) in cases.iter().zip(&results) {
+            println!("{} {} {profile}: {result:?}", clothes.key(), pose.key());
+        }
         for (part, name) in ["cloth inside of the body", "shoes through the trousers"]
             .into_iter()
             .enumerate()

@@ -28,6 +28,11 @@ impl Mesh {
         self.uvs.push(uv.map(|value| value as f32));
     }
 
+    /// Add the triangles of another mesh.
+    pub fn extend(&mut self, other: &Self) {
+        self.append(other.clone());
+    }
+
     pub(crate) fn append(&mut self, other: Self) {
         let base = self.positions.len() as u32;
         self.positions.extend(other.positions);
@@ -118,17 +123,24 @@ pub(crate) struct StrandBuilder<'a> {
 
 impl StrandBuilder<'_> {
     pub fn add(&mut self, reduced: bool, points: &[Vec3], look: StrandLook, boost: Option<&[f32]>) {
-        let mut pressed = Vec::new();
-        let points = match self.cover {
-            Some(cover) => {
-                if points.iter().all(|&point| cover.hides(point)) {
-                    return;
-                }
-                pressed.extend(points.iter().map(|&point| cover.press(point)));
-                &pressed
-            }
-            None => points,
+        let Some(cover) = self.cover else {
+            return self.add_placed(reduced, points, look, boost);
         };
+        if points.iter().all(|&point| cover.hides(point)) {
+            return;
+        }
+        let pressed: Vec<Vec3> = points.iter().map(|&point| cover.press(point)).collect();
+        self.add_placed(reduced, &pressed, look, boost);
+    }
+
+    /// Hair that already goes around the hat.
+    pub fn add_placed(
+        &mut self,
+        reduced: bool,
+        points: &[Vec3],
+        look: StrandLook,
+        boost: Option<&[f32]>,
+    ) {
         let tier = if reduced {
             &mut self.reduced
         } else {

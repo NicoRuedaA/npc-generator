@@ -5,6 +5,7 @@
 //! its three nearest guides and adds its own variation.
 
 mod collision;
+mod cords;
 mod groom;
 mod scalp;
 mod structures;
@@ -14,7 +15,8 @@ use std::f64::consts::TAU;
 pub use collision::HEAD_CENTER;
 use collision::{CLEARANCE, HeadMap, NECK_AXIS, NeckField, ShoulderField, atan2, reach};
 pub use groom::Parting;
-use groom::{Comb, GROOMS, Groom};
+pub(crate) use groom::Tie;
+use groom::{Comb, GROOMS, Groom, Shape};
 use scalp::Root;
 pub(crate) use scalp::{Scalp, ScalpFields, spaced};
 use structures::BraidRow;
@@ -41,6 +43,9 @@ const KIND_BRAID: u8 = 3;
 const KIND_BUN: u8 = 4;
 /// Depth of the ear axis (m).
 const EAR_Z: f64 = 0.017451;
+
+/// Middle of the crown where men lose hair, on the average head.
+const BARE: Vec3 = [0.0, 0.392, -0.034];
 
 /// Millimeters of the scalp field that the hairline is shifted by.
 fn threshold(style: &HairStyle, front_weight: f64, back_weight: f64) -> f64 {
@@ -84,10 +89,55 @@ impl HairStyle {
         volume * fade * smoothstep(0.0, ramp, above)
     }
 
+    /// Share of the hair that is left at a place of the average head, 0..1.
+    /// The shader thins the painted scalp out the same way.
+    pub(super) fn crown(&self, place: Vec3) -> f64 {
+        if self.bare_crown <= 0.0 {
+            return 1.0;
+        }
+        let gap = length(sub(place, BARE));
+        smoothstep(self.bare_crown - 0.016, self.bare_crown + 0.024, gap)
+    }
+
+    /// Thickness (mm) of the hair at a place of this head.
+    fn volume_mm(&self, scalp_mm: f64, front: f64, place: Vec3) -> f64 {
+        let usual = self.thickness_mm(scalp_mm, front);
+        let above = scalp_mm - self.threshold_at(front);
+        let shape = GROOMS[self.index].shape;
+        if above <= 0.0 || matches!(shape, Shape::Round) {
+            return usual;
+        }
+        let taller = self.volume_scale.clamp(0.8, 1.2);
+        match shape {
+            Shape::Round => usual,
+            Shape::Flat(height) => {
+                let [crown, half_width, face, back] = self.extent;
+                let offset = sub(place, HEAD_CENTER);
+                let radius = length(offset);
+                let [x, y, z] = scale(offset, 1.0 / radius);
+                let top = (crown + height * taller - HEAD_CENTER[1]) / y.max(0.05);
+                // Walls a little outside the head.
+                let deep = if z > 0.0 { face } else { back } + 0.004;
+                let wall = 1.0 / (x / (half_width + 0.001)).hypot(z / deep).max(1e-6);
+                let sides = 1.0 - smoothstep(0.15, 0.85, front);
+                let fade = 1.0 - sides * (1.0 - smoothstep(24.0, 46.0, above));
+                let flat = (top.min(wall) - radius) * 1000.0 * fade;
+                flat.min(2.0 + 1.5 * above).max(usual * 0.6)
+            }
+            Shape::Strip(half_width, height) => {
+                let strip = 1.0 - smoothstep(half_width * 0.75, half_width * 1.35, place[0].abs());
+                let lower = 1.0 - 0.45 * smoothstep(0.0, 0.9, -front);
+                let tall = height * taller * 1000.0 * strip * lower;
+                usual.min(2.5).max(tall * smoothstep(0.0, 16.0, above))
+            }
+        }
+    }
+
     /// Distance (mm) from the skin to the solid envelope that stands in for
     /// the hair in soft shadows.
     pub(crate) fn envelope_mm(&self, scalp_mm: f64, front: f64, [x, y, z]: Vec3) -> f64 {
-        let base = self.thickness_mm(scalp_mm, front);
+        let place = [x, y, z];
+        let base = self.volume_mm(scalp_mm, front, place);
         if base <= 0.0 {
             return 0.0;
         }
@@ -119,8 +169,19 @@ impl HairStyle {
         }
     }
 
-    pub(crate) fn has_bun(&self) -> bool {
-        GROOMS[self.index].bun.is_some()
+    /// Where the hair is tied.
+    pub(crate) fn tie(&self) -> Option<Tie> {
+        GROOMS[self.index].tie
+    }
+
+    /// Whether some of it hangs from a tie.
+    pub fn is_tied(&self) -> bool {
+        GROOMS[self.index].tail.is_some()
+    }
+
+    /// Radius (m) of the part of the crown without hair.
+    pub fn bare_crown(&self) -> f64 {
+        self.bare_crown
     }
 
     /// Softness of the painted hairline (1 is the default).
@@ -147,7 +208,8 @@ pub(crate) struct Head<'a> {
     pub positions: &'a [[f32; 3]],
     pub normals: &'a [[f32; 3]],
     pub bust: &'a Bust,
-    pub bun: Option<Bun>,
+    /// The tie, or the one on the right and the one on the left.
+    pub knots: [Option<Bun>; 2],
     pub cover: Option<&'a Cover>,
     /// Height (m) of the highest eyebrow landmark.
     pub brow_top: f64,
@@ -170,6 +232,8 @@ struct Guide {
     direction: Vec3,
     radius: f64,
     side: f64,
+    /// Whether it goes to a tie, or to which of two.
+    group: u8,
 }
 
 struct Stylist<'a> {
@@ -189,6 +253,22 @@ struct Stylist<'a> {
     fine: bool,
 }
 
+/// How many haircuts there are, and where one is tied.
+pub(crate) fn count() -> usize {
+    GROOMS.len()
+}
+
+pub(crate) fn tie(cut: usize) -> Option<Tie> {
+    GROOMS[cut].tie
+}
+
+/// Asset id of a haircut from the catalog or from the later ones.
+fn cut_name(index: usize) -> &'static str {
+    let first = crate::Feature::Hair.assets();
+    let later = &crate::Extra::Cut.names()[1..];
+    first.iter().chain(later).nth(index).expect("a haircut")
+}
+
 /// Grow the scalp hair of one head.
 pub(crate) fn grow(
     scalp: &Scalp,
@@ -198,7 +278,7 @@ pub(crate) fn grow(
     detail: Detail,
 ) -> (StrandMesh, Part) {
     let groom = &Groom::of(style);
-    let salt = crate::random::hash_seed(crate::Feature::Hair.assets()[style.index]);
+    let salt = crate::random::hash_seed(cut_name(style.index));
     let stylist = Stylist::new(
         scalp,
         style,
@@ -231,7 +311,13 @@ pub(crate) fn grow(
         }
         stylist.add_strand(&mut strands, &guides, slot, order < reduced);
     }
-    if let (Some(wrap), Some(bun)) = (&groom.bun, &head.bun) {
+    if let Some(cords) = &groom.cords {
+        stylist.cords(&mut strands, cords, detail);
+    }
+    if let Some(tail) = &groom.tail {
+        stylist.tails(&mut strands, tail, detail);
+    }
+    if let (Some(wrap), Some(bun)) = (&groom.bun, &head.knots[0]) {
         stylist.wrap_bun(&mut strands, wrap, bun, detail);
     }
     if let Some(braids) = &groom.braids {
@@ -276,9 +362,10 @@ impl<'a> Stylist<'a> {
                 }
             };
             let scalp_mm = (y - height) * 1000.0;
-            style.thickness_mm(scalp_mm, front_at(x, z)) * groom.volume_scale / 1000.0
+            let place = [x, y, z];
+            style.volume_mm(scalp_mm, front_at(x, z), place) * groom.volume_scale / 1000.0
         };
-        let falls = groom.gravity > 0.0;
+        let falls = groom.gravity > 0.0 || groom.tail.is_some();
         Self {
             map: HeadMap::new(
                 &scalp.map,
@@ -371,12 +458,24 @@ impl<'a> Stylist<'a> {
 
     /// Length (mm) of the cut at a root.
     fn length(&self, root: &Root) -> f64 {
-        let [top, fringe, side, back, nape] = self.groom.length;
+        self.cut_length(root, self.groom.length)
+    }
+
+    fn cut_length(&self, root: &Root, lengths: [f64; 5]) -> f64 {
+        let [top, fringe, side, back, nape] = lengths;
         let region = &root.region;
         let mut length = lerp(side, back, region.back);
         length = lerp(length, nape, region.nape);
         length = lerp(length, top, region.top);
         length = lerp(length, fringe, region.fringe);
+        if let Shape::Strip(half_width, _) = self.groom.shape {
+            let x = root.position[0].abs();
+            length = lerp(
+                length,
+                side,
+                smoothstep(half_width * 0.8, half_width * 1.2, x),
+            );
+        }
         if let Some(hem) = self.groom.hem {
             let lowest = root.position[1] - hem;
             length = length.min((lowest * 1000.0).max(side * 0.3));
@@ -405,6 +504,8 @@ impl<'a> Stylist<'a> {
             return 0.0;
         }
         let mut density = smoothstep(-2.5 * soft, 4.5 * soft, edge);
+        // A few fine hairs are left on a bare crown.
+        density *= lerp(0.03, 1.0, self.crown(root.position));
         let low = 1.0 - smoothstep(0.0, 45.0, above);
         density *= 1.0 - 0.82 * self.style.fade * root.region.off_front * low;
         // Bare line along the parting.
@@ -432,8 +533,21 @@ impl<'a> Stylist<'a> {
         density
     }
 
+    /// Hair that stays bound to its own tie: see [`Guide::group`].
+    fn group(&self, root: &Root) -> u8 {
+        match self.groom.comb {
+            Comb::HalfUp => self.gathered(root.position).into(),
+            Comb::Bun if self.head.knots[1].is_some() => (self.side(root.position) > 0.0).into(),
+            _ => 0,
+        }
+    }
+
+    fn crown(&self, place: Vec3) -> f64 {
+        self.style.crown(place)
+    }
+
     /// Combing direction at a point for a strand on `side` of the parting.
-    fn comb(&self, point: Vec3, side: f64) -> Vec3 {
+    fn comb(&self, point: Vec3, side: f64, group: u8) -> Vec3 {
         let [x, y, z] = point;
         let front = front_at(x, z);
         let top = smoothstep(0.345, 0.392, y);
@@ -466,7 +580,16 @@ impl<'a> Stylist<'a> {
                 lerp3(growth, [away, -0.45, -0.18], smoothstep(0.3, 0.37, y))
             }
             Comb::Tousled => lerp3(growth, [0.85, -0.3, 0.42], front_top * (1.0 - back)),
-            Comb::Long | Comb::LongSide => {
+            Comb::HalfUp if group == 1 => match self.knot(side) {
+                Some(knot) => sub(knot.base, point),
+                None => [0.0, 0.2, -1.0],
+            },
+            Comb::Crest => {
+                let offset = sub(point, HEAD_CENTER);
+                let radial = scale(offset, 1.0 / (length(offset) + 1e-9));
+                add(radial, [-x * 9.0, 0.25, 0.12 - 0.3 * back])
+            }
+            Comb::Long | Comb::LongSide | Comb::HalfUp => {
                 let away = side * 0.9 * lerp(0.2, 1.0, self.part_weight(y, z)) * (1.0 - back);
                 lerp3(
                     growth,
@@ -484,7 +607,7 @@ impl<'a> Stylist<'a> {
                 let radial = scale(offset, 1.0 / (length(offset) + 1e-9));
                 add(radial, [0.0, 0.35 * smoothstep(0.0, 0.7, front), 0.0])
             }
-            Comb::Bun => match &self.head.bun {
+            Comb::Bun => match self.knot(side) {
                 Some(bun) => sub(bun.base, point),
                 None => [0.0, 0.2, -1.0],
             },
@@ -504,17 +627,23 @@ impl<'a> Stylist<'a> {
 
     /// Grow a guide step by step through the combing field.
     fn grow_guide(&self, index: usize) -> Guide {
-        let groom = self.groom;
         let root = &self.scalp.roots[self.scalp.guides[index]];
-        let random = |salt: u32| hash_unit(self.seed, index as u32, self.salt ^ salt);
+        let length_mm = (self.length(root) * (1.0 + self.groom.jitter) * 1.12).max(1.5);
+        self.grow_from(root, index as u32, length_mm)
+    }
+
+    /// Grow a strand of a length (mm) from a root through the combing field.
+    fn grow_from(&self, root: &Root, index: u32, length_mm: f64) -> Guide {
+        let groom = self.groom;
+        let random = |salt: u32| hash_unit(self.seed, index, self.salt ^ salt);
         let (origin, normal) = self.root_frame(root);
-        let length_mm = (self.length(root) * (1.0 + groom.jitter) * 1.12).max(1.5);
+        let group = self.group(root);
         let steps = ((length_mm / (length_mm / 22.0).max(8.0)).ceil() as usize).clamp(3, 36);
         let total = length_mm / 1000.0;
         let step = total / steps as f64;
         let side = self.side(root.position);
 
-        let combed = self.comb(origin, side);
+        let combed = self.comb(origin, side, group);
         let tangent = sub(combed, scale(normal, dot(combed, normal)));
         let tangent = if length(tangent) < 1e-9 {
             [0.0, -1.0, 0.0]
@@ -544,6 +673,7 @@ impl<'a> Stylist<'a> {
             direction: scale(from_center, 1.0 / radius),
             radius,
             side,
+            group,
         };
         let mut point = origin;
         let mut heading = add(scale(tangent, lift_cos), scale(normal, lift_sin));
@@ -551,7 +681,7 @@ impl<'a> Stylist<'a> {
         for k in 1..=steps {
             let s = k as f64 * step;
             let up = normalize_or(sub(point, HEAD_CENTER), [0.0; 3]);
-            let mut flow = self.comb(point, side);
+            let mut flow = self.comb(point, side, group);
             if groom.tangent {
                 flow = sub(flow, scale(up, dot(flow, up)));
             }
@@ -620,14 +750,19 @@ impl<'a> Stylist<'a> {
             if guide.cut == f64::INFINITY {
                 let in_face =
                     point[1] < self.head.brow_top + 0.005 && front_at(point[0], point[2]) > 0.6;
-                let in_bun = groom.comb == Comb::Bun
+                let tied = groom.comb == Comb::Bun || group == 1;
+                let in_bun = tied
                     && self
-                        .head
-                        .bun
+                        .knot(side)
                         .is_some_and(|bun| length(sub(point, bun.center)) < bun.radius * 0.92);
                 // Short cuts are trimmed around the ears.
                 let on_ear = groom.hang <= 0.0 && s > 0.004 && self.map.over_ear(offset);
-                if in_face {
+                if in_face && groom.blunt {
+                    // Cut where it meets the line, not at the last step.
+                    let fell = (previous[1] - point[1]).max(1e-6);
+                    let over = (previous[1] - self.head.brow_top - 0.005) / fell;
+                    guide.cut = (s - step * (1.0 - over.clamp(0.0, 1.0))).max(step);
+                } else if in_face {
                     guide.cut = (s - step).max(step);
                 } else if in_bun {
                     guide.cut = s;
@@ -667,7 +802,7 @@ impl<'a> Stylist<'a> {
             let (origin, normal) = self.root_frame(root);
             let flat = |v: Vec3| normalize_or(sub(v, scale(normal, dot(v, normal))), [0.0; 3]);
             // Half with the comb, half as they grow: up and to the sides.
-            let combed = flat(self.comb(origin, self.side(root.position)));
+            let combed = flat(self.comb(origin, self.side(root.position), self.group(root)));
             let own = flat([origin[0] * 6.0, 1.0, 0.0]);
             let mut heading = flat(add(combed, own));
             let sideways = cross(normal, heading);
@@ -789,6 +924,10 @@ impl<'a> Stylist<'a> {
             wanted *= (1.0 - 0.13 * lock(0x19d6_99a5)) * (1.0 - 0.3 * thinned.powi(3));
         }
 
+        // Around a bare crown hair gets short and fine.
+        let kept = self.crown(root.position);
+        wanted *= lerp(0.45, 1.0, kept);
+        let group = self.group(root);
         let near = root.guides.map(|(guide, weight)| {
             let guide = guides[guide]
                 .as_ref()
@@ -796,7 +935,7 @@ impl<'a> Stylist<'a> {
             (
                 guide,
                 weight
-                    * if parted && guide.side != side {
+                    * if (parted && guide.side != side) || guide.group != group {
                         0.02
                     } else {
                         1.0
@@ -819,7 +958,11 @@ impl<'a> Stylist<'a> {
         }
         // Strands stopped by the face end at uneven lengths.
         if cut < wanted {
-            cut *= 0.7 + 0.3 * cut_draw;
+            cut *= if groom.blunt {
+                0.955 + 0.045 * cut_draw
+            } else {
+                0.7 + 0.3 * cut_draw
+            };
         }
         let total_length = wanted.min(cut).min(longest).max(0.0006);
 
@@ -830,7 +973,8 @@ impl<'a> Stylist<'a> {
             .iter()
             .map(|(guide, _)| rotation(guide.direction, up))
             .collect();
-        let leader = (0..blended).find(|&k| !parted || near[k].0.side == side);
+        let leader =
+            (0..blended).find(|&k| (!parted || near[k].0.side == side) && near[k].0.group == group);
         let clump = leader.map_or(0.0, |_| {
             let clump = groom.clump * (0.7 + 0.6 * clump_draw) * if baby { 0.2 } else { 1.0 };
             // Single hairs next to the face stay with their lock.
@@ -1017,6 +1161,17 @@ impl<'a> Stylist<'a> {
             0.6
         } else {
             lerp(1.0, 0.75, hairline)
+        } * lerp(0.6, 1.0, kept);
+        // Dyed locks: the shader colors the highest values.
+        let shade_draw = match self.style.streaked {
+            // The ends of tied hair are in the tail.
+            _ if groom.tail.is_some() && (group == 1 || groom.comb == Comb::Bun) => {
+                0.7 * shade_draw
+            }
+            true if lock(0x4a7c_15f3) < 0.34 => 0.72 + 0.28 * shade_draw,
+            true => 0.7 * shade_draw,
+            false if groom.tail.is_some() => 0.72 + 0.28 * shade_draw,
+            false => shade_draw,
         };
         let look = StrandLook {
             root: root.vertex(),
@@ -1048,6 +1203,12 @@ impl<'a> Stylist<'a> {
         for _ in 0..FINER {
             let [x, y, turn, random_shade, shorter, width]: [f64; 6] =
                 std::array::from_fn(|_| random.next());
+            // Of the same dye as the lock.
+            let random_shade = match self.style.streaked || groom.tail.is_some() {
+                true if shade_draw >= 0.72 => 0.72 + 0.28 * random_shade,
+                true => 0.7 * random_shade,
+                false => random_shade,
+            };
             let (x, y) = ((x - 0.5) * 2.0, (y - 0.5) * 2.0);
             let turn = (turn - 0.5) * 5.0;
             // Whole points: the end of the strand is cut, not squeezed.

@@ -22,6 +22,10 @@ vec3 sheenTint(vec3 albedo) {
   float level = max(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 1e-3);
   return mix(vec3(1.0), min(albedo / level, vec3(1.8)), 0.3);
 }
+// 1 for black hair of new faces, 0 from brown on.
+float blackness(vec3 albedo) {
+  return uStrandReal > 0.5 ? 1.0 - smoothstep(0.012, 0.05, dot(albedo, vec3(0.2126, 0.7152, 0.0722))) : 0.0;
+}
 // Marschner-style fibre scattering (in the spirit of the published real-time
 // approximations): R, TT and TRT longitudinal lobes around the half angle,
 // shifted by the cuticle tilt (R towards the root, TT and the coloured TRT
@@ -43,7 +47,10 @@ vec3 hairFibre(vec3 T, vec3 V, vec3 L, vec3 albedo, vec3 tt, vec3 trt, vec3 volu
   float x = 1.0 - sqrt(clamp(0.5 + 0.5 * dot(V, L), 0.0, 1.0));
   float x2 = x * x;
   float fresnel = 0.046 + 0.954 * x2 * x2 * x;
-  float r = fibreLobe(sum + 2.0 * shift, 1.6 * roughness) * 0.8 * cosHalfPhi * fresnel;
+  // That wide, the mirror of black hair would lie over it like a grey veil:
+  // it shines in narrow bands and stays black between them.
+  float black = blackness(albedo);
+  float r = fibreLobe(sum + 2.0 * shift, mix(1.6, 0.8, black) * roughness) * mix(0.8, 0.2, black) * cosHalfPhi * fresnel;
   vec3 transmitted = fibreLobe(sum - shift, roughness) * exp(-3.65 * cosPhi - 3.98) * tt * (1.0 - fresnel) * (1.0 - fresnel);
   vec3 internal = fibreLobe(sum - 3.0 * shift, 4.0 * roughness) * exp(3.0 * (cosPhi - 1.0)) * 0.7 * trt;
   float wrapped = clamp((dot(volumeNormal, L) + 0.5) / 1.5, 0.0, 1.0);
@@ -118,6 +125,25 @@ void main() {
   // Melanin differs from hair to hair, is densest at the roots and bleached
   // at the tips. Grey hairs have hardly any.
   vec3 sigma = mix(absorption(uHairPigment), absorption(uHairGrey), smoothstep(0.0, 1.0, greyShare));
+#ifdef STYLED
+  if (uHairDye.w > 0.5) {
+    vec3 dye = absorption(uHairDye.rgb);
+    // Over 5: only the hair that hangs from a tie has its ends in sight.
+    float where = uHairDye.w > 4.5 ? uHairDye.w - 5.0 : uHairDye.w;
+    float loose = uHairDye.w > 4.5 ? step(0.715, random) : 1.0;
+    if (where < 1.5) {
+      sigma = mix(sigma, dye, loose * smoothstep(0.42, 0.72, t + 0.16 * (fract(random * 9.7) - 0.5)));
+    } else if (where < 2.5) {
+      sigma = mix(sigma, dye, step(0.715, random) * smoothstep(0.03, 0.16, t) * 0.9);
+    } else if (where < 3.5) {
+      sigma = mix(sigma, dye, loose * smoothstep(0.12, 0.85, t + 0.22 * (fract(random * 9.7) - 0.5)));
+    } else {
+      vec3 place = vObject - uHairCenter;
+      float temple = smoothstep(0.045, 0.066, abs(place.x)) * (1.0 - smoothstep(0.045, 0.082, place.y));
+      sigma = mix(sigma, absorption(uHairGrey), step(fract(random * 5.7), temple * 0.85));
+    }
+  }
+#endif
   sigma *= 0.72 + 0.56 * fract(random * 3.71 + 0.5);
   sigma *= mix(1.3, 1.0, smoothstep(0.0, 0.3, t));
   sigma *= mix(1.0, 0.5, uHairFibre.x * (1.0 - greyShare) * smoothstep(0.4, 1.0, t));
@@ -155,7 +181,7 @@ void main() {
   // Ambient: studio SH on the volume normal (multiple scattering keeps the
   // mass warm) and a faint sheen of the studio around the fibre.
   vec3 fibreNormal = normalize(viewDirection - tangent * dot(viewDirection, tangent) + vec3(0.0, 0.0, 1e-4));
-  radiance += (pigment * shDiffuse(volumeView) * 0.75 + shDiffuse(reflect(-viewDirection, fibreNormal)) * sheenTint(pigment) * (brow() ? 0.002 : mix(0.008, 0.02, step(0.5, uStrandReal)))) * ambient;
+  radiance += (pigment * shDiffuse(volumeView) * 0.75 + shDiffuse(reflect(-viewDirection, fibreNormal)) * sheenTint(pigment) * (brow() ? 0.002 : mix(0.008, mix(0.02, 0.005, blackness(pigment)), step(0.5, uStrandReal)))) * ambient * uSurroundings;
   // Soft shoulder on HDR highlights so single MSAA samples cannot alias.
   float peak = max(max(radiance.r, radiance.g), radiance.b);
   if (peak > 2.5) radiance *= (2.5 + (peak - 2.5) / (1.0 + (peak - 2.5) / 2.5)) / peak;

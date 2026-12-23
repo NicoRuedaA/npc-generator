@@ -7,8 +7,8 @@ use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiTextureHandle, egui};
 use bevy_face::face_core::{MAX_AGE, MIN_AGE, Randomizer};
 use bevy_face::{
-    Camera as Viewpoint, Clothes, Expression, FacePlugin, Feature, Gaze, Kit, Lighting, Measure,
-    Portrait, Portraits, Pose, Presentation, Profile, Rgb, Stance, Trait,
+    Camera as Viewpoint, Clothes, Expression, Extra, FacePlugin, Feature, Gaze, Kit, Lighting,
+    Measure, Portrait, Portraits, Pose, Presentation, Profile, Rgb, Stance, Team, Trait,
 };
 
 use crate::batch::random_profile;
@@ -48,6 +48,7 @@ pub fn run() {
 enum Page {
     Editor,
     Gallery,
+    Team,
 }
 
 /// A picture on its way to a file.
@@ -65,6 +66,13 @@ struct Editor {
     /// Contents of the code box.
     code: String,
     gallery: Vec<(Profile, Handle<Image>)>,
+    /// The squad of the team page, and how to make another.
+    squad: Vec<(Profile, Handle<Image>)>,
+    team: Team,
+    /// Colors chosen for the team instead of its own.
+    team_kit: Option<Kit>,
+    /// Show the whole players.
+    team_bodies: bool,
     /// Contents of the box with codes for the gallery.
     codes: String,
     save_size: u32,
@@ -87,6 +95,10 @@ impl Default for Editor {
             preview: None,
             code: profile.to_string(),
             gallery: Vec::new(),
+            squad: Vec::new(),
+            team: Team::new(seed, Presentation::Masculine),
+            team_kit: None,
+            team_bodies: true,
             codes: String::new(),
             save_size: 1024,
             folder: "portraits".into(),
@@ -121,24 +133,36 @@ impl Editor {
         self.code = profile.to_string();
     }
 
-    fn fill_gallery(
-        &mut self,
-        profiles: Vec<Profile>,
-        portraits: &mut Portraits,
-        images: &mut Assets<Image>,
-        textures: &mut EguiContexts,
-    ) {
-        for (_, image) in self.gallery.drain(..) {
-            textures.remove_image(&image);
-        }
-        self.gallery = profiles
-            .into_iter()
-            .map(|profile| {
-                let portrait = Portrait::new(profile).sized(THUMBNAIL, THUMBNAIL);
-                (profile, portraits.request(images, portrait))
-            })
+    /// Write the codes of the squad to a file that [`Self::load_code`] and the
+    /// gallery can read.
+    fn save_team(&mut self) {
+        let codes: String = (self.squad.iter())
+            .map(|(profile, _)| format!("{profile}\n"))
             .collect();
+        let folder = PathBuf::from(&self.folder);
+        let path = folder.join(format!("team-{}.txt", self.team.seed));
+        let written = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, codes));
+        self.message = match written {
+            Ok(()) => format!("Saved {}", path.display()),
+            Err(error) => format!("Cannot save {}: {error}", path.display()),
+        };
     }
+}
+
+/// Ask for pictures of other faces in the place of some.
+fn fill(
+    shown: &mut Vec<(Profile, Handle<Image>)>,
+    wanted: Vec<Portrait>,
+    portraits: &mut Portraits,
+    images: &mut Assets<Image>,
+    textures: &mut EguiContexts,
+) {
+    for (_, image) in shown.drain(..) {
+        textures.remove_image(&image);
+    }
+    let pictures = (wanted.into_iter())
+        .map(|portrait| (portrait.profile, portraits.request(images, portrait)));
+    shown.extend(pictures);
 }
 
 /// Take the preview again whenever something changed.
@@ -223,6 +247,7 @@ fn show(
         ui.horizontal(|ui| {
             ui.selectable_value(&mut editor.page, Page::Editor, "Editor");
             ui.selectable_value(&mut editor.page, Page::Gallery, "Gallery");
+            ui.selectable_value(&mut editor.page, Page::Team, "Team");
             ui.separator();
             ui.label(&editor.message);
         });
@@ -243,6 +268,11 @@ fn show(
         Page::Gallery => {
             egui::CentralPanel::default().show(&mut screen, |ui| {
                 gallery(ui, editor, &mut portraits, &mut images, &mut contexts);
+            });
+        }
+        Page::Team => {
+            egui::CentralPanel::default().show(&mut screen, |ui| {
+                team(ui, editor, &mut portraits, &mut images, &mut contexts);
             });
         }
     }
@@ -371,6 +401,90 @@ fn body_controls(ui: &mut egui::Ui, portrait: &mut Portrait, profile: &mut Profi
     }
 }
 
+/// The options that new players have besides the traits, in groups.
+const OPTIONS: [(&str, &[Extra]); 5] = [
+    (
+        "Hair and beard",
+        &[
+            Extra::Cut,
+            Extra::Sideburns,
+            Extra::Highlights,
+            Extra::HighlightColor,
+            Extra::Baldness,
+            Extra::BeardCut,
+            Extra::BeardTone,
+        ],
+    ),
+    (
+        "Marks",
+        &[
+            Extra::TattooRight,
+            Extra::TattooLeft,
+            Extra::TattooLeg,
+            Extra::TattooNeck,
+            Extra::TattooInk,
+            Extra::ScarPlace,
+            Extra::Vitiligo,
+        ],
+    ),
+    (
+        "Accessories",
+        &[Extra::Earrings, Extra::Headband, Extra::Lenses],
+    ),
+    (
+        "Kit",
+        &[
+            Extra::Number,
+            Extra::Role,
+            Extra::Design,
+            Extra::Sleeves,
+            Extra::Shorts,
+            Extra::Socks,
+            Extra::Crest,
+            Extra::CrestParts,
+            Extra::CrestSymbol,
+        ],
+    ),
+    (
+        "Street clothes",
+        &[
+            Extra::StreetTop,
+            Extra::StreetColor,
+            Extra::StreetPattern,
+            Extra::StreetBottom,
+            Extra::BottomColor,
+            Extra::StreetShoes,
+        ],
+    ),
+];
+
+fn options(ui: &mut egui::Ui, profile: &mut Profile) {
+    for (group, items) in OPTIONS {
+        ui.collapsing(group, |ui| {
+            egui::Grid::new(group).num_columns(2).show(ui, |ui| {
+                for &item in items {
+                    let names: Vec<_> = (0..item.count())
+                        .map(|value| value_name(&item.label(value)))
+                        .collect();
+                    let selected = usize::from(profile.extra(item));
+                    let active = profile.is_extra_active(item);
+                    if let Some(value) = choice(ui, &title(item.key()), &names, selected, active) {
+                        *profile = profile.with_extra(item, value as u8);
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn color_button(ui: &mut egui::Ui, color: &mut Rgb) {
+    let mut channels = color.channels();
+    if ui.color_edit_button_srgb(&mut channels).changed() {
+        let [r, g, b] = channels.map(u32::from);
+        *color = Rgb(r << 16 | g << 8 | b);
+    }
+}
+
 fn controls(
     ui: &mut egui::Ui,
     editor: &mut Editor,
@@ -433,14 +547,14 @@ fn controls(
         } = profile.kit();
         for (label, color) in [("Jersey", &mut primary), ("Collar", &mut secondary)] {
             ui.label(label);
-            let mut channels = color.channels();
-            if ui.color_edit_button_srgb(&mut channels).changed() {
-                let [r, g, b] = channels.map(u32::from);
-                *color = Rgb(r << 16 | g << 8 | b);
-            }
+            color_button(ui, color);
             ui.end_row();
         }
-        profile = profile.with_kit(Kit { primary, secondary });
+        // Classic faces keep their code: nothing is set that did not change.
+        let kit = Kit { primary, secondary };
+        if kit != profile.kit() {
+            profile = profile.with_kit(kit);
+        }
         let names = Expression::ALL.map(|value| title(value.key()));
         let shown = editor.portrait.expression;
         let current = Expression::ALL.iter().position(|value| *value == shown);
@@ -454,6 +568,8 @@ fn controls(
             editor.portrait.gaze = Gaze::ALL[index];
         }
     });
+    ui.separator();
+    options(ui, &mut profile);
     ui.separator();
     if let Some(variation) = profile.variation().copied() {
         egui::Grid::new("levels").num_columns(2).show(ui, |ui| {
@@ -551,23 +667,117 @@ fn gallery(
         }
     });
     if let Some(profiles) = profiles {
-        editor.fill_gallery(profiles, portraits, images, textures);
+        let wanted = (profiles.into_iter())
+            .map(|profile| Portrait::new(profile).sized(THUMBNAIL, THUMBNAIL))
+            .collect();
+        fill(&mut editor.gallery, wanted, portraits, images, textures);
     }
+    if let Some(profile) = pictures(ui, &editor.gallery, [180.0, 180.0], textures) {
+        editor.open(profile);
+    }
+}
+
+/// Pictures of players side by side; returns the one that was clicked.
+fn pictures(
+    ui: &mut egui::Ui,
+    shown: &[(Profile, Handle<Image>)],
+    size: [f32; 2],
+    textures: &mut EguiContexts,
+) -> Option<Profile> {
     let mut opened = None;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for (profile, image) in &editor.gallery {
+                for (profile, image) in shown {
                     let texture = textures.add_image(EguiTextureHandle::Strong(image.clone()));
-                    let picture = egui::Image::new((texture, egui::vec2(180.0, 180.0)));
+                    let picture = egui::Image::new((texture, size.into()));
                     if ui.add(picture.sense(egui::Sense::click())).clicked() {
                         opened = Some(*profile);
                     }
                 }
             });
         });
-    if let Some(profile) = opened {
+    opened
+}
+
+/// A squad with one kit, to look at, edit and save.
+fn team(
+    ui: &mut egui::Ui,
+    editor: &mut Editor,
+    portraits: &mut Portraits,
+    images: &mut Assets<Image>,
+    textures: &mut EguiContexts,
+) {
+    let mut again = editor.squad.is_empty();
+    ui.horizontal(|ui| {
+        if ui.button("New team").clicked() {
+            editor.team.seed = editor.random.next_u32();
+            again = true;
+        }
+        let shown = editor.team.presentation;
+        for (value, name) in &PRESENTATIONS[..2] {
+            ui.selectable_value(&mut editor.team.presentation, *value, *name);
+        }
+        again |= shown != editor.team.presentation;
+        ui.separator();
+        let mut bodies = editor.team_bodies;
+        ui.checkbox(&mut bodies, "Whole body");
+        again |= bodies != editor.team_bodies;
+        editor.team_bodies = bodies;
+        ui.separator();
+        let usual = (editor.squad.first()).map(|(profile, _)| profile.kit());
+        let mut own = editor.team_kit.is_some();
+        if ui.checkbox(&mut own, "Choose colors").changed() {
+            editor.team_kit = usual.filter(|_| own);
+            again = true;
+        }
+        if let Some(kit) = &mut editor.team_kit {
+            let before = *kit;
+            color_button(ui, &mut kit.primary);
+            color_button(ui, &mut kit.secondary);
+            again |= before != *kit;
+        }
+    });
+    ui.horizontal(|ui| {
+        let before = (editor.team.players, editor.team.ages);
+        let team = &mut editor.team;
+        ui.label("Players");
+        ui.add(egui::DragValue::new(&mut team.players).range(1..=40));
+        ui.label("Ages");
+        ui.add(egui::DragValue::new(&mut team.ages.0).range(MIN_AGE..=team.ages.1));
+        ui.add(egui::DragValue::new(&mut team.ages.1).range(team.ages.0..=MAX_AGE));
+        again |= before != (team.players, team.ages);
+        ui.separator();
+        ui.label("Folder");
+        ui.add(egui::TextEdit::singleline(&mut editor.folder).desired_width(160.0));
+        if ui.button("Save codes").clicked() {
+            editor.save_team();
+        }
+        ui.label("Click a player to edit it.");
+    });
+    if again {
+        editor.team.kit = editor.team_kit;
+        let bodies = editor.team_bodies;
+        let wanted = (editor.team.profiles().into_iter())
+            .map(|profile| {
+                let portrait = Portrait::new(profile).sized(THUMBNAIL, THUMBNAIL);
+                match bodies {
+                    true => portrait
+                        .standing(Clothes::Kit, Pose::Standing)
+                        .sized(THUMBNAIL / 2, THUMBNAIL),
+                    false => portrait,
+                }
+            })
+            .collect();
+        fill(&mut editor.squad, wanted, portraits, images, textures);
+    }
+    let size = match editor.team_bodies {
+        true => [130.0, 260.0],
+        false => [180.0, 180.0],
+    };
+    if let Some(profile) = pictures(ui, &editor.squad, size, textures) {
+        editor.portrait.stance = editor.team_bodies.then(Stance::default);
         editor.open(profile);
     }
 }
@@ -587,6 +797,14 @@ mod tests {
         editor.load_code();
         assert_eq!(editor.portrait.profile, profile);
         assert!(!editor.message.is_empty());
+    }
+
+    #[test]
+    fn every_option_has_a_control() {
+        for item in Extra::ALL {
+            let shown = OPTIONS.iter().filter(|(_, items)| items.contains(item));
+            assert_eq!(shown.count(), 1, "{}", item.key());
+        }
     }
 
     #[test]

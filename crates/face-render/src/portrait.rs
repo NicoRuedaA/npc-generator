@@ -392,9 +392,10 @@ impl Renderer {
     fn draw_into(&self, model: &FaceModel, view: View, targets: &Targets) -> wgpu::Texture {
         let FaceModel { face, occlusion } = model;
         let standing = face.standing.as_ref();
-        let (programs, pipelines) = match face.varied {
-            true => (&self.programs.real, &self.pipelines.real),
-            false => (&self.programs.classic, &self.pipelines.classic),
+        let (programs, pipelines) = match (face.varied, face.styled) {
+            (true, true) => (&self.programs.styled, &self.pipelines.styled),
+            (true, false) => (&self.programs.real, &self.pipelines.real),
+            (false, _) => (&self.programs.classic, &self.pipelines.classic),
         };
         let lens = Lens::new(&view, standing.map(|player| player.extent));
         let photographed = face.varied.then(|| view.lighting.photographed());
@@ -677,6 +678,8 @@ impl Renderer {
             view_of(&self.skin_scan.hats),
             view_of(&self.skin_scan.wrinkles),
             view_of(&self.skin_scan.fabrics),
+            view_of(&self.skin_scan.marks),
+            view_of(&self.skin_scan.more_irises),
         ];
         let [mesh_bindings, hair_bindings, paper_bindings] =
             [&programs.mesh, &programs.hair, &programs.background]
@@ -900,9 +903,10 @@ impl Renderer {
         detail: StrandDetail,
         lashes: bool,
     ) -> Vec<Draw<'a>> {
-        let pipelines = match face.varied {
-            true => &self.pipelines.real,
-            false => &self.pipelines.classic,
+        let pipelines = match (face.varied, face.styled) {
+            (true, true) => &self.pipelines.styled,
+            (true, false) => &self.pipelines.real,
+            (false, _) => &self.pipelines.classic,
         };
         let mut look = face.look.clone();
         look.adopt(common)

@@ -1,8 +1,8 @@
 use std::f64::consts::TAU;
 
 use super::{
-    BeardSpot, CLEARANCE, FacialHair, Follicle, KIND_FINE, KIND_STRAY, KIND_TERMINAL, Skin, draws,
-    turn,
+    BeardSpot, CLEARANCE, FacialHair, Follicle, KIND_FINE, KIND_STRAY, KIND_TERMINAL, Skin, Zone,
+    draws, turn,
     walker::{resample, smooth},
 };
 use crate::appearance::BeardStyle;
@@ -42,6 +42,10 @@ pub(super) struct Groom {
     wave: Option<[f64; 2]>,
     full: bool,
     goatee: bool,
+    outline: Outline,
+    /// How far the sideburns come down in front of the ears: height (mm) over
+    /// the mouth. `None` leaves them to the haircut.
+    sideburns: Option<f64>,
     /// Raises the cheek line and lowers the neckline (mm).
     reach: f64,
     edge_jitter: f64,
@@ -57,6 +61,20 @@ pub(super) struct Groom {
     /// Bare patches, 0..1, and their place.
     patchiness: f64,
     patches: u32,
+}
+
+/// Parts of a beard that the fields for full beards and goatees do not draw.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outline {
+    Usual,
+    /// A tuft under the lower lip.
+    SoulPatch,
+    /// Full, and shorter and thinner towards the ears.
+    Faded,
+    /// A moustache that comes down beside the mouth.
+    Horseshoe,
+    /// Moustache, tuft and the edge of the chin.
+    Anchor,
 }
 
 const FOLLOW: f64 = 0.35;
@@ -80,6 +98,8 @@ const BASE: Groom = Groom {
     wave: None,
     full: true,
     goatee: true,
+    outline: Outline::Usual,
+    sideburns: None,
     reach: 0.0,
     edge_jitter: 2.6,
     stray: 0.012,
@@ -94,8 +114,25 @@ const BASE: Groom = Groom {
     patches: 0,
 };
 
-/// Grooms of the [`crate::Feature::Beard`] values after "none".
-static GROOMS: [Groom; 7] = [
+/// Hair in front of the ears on a shaved face.
+const SIDEBURNS: Groom = Groom {
+    full: false,
+    goatee: false,
+    moustache: false,
+    density: 0.85,
+    fill: 0.34,
+    segments: 3,
+    length: [6.0, 6.0, 6.0, 6.0, 6.0],
+    angle_jitter: 9.0,
+    lift: [16.0, 28.0],
+    height: 1.6,
+    width: 0.052,
+    ..BASE
+};
+
+/// Grooms of the [`crate::Feature::Beard`] values after "none", and then of
+/// the [`crate::Extra::BeardCut`] ones.
+static GROOMS: [Groom; 11] = [
     // Three-day stubble
     Groom {
         stubble: true,
@@ -233,11 +270,97 @@ static GROOMS: [Groom; 7] = [
         follicles: 0.35,
         ..BASE
     },
+    // Soul patch
+    Groom {
+        outline: Outline::SoulPatch,
+        moustache: false,
+        full: false,
+        goatee: false,
+        density: 0.95,
+        fill: 0.5,
+        segments: 4,
+        length: [7.0, 7.0, 7.5, 7.0, 7.0],
+        lift: [18.0, 30.0],
+        height: 2.0,
+        width: 0.054,
+        edge_jitter: 1.6,
+        underlay: 0.42,
+        ..BASE
+    },
+    // Faded beard
+    Groom {
+        outline: Outline::Faded,
+        density: 0.9,
+        fill: 0.3,
+        segments: 4,
+        length: [8.0, 11.0, 15.0, 9.0, 5.0],
+        jitter: 0.22,
+        lift: [22.0, 36.0],
+        height: 4.6,
+        width: 0.058,
+        clump: 0.36,
+        reach: 3.0,
+        edge_jitter: 1.6,
+        underlay: 0.46,
+        follicles: 0.35,
+        ..BASE
+    },
+    // Moustache down to the jaw
+    Groom {
+        outline: Outline::Horseshoe,
+        full: false,
+        goatee: false,
+        density: 0.95,
+        fill: 0.8,
+        segments: 6,
+        length: [11.0, 11.0, 11.0, 13.0, 9.0],
+        angle_jitter: 9.0,
+        lift: [16.0, 28.0],
+        height: 3.0,
+        clump: 0.5,
+        frizz: 0.4,
+        edge_jitter: 1.8,
+        underlay: 0.44,
+        ..BASE
+    },
+    // Anchor
+    Groom {
+        outline: Outline::Anchor,
+        full: false,
+        goatee: false,
+        density: 0.9,
+        fill: 0.55,
+        segments: 3,
+        length: [5.0, 5.0, 6.5, 6.0, 4.0],
+        angle_jitter: 9.0,
+        lift: [18.0, 30.0],
+        height: 1.8,
+        width: 0.054,
+        edge_jitter: 1.5,
+        underlay: 0.42,
+        follicles: 0.35,
+        ..BASE
+    },
 ];
 
 /// How a beard is cut; `None` without a beard.
 pub(super) fn groom(style: &BeardStyle) -> Option<Groom> {
-    let mut groom = *GROOMS.get(style.index.checked_sub(1)?)?;
+    let groom = *GROOMS.get(style.index.checked_sub(1)?)?;
+    Some(personal(groom, style))
+}
+
+/// How sideburns are cut; `None` when they end where the haircut does.
+pub(super) fn sideburns(style: &BeardStyle) -> Option<Groom> {
+    let groom = Groom {
+        sideburns: Some(style.sideburns?),
+        ..SIDEBURNS
+    };
+    let mut groom = personal(groom, style);
+    groom.patchiness = 0.0;
+    Some(groom)
+}
+
+fn personal(mut groom: Groom, style: &BeardStyle) -> Groom {
     // Longer hair also stands further from the skin.
     groom.length = groom.length.map(|length| length * style.length_scale);
     groom.height *= style.length_scale.sqrt();
@@ -254,12 +377,14 @@ pub(super) fn groom(style: &BeardStyle) -> Option<Groom> {
             groom.segments += 2;
         }
     }
-    Some(groom)
+    groom
 }
 
 /// Root tint and stubble darkening of the skin under the beard.
 pub(crate) fn underlay(style: &BeardStyle) -> [f64; 2] {
-    groom(style).map_or([0.0; 2], |groom| [groom.underlay, groom.follicles])
+    groom(style)
+        .or_else(|| sideburns(style))
+        .map_or([0.0; 2], |groom| [groom.underlay, groom.follicles])
 }
 
 impl Groom {
@@ -309,14 +434,59 @@ impl Groom {
                 * (1.0 - smoothstep(4.0, 10.0, dy));
             goatee = chin.max(link);
         }
+        // The later outlines, in millimeters from the mouth.
+        let tuft = |half: f64, low: f64| {
+            (1.0 - smoothstep(half - 1.5, half + 2.0, adx + jitter * 0.3))
+                * smoothstep(low - 5.0, low, dy)
+                * (1.0 - smoothstep(-10.0, -7.0, dy))
+        };
+        match self.outline {
+            Outline::Usual => {}
+            Outline::Faded => full *= lerp(0.12, 1.0, smoothstep(0.10, 0.52, front)),
+            Outline::SoulPatch => goatee = tuft(6.5, -21.0),
+            Outline::Horseshoe => {
+                let link = (1.0
+                    - smoothstep(3.2, 6.8, (adx - 24.5 - dy * 0.06).abs() + jitter * 0.3))
+                    * smoothstep(-47.0, -39.0, dy)
+                    * (1.0 - smoothstep(6.0, 12.0, dy));
+                goatee = link;
+            }
+            Outline::Anchor => {
+                let edge = -45.0 + 13.0 * (adx / 27.0).powi(2);
+                let strap = (1.0 - smoothstep(3.4, 6.2, (dy - edge).abs() + jitter * 0.3))
+                    * (1.0 - smoothstep(25.0, 31.0, adx));
+                goatee = strap.max(tuft(3.6, -42.0));
+                // Thin, and apart from the rest.
+                moustache *= 1.0 - smoothstep(14.5, 17.5, dy + jitter * 0.3);
+            }
+        }
+        let mut sideburn = 0.0;
+        if let Some(low) = self.sideburns {
+            let strip = smoothstep(0.03, 0.09, front) * (1.0 - smoothstep(0.40, 0.49, front));
+            // Shaved under it, unless the beard goes on from there.
+            let end = smoothstep(
+                low - 2.5,
+                low + 2.0,
+                dy + jitter * 0.4 - 14.0 * (front - 0.2),
+            );
+            sideburn = strip * end;
+        }
         let facing = smoothstep(0.55, 0.8, front);
         let off_lip = 1.0 - smoothstep(0.14, 0.34, lip);
         let density = full.max(facing * moustache.max(goatee)) * off_lip;
-        (density * self.patch(spot)).clamp(0.0, 1.0)
+        (density * self.patch(spot)).max(sideburn).clamp(0.0, 1.0)
     }
 }
 
 impl Groom {
+    /// Length at a place compared with that of its region.
+    fn trim(&self, spot: &BeardSpot) -> f64 {
+        match self.outline {
+            Outline::Faded => lerp(0.16, 1.0, smoothstep(0.12, 0.62, spot.front)),
+            _ => 1.0,
+        }
+    }
+
     /// Share of the hair that is left in uneven growth, mostly on the cheeks
     /// and at the corners of the mouth.
     fn patch(&self, spot: &BeardSpot) -> f64 {
@@ -414,6 +584,7 @@ struct Grown {
 
 struct Barber<'a> {
     hair: &'a FacialHair,
+    zone: &'a Zone<BeardSpot>,
     groom: Groom,
     skin: &'a Skin<'a>,
     bust: &'a Bust,
@@ -434,10 +605,11 @@ impl Barber<'_> {
         let groom = &self.groom;
         let fields = &self.hair.fields;
         let spot = &follicle.spot;
-        let mut walker = self.skin.walker(&self.hair.beard, follicle);
+        let mut walker = self.skin.walker(self.zone, follicle);
         let (root, normal) = walker.point();
         let regions = Regions::at(spot.dx, spot.dy, spot.upper, spot.lower, normal[1]);
         let length = regions.length_mm(groom)
+            * groom.trim(spot)
             * (1.0 + (draws.length - 0.5) * 2.0 * groom.jitter)
             * length_scale
             / 1000.0;
@@ -543,7 +715,7 @@ impl Barber<'_> {
 
     fn stub(&self, strands: &mut StrandBuilder, slot: usize, reduced: bool, salt: u32) {
         let groom = &self.groom;
-        let zone = &self.hair.beard;
+        let zone = self.zone;
         let follicle = &zone.follicles[slot];
         let spot = &follicle.spot;
         let [length_draw, lift, angle, fine, width, random]: [f64; 6] =
@@ -575,7 +747,7 @@ impl Barber<'_> {
     }
 
     fn place(&self, follicle: &Follicle<BeardSpot>) -> (Vec3, Vec3) {
-        let corners = self.hair.beard.patch.triangles[follicle.triangle];
+        let corners = self.zone.patch.triangles[follicle.triangle];
         surface_point(
             self.skin.positions,
             self.skin.normals,
@@ -587,32 +759,57 @@ impl Barber<'_> {
 
 impl FacialHair {
     pub fn beard(&self, style: &BeardStyle, skin: &Skin, bust: &Bust) -> StrandMesh {
-        let Some(groom) = groom(style) else {
-            return StrandMesh::default();
-        };
-        // The same follicles whatever the style.
-        let salt = hash_seed("beard");
-        let barber = Barber {
-            hair: self,
-            groom,
-            skin,
-            bust,
-        };
+        let mut strands = StrandBuilder::default();
+        let mut finish = None;
+        if let Some(groom) = groom(style) {
+            finish = Some((groom.tip_fade, groom.roughness));
+            let barber = Barber {
+                hair: self,
+                zone: &self.beard,
+                groom,
+                skin,
+                bust,
+            };
+            // The same follicles whatever the style.
+            barber.plant(&mut strands, hash_seed("beard"), style.varied);
+        }
+        if let Some(mut groom) = sideburns(style) {
+            finish = finish.or(Some((groom.tip_fade, groom.roughness)));
+            // Leaders of the locks are in the other zone.
+            groom.clump = 0.0;
+            let barber = Barber {
+                hair: self,
+                zone: &self.sideburns,
+                groom,
+                skin,
+                bust,
+            };
+            barber.plant(&mut strands, hash_seed("sideburns"), style.varied);
+        }
+        match finish {
+            Some((tip_fade, roughness)) => strands.finish(tip_fade, roughness),
+            None => StrandMesh::default(),
+        }
+    }
+}
+
+impl Barber<'_> {
+    fn plant(&self, strands: &mut StrandBuilder, salt: u32, varied: bool) {
+        let (barber, groom, skin) = (self, self.groom, self.skin);
         let fill = groom.fill * lerp(0.6, 1.0, groom.density);
-        let accepted = self.beard.accept(
+        let accepted = self.zone.accept(
             skin,
             salt,
             |spot| groom.density_at(spot) * fill,
             |follicle| barber.above_collar(barber.place(follicle).0),
         );
-        let mut strands = StrandBuilder::default();
-        let mut seeds: Vec<Option<Option<Vec<Vec3>>>> = vec![None; self.clump_seeds.len()];
+        let mut seeds: Vec<Option<Option<Vec<Vec3>>>> = vec![None; self.hair.clump_seeds.len()];
         for (slot, reduced) in accepted {
             if groom.stubble {
-                barber.stub(&mut strands, slot, reduced, salt);
+                barber.stub(strands, slot, reduced, salt);
                 continue;
             }
-            let follicle = &self.beard.follicles[slot];
+            let follicle = &self.zone.follicles[slot];
             let d: [f64; 16] = draws(skin.seed, slot, salt);
             let [fine, stray, width, clump, random] = [d[11], d[12], d[13], d[14], d[15]];
             let fine = fine < groom.fine;
@@ -640,7 +837,7 @@ impl FacialHair {
             if groom.clump > 0.0
                 && !stray
                 && points.len() == groom.segments + 1
-                && let Some(seed) = self.clump_of[slot]
+                && let Some(seed) = self.hair.clump_of[slot]
                 && let Some(leader) = seeds[seed].get_or_insert_with(|| barber.grow_seed(seed))
             {
                 let strength = groom.clump * (0.6 + 0.8 * clump) * if fine { 0.4 } else { 1.0 };
@@ -658,7 +855,7 @@ impl FacialHair {
                 }
             }
             resample(&mut points, groom.segments + 1);
-            if style.varied {
+            if varied {
                 smooth(&mut points);
             }
             let (kind, width_scale) = match (fine, stray) {
@@ -667,7 +864,7 @@ impl FacialHair {
                 _ => (KIND_TERMINAL, 1.0),
             };
             let look = StrandLook {
-                root: self.beard.vertex(follicle),
+                root: self.zone.vertex(follicle),
                 random,
                 kind,
                 half_width: groom.width / 1000.0 * (0.8 + 0.4 * width) * width_scale,
@@ -676,6 +873,5 @@ impl FacialHair {
             };
             strands.add(reduced, &points, look, None);
         }
-        strands.finish(groom.tip_fade, groom.roughness)
     }
 }

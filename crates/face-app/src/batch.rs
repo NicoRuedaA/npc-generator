@@ -9,6 +9,7 @@ use std::time::Instant;
 use bevy_face::face_core::{Detail, FaceGenerator, Randomizer};
 use bevy_face::face_render::{Camera, Framing, Renderer, View, headless};
 use bevy_face::{Expression, Gaze, Lighting, Presentation, Profile};
+use bevy_face::{Feature, Kit, Team};
 use body_core::{BodyGenerator, Clothes, Look, Pose};
 
 use crate::files::{file_name, parse_codes, save_png};
@@ -20,6 +21,9 @@ pub struct Options {
     /// Random faces to make when there is no file with codes.
     pub count: usize,
     pub seed: u32,
+    /// A squad of so many players instead of `count` faces.
+    pub team: Option<usize>,
+    pub wanted: Wanted,
     pub codes: Option<PathBuf>,
     pub lighting: Lighting,
     pub camera: Camera,
@@ -30,6 +34,68 @@ pub struct Options {
     pub body: bool,
     pub clothes: Clothes,
     pub pose: Pose,
+}
+
+/// What random players have to be like.
+#[derive(Clone, Debug, Default)]
+pub struct Wanted {
+    pub presentation: Option<Presentation>,
+    /// Youngest and oldest.
+    pub ages: Option<(u8, u8)>,
+    /// First and last skin tone, from 1 to 8.
+    pub skin: Option<(u32, u32)>,
+    /// Beginning of the name of the haircut, or `shaved`.
+    pub hair: Option<String>,
+    pub kit: Option<Kit>,
+}
+
+impl Wanted {
+    fn suits(&self, profile: &Profile) -> bool {
+        let tone = profile.get(Feature::Skin) + 1;
+        let skin = self.skin.is_none_or(|(a, b)| (a..=b).contains(&tone));
+        let hair = self.hair.as_ref().is_none_or(|wanted| {
+            let name = profile.haircut_name().unwrap_or("hair/shaved");
+            name["hair/".len()..].starts_with(wanted.as_str())
+        });
+        skin && hair
+    }
+
+    /// A random player like that.
+    fn player(&self, random: &mut Randomizer) -> Option<Profile> {
+        /// The rarest haircut on one skin tone is one in some thousands.
+        const TRIES: usize = 200_000;
+        (0..TRIES).find_map(|_| {
+            let mut profile = random_profile(random);
+            if let Some(presentation) = self.presentation {
+                profile = Profile::new(profile.seed(), profile.age(), presentation);
+            }
+            if let Some((youngest, oldest)) = self.ages {
+                // Spread as the usual ages, from 17 to 58.
+                let share = f64::from(profile.age() - 17) / 42.0;
+                let age = youngest + (share * f64::from(oldest - youngest + 1)) as u8;
+                profile = Profile::new(profile.seed(), age.min(oldest), profile.presentation());
+            }
+            if let Some(kit) = self.kit {
+                profile = profile.with_kit(kit);
+            }
+            self.suits(&profile).then_some(profile)
+        })
+    }
+
+    fn team(&self, seed: u32, players: usize) -> Team {
+        // Half of the squads are of men.
+        let presentation = self.presentation.unwrap_or(match seed % 2 {
+            0 => Presentation::Feminine,
+            _ => Presentation::Masculine,
+        });
+        let team = Team::new(seed, presentation);
+        Team {
+            players,
+            ages: self.ages.unwrap_or(team.ages),
+            kit: self.kit,
+            ..team
+        }
+    }
 }
 
 /// A random face with a random age and presentation.
@@ -47,10 +113,23 @@ pub fn random_profile(random: &mut Randomizer) -> Profile {
 
 fn profiles(options: &Options) -> Result<Vec<Profile>, Box<dyn Error>> {
     let Some(path) = &options.codes else {
-        let mut random = Randomizer::new(options.seed);
-        return Ok((0..options.count)
-            .map(|_| random_profile(&mut random))
-            .collect());
+        let wanted = &options.wanted;
+        let profiles = match options.team {
+            Some(players) => wanted
+                .team(options.seed, players)
+                .profiles_where(|profile| wanted.suits(profile))
+                .into_iter()
+                .map(|profile| wanted.suits(&profile).then_some(profile))
+                .collect(),
+            None => {
+                let mut random = Randomizer::new(options.seed);
+                (0..options.count)
+                    .map(|_| wanted.player(&mut random))
+                    .collect()
+            }
+        };
+        let profiles: Option<_> = profiles;
+        return Ok(profiles.ok_or("no player is like that: change --skin or --hair")?);
     };
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
@@ -108,7 +187,9 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             let sender = face_sender.clone();
             scope.spawn(|| {
                 let sender = sender;
-                while let Some(profile) = profiles.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while let index = next.fetch_add(1, Ordering::Relaxed)
+                    && let Some(profile) = profiles.get(index)
+                {
                     // Drawing stopped after an error.
                     let expression = options.expression.unwrap_or(Expression::of(profile));
                     let gaze = options.gaze.unwrap_or(Gaze::of(profile));
@@ -129,7 +210,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             (face, None)
                         }
                     };
-                    if sender.send(player).is_err() {
+                    if sender.send((index, player)).is_err() {
                         break;
                     }
                 }
@@ -152,18 +233,12 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             });
         }
         let pictures = picture_sender;
-        let positions: std::collections::HashMap<_, _> = profiles
-            .iter()
-            .enumerate()
-            .map(|(index, profile)| (*profile, index))
-            .collect();
         let faces = faces;
-        for (done, (face, body)) in faces.iter().enumerate() {
+        for (done, (index, (face, body))) in faces.iter().enumerate() {
             let model = match &body {
                 Some((body, scale)) => renderer.load_figure(&face, body, *scale),
                 None => renderer.load(&face),
             };
-            let index = positions[&face.profile];
             drop((face, body));
             let portrait = renderer.draw(&model, view);
             let pixels = renderer.read(&portrait).wait(&device)?;
@@ -190,4 +265,44 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         options.output.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn players_are_as_wanted() {
+        let wanted = Wanted {
+            presentation: Some(Presentation::Feminine),
+            ages: Some((18, 35)),
+            skin: Some((6, 8)),
+            hair: Some("box-braids".into()),
+            kit: None,
+        };
+        let mut random = Randomizer::new(5);
+        for _ in 0..20 {
+            let player = wanted.player(&mut random).unwrap();
+            assert_eq!(player.presentation(), Presentation::Feminine);
+            assert!((18..=35).contains(&player.age()));
+            assert!((5..=7).contains(&player.get(Feature::Skin)));
+            assert_eq!(player.haircut_name(), Some("hair/box-braids-01"));
+        }
+        let nobody = Wanted {
+            hair: Some("no such cut".into()),
+            ..Wanted::default()
+        };
+        assert!(nobody.player(&mut random).is_none());
+    }
+
+    #[test]
+    fn without_filters_the_faces_stay() {
+        let (mut a, mut b) = (Randomizer::new(3), Randomizer::new(3));
+        for _ in 0..20 {
+            assert_eq!(
+                Wanted::default().player(&mut a),
+                Some(random_profile(&mut b))
+            );
+        }
+    }
 }

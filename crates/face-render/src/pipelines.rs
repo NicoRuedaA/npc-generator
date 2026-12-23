@@ -156,6 +156,7 @@ pub struct Pipelines {
     /// For the codes of the original program.
     pub classic: LookPipelines,
     pub real: LookPipelines,
+    pub styled: LookPipelines,
     pub light_shadows: ShadowPipelines,
     pub occlusion_shadows: ShadowPipelines,
     pub occlusion: wgpu::RenderPipeline,
@@ -319,6 +320,7 @@ impl Pipelines {
                 &[
                     nearest, linear, compare, plain, shadow, plain, shadow, smooth, smooth, smooth,
                     smooth, linear, smooth, smooth, layered, linear, layered, smooth, layered,
+                    layered, smooth,
                 ],
             ),
             shadow: bindings(device, "face shadows", true, &[]),
@@ -438,6 +440,7 @@ impl Pipelines {
         Self {
             classic: look(&programs.classic),
             real: look(&programs.real),
+            styled: look(&programs.styled),
             light_shadows: shadows(2, 1.1),
             occlusion_shadows: shadows(3, 1.5),
             occlusion: points(

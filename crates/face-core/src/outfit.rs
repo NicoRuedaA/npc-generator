@@ -7,7 +7,7 @@ use crate::mesh::Mesh;
 use crate::model::{Model, smooth_normals};
 use crate::{Presentation, Profile, Trait};
 
-const BUN_RADIUS: f64 = 0.03;
+pub(crate) const BUN_RADIUS: f64 = 0.03;
 
 /// Jersey torso and the plane where the neck enters its collar.
 #[derive(Clone, Debug)]
@@ -497,11 +497,11 @@ pub(crate) struct Bun {
 }
 
 impl Bun {
-    pub fn seat(base: Vec3, normal: Vec3, root: u32) -> Self {
-        let center = add(base, scale(normal, BUN_RADIUS * 0.72));
+    pub fn seat(base: Vec3, normal: Vec3, root: u32, radius: f64) -> Self {
+        let center = add(base, scale(normal, radius * 0.72));
         Self {
             center,
-            radius: BUN_RADIUS,
+            radius,
             normal,
             base,
             root,

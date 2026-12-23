@@ -199,9 +199,10 @@ fn ends(style: &BrowStyle, t: f64, head_end: f64) -> (f64, f64) {
 }
 
 impl FacialHair {
-    pub fn brows(&self, style: &BrowStyle, skin: &Skin) -> StrandMesh {
+    /// `scar` has the ends of one, where no hair grows.
+    pub fn brows(&self, style: &BrowStyle, skin: &Skin, scar: Option<&[Vec3; 2]>) -> StrandMesh {
         if style.varied {
-            return self.modelled_brows(style, skin);
+            return self.modelled_brows(style, skin, scar);
         }
         let groom = groom(style);
         // The same follicles whatever the style.

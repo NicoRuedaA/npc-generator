@@ -6,7 +6,8 @@ mod files;
 
 use std::process::ExitCode;
 
-use bevy_face::{Camera, Expression, Gaze, Lighting};
+use bevy_face::face_core::{MAX_AGE, MIN_AGE};
+use bevy_face::{Camera, Expression, Gaze, Kit, Lighting, Presentation, Rgb};
 use body_core::{Clothes, Pose};
 
 const HELP: &str = "\
@@ -17,6 +18,13 @@ Usage:
 Batch options:
   --count <number>   random faces to make (100)
   --seed <number>    same number, same faces (1)
+  --team <players>   one squad with the same kit instead, up to 40 players
+  --presentation <p> masculine, feminine or neutral (any)
+  --age <years>      one age or a range, such as 18-35 (mostly young)
+  --skin <tones>     from 1, the fairest, to 8, or a range such as 1-4 (any)
+  --hair <cut>       beginning of the name of the haircut, such as short or
+                     box-braids-01, or shaved (any)
+  --colors <a,b>     colors of the shirt and its details, such as 1d4ed8,facc15
   --codes <file>     make the faces of a file with one code per line instead
   --size <pixels>    side of the pictures (512)
   --lighting <place> studio, passport, stadium, daylight, overcast or sunset (studio)
@@ -27,9 +35,30 @@ Batch options:
   --lens <factor>    0.5 is a close wide lens, 2 a telephoto lens (1)
   --body <yes|no>    the whole player instead of a portrait (no)
   --clothes <which>  kit or street, with --body yes (kit)
-  --pose <pose>      standing, ready, waving, celebrating, talking, walking or
-                     running, with --body yes (standing)
+  --pose <pose>      standing, ready, waving, celebrating, talking, walking,
+                     running, sprinting, jumping or guarding, with --body yes (standing)
   --output <folder>  where to save them (portraits)";
+
+/// `18-35`, or `18` for a range of one, within what there is.
+fn range<T>(name: &str, text: &str, (least, most): (T, T)) -> Result<(T, T), String>
+where
+    T: Copy + PartialOrd + std::fmt::Display + std::str::FromStr,
+{
+    let (first, last) = text.split_once('-').unwrap_or((text, text));
+    match (first.parse(), last.parse()) {
+        (Ok(first), Ok(last)) if least <= first && first <= last && last <= most => {
+            Ok((first, last))
+        }
+        _ => Err(format!("{name}: not from {least} to {most}: {text}")),
+    }
+}
+
+fn color(text: &str) -> Option<Rgb> {
+    let text = text.strip_prefix('#').unwrap_or(text);
+    let plain = text.len() == 6 && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let value = u32::from_str_radix(text, 16).ok();
+    value.filter(|_| plain).map(Rgb)
+}
 
 fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
     let mut options = batch::Options {
@@ -37,6 +66,8 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
         size: 512,
         count: 100,
         seed: 1,
+        team: None,
+        wanted: batch::Wanted::default(),
         codes: None,
         lighting: Lighting::default(),
         camera: Camera::default(),
@@ -64,6 +95,32 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
             "--count" => options.count = number()? as usize,
             "--seed" => options.seed = number()?,
             "--size" => options.size = number()?,
+            "--team" => {
+                let players = number()? as usize;
+                if !(1..=40).contains(&players) {
+                    return Err("--team must be between 1 and 40".into());
+                }
+                options.team = Some(players);
+            }
+            "--presentation" => {
+                options.wanted.presentation = Some(match value.as_str() {
+                    "masculine" => Presentation::Masculine,
+                    "feminine" => Presentation::Feminine,
+                    "neutral" => Presentation::Neutral,
+                    _ => return Err(format!("unknown presentation {value}")),
+                });
+            }
+            "--age" => options.wanted.ages = Some(range(name, value, (MIN_AGE, MAX_AGE))?),
+            "--skin" => options.wanted.skin = Some(range(name, value, (1, 8))?),
+            "--hair" => options.wanted.hair = Some(value.clone()),
+            "--colors" => {
+                let pair = value.split_once(',');
+                let pair = pair.and_then(|(a, b)| color(a).zip(color(b)));
+                let Some((primary, secondary)) = pair else {
+                    return Err(format!("--colors: not two colors: {value}"));
+                };
+                options.wanted.kit = Some(Kit { primary, secondary });
+            }
             "--codes" => options.codes = Some(value.into()),
             "--lighting" => options.lighting = value.parse()?,
             "--expression" => {
@@ -132,6 +189,43 @@ fn main() -> ExitCode {
         Some(other) => {
             eprintln!("unknown command {other}\n\n{HELP}");
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(line: &str) -> Result<batch::Options, String> {
+        let arguments: Vec<String> = line.split(' ').map(str::to_owned).collect();
+        batch_options(&arguments)
+    }
+
+    #[test]
+    fn filters_are_read() {
+        let line = "--presentation feminine --age 18-35 --skin 1-4 --hair locs --colors 1d4ed8,#facc15 --team 25";
+        let options = options(line).unwrap();
+        assert_eq!(options.team, Some(25));
+        assert_eq!(options.wanted.ages, Some((18, 35)));
+        assert_eq!(options.wanted.skin, Some((1, 4)));
+        let kit = options.wanted.kit.unwrap();
+        assert_eq!((kit.primary, kit.secondary), (Rgb(0x1d4ed8), Rgb(0xfacc15)));
+    }
+
+    #[test]
+    fn wrong_filters_are_explained() {
+        for line in [
+            "--age 35-18",
+            "--age 5",
+            "--skin 0-3",
+            "--skin 9",
+            "--colors 1d4ed8",
+            "--colors +d4ed8,facc15",
+            "--team 0",
+            "--presentation other",
+        ] {
+            assert!(options(line).is_err(), "{line}");
         }
     }
 }

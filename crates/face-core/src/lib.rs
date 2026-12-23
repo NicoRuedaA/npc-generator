@@ -5,8 +5,10 @@
 mod accessories;
 mod aging;
 mod appearance;
+mod casual;
 mod code;
 mod expression;
+mod extras;
 mod eyes;
 mod face;
 mod facial_hair;
@@ -19,12 +21,16 @@ mod outfit;
 mod physique;
 mod profile;
 mod random;
+mod strip;
+mod team;
 mod variation;
 
 pub use accessories::Hat;
 pub use appearance::{Appearance, HairPattern, HairStyle, Pigment, SkinDetail, SkinRegions};
+pub use casual::{Casual, CasualBottom, CasualShoes, CasualTop};
 pub use code::{CodeError, STYLE};
 pub use expression::{Expression, Gaze};
+pub use extras::Extra;
 pub use eyes::{CONTACT_SAMPLES, EyeRig, Eyes, IrisDetail, Sphere};
 pub use face::{
     FIELD_COUNT, Face, FaceGenerator, HeadParts, HeadTopology, NEIGHBORS, Neck, Underlay,
@@ -39,4 +45,6 @@ pub use outfit::{BUST_SEGMENTS, Bust, Glasses};
 pub use physique::{Measure, Physique};
 pub use profile::{Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb};
 pub use random::{Randomizer, hash_seed};
+pub use strip::{Crest, Number, Strip};
+pub use team::Team;
 pub use variation::{Trait, Variation};

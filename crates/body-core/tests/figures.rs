@@ -118,21 +118,39 @@ fn all_clothes_and_poses_work() {
                 .chain(&mesh.normals)
                 .chain(&mesh.colors);
             assert!(numbers.flatten().all(|value| value.is_finite()), "{case}");
-            // It stands on the ground with its shoes.
+            // It stands on the ground with its shoes, or jumps.
             let shoe = match clothes {
-                Clothes::Kit => [Material::Boot; 2],
-                Clothes::Street => [Material::Sneaker, Material::Runner],
+                Clothes::Kit => [Material::Boot; 4],
+                Clothes::Street => [
+                    Material::Sneaker,
+                    Material::Runner,
+                    Material::HighTop,
+                    Material::AnkleBoot,
+                ],
             };
             let sole = shoe.into_iter().flat_map(|shoe| made_of(&figure, shoe));
             let sole = sole.map(|v| mesh.positions[v][1]);
             let sole = f64::from(sole.fold(f32::MAX, f32::min));
-            assert!((sole - figure.ground).abs() < 0.03, "{case}: {sole}");
-            // Bare arms start under the sleeves.
-            let top = match clothes {
-                Clothes::Kit => Material::Jersey,
-                Clothes::Street => Material::Cotton,
+            let ground = match pose {
+                Pose::Jumping => figure.ground + 0.24 / figure.scale,
+                _ => figure.ground,
             };
-            let cloth: Vec<_> = made_of(&figure, top).map(|v| mesh.positions[v]).collect();
+            assert!((sole - ground).abs() < 0.03, "{case}: {sole}");
+            // Bare arms start under the sleeves.
+            let tops = match clothes {
+                Clothes::Kit => vec![Material::Jersey],
+                Clothes::Street => vec![
+                    Material::Cotton,
+                    Material::TShirt,
+                    Material::Sweatshirt,
+                    Material::Hoodie,
+                    Material::Shirt,
+                    Material::Polo,
+                    Material::TrackJacket,
+                ],
+            };
+            let cloth = tops.into_iter().flat_map(|top| made_of(&figure, top));
+            let cloth: Vec<_> = cloth.map(|v| mesh.positions[v]).collect();
             for v in made_of(&figure, Material::Skin) {
                 let along = mesh.uvs[v][0];
                 if along > 0.0 && along < 0.05 {

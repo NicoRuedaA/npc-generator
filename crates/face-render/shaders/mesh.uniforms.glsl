@@ -64,6 +64,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uHairStyle2; // top, texture, pattern(0 plain,1 curly,2 braids,3 bun), visible
   vec4 uHairPart; // parting type (0 none, 1 side, 2 centre), x at z = 0 (m), dx/dz, painted root density
   vec2 uHairlineShape; // retreat at the temples and advance in the middle (mm)
+  float uBareCrown; // radius (m) of the part of the crown without hair
   float uHairlineSoftness; // width scale of the painted hairline transition (1 = default)
   vec3 uBeardRoot; // beard root colour (linear)
   vec3 uBrowRoot; // brow root colour (linear)
@@ -72,4 +73,21 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uFlags; // freckles, scar, ageShading, dip of the upper lip
   vec4 uWrinkles; // depth of the folds of forehead, brows, eyes and cheeks
   vec4 uSkinOwn; // place of the finest relief (2), of the scan (2)
+  vec4 uStrip; // pattern of the shirt, sleeves, meters for each unit, 1 if any of this is used
+  vec3 uKitHem; // stripe of the shorts
+  vec3 uKitRings; // rings of the socks
+  vec4 uNumber; // tens (-1: none), ones, half the way between them, on
+  vec4 uNumberInk; // color, 1 on a patch
+  vec3 uNumberPatch;
+  vec3 uNumberSize; // height (m) on the back, the chest and the shorts
+  vec4 uCrest; // outline (from 1), parts, symbol, half the side of its square (m)
+  vec3 uCrestColors[2];
+  vec3 uCrestInk;
+  vec4 uArmband; // color, on
+  vec4 uScar[2]; // ends; half its width (m), 0 for none
+  vec4 uTattoos; // on the right arm, the left one, a leg and the neck
+  vec4 uTattooPlaces; // way around and along the arms: right, left
+  vec4 uGarment; // color of a top in the street, its pattern
+  vec4 uGarmentTrim; // color of that pattern
+  vec4 uWorn; // colored ink, vitiligo (1 to 3), dark lenses, a number of the player
 };

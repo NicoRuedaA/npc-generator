@@ -3,17 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use crate::accessories::{Cover, Hat, Wearer, press_all};
+use crate::accessories::{Cover, Hat, Wearer, earrings, press_all};
 use crate::appearance::{Appearance, SkinRegions};
+use crate::extras::Extra;
 use crate::eyes::{EyeTopology, EyeballVertices, Eyes};
 use crate::facial_hair::{FacialFields, FacialHair, Skin, beard_underlay, brow_underlay};
 use crate::feature::Feature;
-use crate::hair::{self, Part, Scalp, ScalpFields};
+use crate::hair::{self, Part, Scalp, ScalpFields, Tie};
 use crate::math::{Vec3, add, dot, length, lerp3, normalize_or, scale, sub, wide};
 use crate::mesh::{Detail, Mesh, StrandMesh};
 use crate::model::{Model, smooth_normals};
 use crate::outfit::{BUST_SEGMENTS, Bun, Bust, Glasses};
-use crate::{Expression, Gaze, Profile, hash_seed};
+use crate::{Expression, Gaze, Profile, Randomizer, hash_seed};
 
 /// Neighbors averaged per vertex when smoothing ambient occlusion.
 pub const NEIGHBORS: usize = 8;
@@ -127,6 +128,9 @@ pub struct Face {
     pub bun: Option<Mesh>,
     pub glasses: Option<Glasses>,
     pub hat: Option<Hat>,
+    pub earrings: Option<Mesh>,
+    /// Ends of a scar that is not in the usual place.
+    pub scar: Option<[[f64; 3]; 2]>,
     pub eyes: Eyes,
 }
 
@@ -143,7 +147,8 @@ pub struct FaceGenerator {
     scalp_height: Vec<f32>,
     scalp_front: Vec<f32>,
     neck: Vec<usize>,
-    bun_anchor: usize,
+    /// Model vertices where each haircut is tied.
+    ties: Vec<[Option<usize>; 2]>,
     /// First render vertex of each model vertex.
     representative: Vec<u32>,
     eyes: EyeTopology,
@@ -287,6 +292,7 @@ impl FaceGenerator {
             beard_lower: decode("beardLower"),
             mouth_dx: decode("mouthDX"),
             mouth_dy: decode("mouthDY"),
+            scalp: scalp_height.clone(),
             scalp_front: scalp_front.clone(),
             lip,
             mouth_sock,
@@ -324,7 +330,23 @@ impl FaceGenerator {
         };
         Self {
             neck: neck_loop(&source_skin, &template),
-            bun_anchor: bun_anchor(&model, &source_skin, &template),
+            ties: (0..hair::count())
+                .map(|cut| match hair::tie(cut) {
+                    None => [None; 2],
+                    Some(Tie { place, .. }) => {
+                        let at = |side: f64| {
+                            let place = [place[0] * side, place[1], place[2]];
+                            Some(tie_anchor(&model, &source_skin, &template, place))
+                        };
+                        // The right side of the head is at -x.
+                        if place[0] == 0.0 {
+                            [at(1.0), None]
+                        } else {
+                            [at(-1.0), at(1.0)]
+                        }
+                    }
+                })
+                .collect(),
             topology,
             all,
             skin: source_skin,
@@ -387,7 +409,7 @@ impl FaceGenerator {
         detail: Detail,
         neck: Option<&Neck>,
     ) -> (Face, Vec3) {
-        let appearance = Appearance::of(profile);
+        let mut appearance = Appearance::of(profile);
         let sources = &self.model.head.sources;
         let mut points = self.model.positions(profile, expression);
         if gaze != Gaze::Ahead {
@@ -427,8 +449,34 @@ impl FaceGenerator {
                 let hairy = appearance.hair_style.is_some();
                 Hat::wear(&wearer, kind, choice("headwear"), kit, hairy)
             })
+            .or_else(|| {
+                // Match clothes: in the color of the shirt, or black.
+                let width =
+                    [0.007, 0.026][usize::from(profile.extra(Extra::Headband)).checked_sub(1)?];
+                let color = match choice("headband") % 3 {
+                    0 => appearance.kit_primary.map(crate::math::srgb_to_linear),
+                    1 => [0.55, 0.55, 0.54],
+                    _ => [0.012, 0.012, 0.013],
+                };
+                let hairy = appearance.hair_style.is_some();
+                Some(Hat::band(&wearer, width, color, hairy))
+            })
             .unzip();
         let cover = cover.as_ref();
+        let scar = scar(profile, &landmarks);
+        if let Some(style) = &mut appearance.hair_style {
+            let on_top = (0..positions.len())
+                .filter(|&v| self.is_skin[v] && self.scalp_height[v] > 20.0)
+                .map(|v| wide(positions[v]));
+            let mut extent = [0.0; 4];
+            for [x, y, z] in on_top {
+                let depth = z - hair::HEAD_CENTER[2];
+                for (most, value) in extent.iter_mut().zip([y, x.abs(), depth, -depth]) {
+                    *most = f64::max(*most, value);
+                }
+            }
+            style.extent = extent;
+        }
         let (envelope_positions, envelope_normals) =
             self.envelope(&appearance, &points, &positions, &normals, cover);
         let bust = Bust::fit(&self.neck, &points, &self.skin, profile);
@@ -438,29 +486,30 @@ impl FaceGenerator {
             seed: profile.seed(),
             detail,
         };
-        let brows = self.facial_hair.brows(&appearance.brow_style, &skin);
+        let brows = self
+            .facial_hair
+            .brows(&appearance.brow_style, &skin, scar.as_ref());
         let beard = self
             .facial_hair
             .beard(&appearance.beard_style, &skin, &bust);
-        let bun = appearance
-            .hair_style
-            .filter(|style| style.has_bun())
-            // A hat takes its place.
-            .filter(|_| cover.is_none_or(|cover| !cover.hides(points[self.bun_anchor])))
-            .map(|_| {
-                let normal = wide(point_normals[self.bun_anchor]);
+        let knots = match &appearance.hair_style {
+            Some(style) => self.ties[style.index].map(|anchor| {
+                // A hat takes its place.
+                let anchor = anchor
+                    .filter(|&anchor| cover.is_none_or(|cover| !cover.hides(points[anchor])))?;
+                let normal = wide(point_normals[anchor]);
                 let normal = normalize_or(normal, normal);
-                Bun::seat(
-                    points[self.bun_anchor],
-                    normal,
-                    self.representative[self.bun_anchor],
-                )
-            });
+                let radius = style.tie()?.radius;
+                let root = self.representative[anchor];
+                Some(Bun::seat(points[anchor], normal, root, radius))
+            }),
+            None => [None; 2],
+        };
         let head = hair::Head {
             positions: &positions,
             normals: &normals,
             bust: &bust,
-            bun,
+            knots,
             cover,
             brow_top: landmarks[17..27]
                 .iter()
@@ -496,6 +545,9 @@ impl FaceGenerator {
                 }
             }),
             hat,
+            earrings: (profile.extra(Extra::Earrings) > 0)
+                .then(|| earrings(&wearer, profile.extra(Extra::Earrings), choice("earrings"))),
+            scar,
             eyes: Eyes::fit(
                 &self.eyes,
                 profile,
@@ -504,7 +556,14 @@ impl FaceGenerator {
                 &self.representative,
             ),
             profile: *profile,
-            bun: bun.map(|bun| bun.core()),
+            bun: knots
+                .iter()
+                .flatten()
+                .map(Bun::core)
+                .reduce(|mut all, core| {
+                    all.append(core);
+                    all
+                }),
             appearance,
             landmarks,
             positions,
@@ -647,19 +706,56 @@ fn neck_loop(skin: &[[u32; 3]], template: &[Vec3]) -> Vec<usize> {
     path
 }
 
-fn bun_anchor(model: &Model, skin: &[[u32; 3]], template: &[Vec3]) -> usize {
+/// Vertex nearest to a place measured from over the ears.
+fn tie_anchor(model: &Model, skin: &[[u32; 3]], template: &[Vec3], place: Vec3) -> usize {
+    let [aside, up, back] = place;
     let target = [
-        0.0,
-        model.anchors.ear_top + 0.072,
-        model.anchors.ear_center_z - 0.062,
+        aside,
+        model.anchors.ear_top + up,
+        model.anchors.ear_center_z + back,
     ];
     let gap = |vertex: usize| length(sub(template[vertex], target));
     skin.as_flattened()
         .iter()
         .map(|&vertex| vertex as usize)
-        .filter(|&v| template[v][0].abs() <= 0.006 && model.field("scalpHeight", v) > 0.0)
+        .filter(|&v| (template[v][0] - aside).abs() <= 0.006 && model.field("scalpHeight", v) > 0.0)
         .min_by(|&a, &b| gap(a).total_cmp(&gap(b)))
         .expect("the scalp covers the back of the head")
+}
+
+/// Ends of the scar of a player, if it is not in the usual place.
+fn scar(profile: &Profile, landmarks: &[Vec3]) -> Option<[Vec3; 2]> {
+    let place = profile.extra(Extra::ScarPlace);
+    if place == 0 {
+        return None;
+    }
+    let mut random = Randomizer::new(hash_seed(&format!("{}:scar", profile.seed())));
+    let left = random.chance(0.5);
+    // The landmarks of one half have their partners in the other.
+    let at = |right: usize, partner: usize| landmarks[if left { partner } else { right }];
+    let out = if left { 1.0 } else { -1.0 };
+    let (middle, way): (Vec3, [f64; 2]) = match place {
+        // Across the outer half of the eyebrow.
+        1 => (lerp3(at(18, 25), at(19, 24), 0.35), [0.35, -1.0]),
+        2 => (add(at(36, 45), [out * 0.004, -0.027, 0.0]), [1.0, 0.55]),
+        3 => (add(at(20, 23), [out * 0.004, 0.030, 0.0]), [0.45, -1.0]),
+        // From the edge of the upper lip to the nose.
+        4 => (add(at(50, 52), [out * 0.003, 0.0045, 0.0]), [0.35, 1.0]),
+        _ => (
+            add(
+                lerp3(landmarks[57], landmarks[8], 0.55),
+                [out * 0.008, 0.0, 0.0],
+            ),
+            [1.0, -0.4],
+        ),
+    };
+    let long = [0.017, 0.024, 0.026, 0.012, 0.015][usize::from(place) - 1];
+    let long = long * (0.8 + 0.4 * random.next_f64());
+    let half = scale(
+        [way[0] * out, way[1], 0.0],
+        long / 2.0 / way[0].hypot(way[1]),
+    );
+    Some([sub(middle, half), add(middle, half)])
 }
 
 /// Crease depth (0..1) and smoothed curvature (1/mm) per model vertex.

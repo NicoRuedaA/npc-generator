@@ -32,6 +32,7 @@ pub(crate) struct FacialFields {
     pub beard_lower: Vec<f32>,
     pub mouth_dx: Vec<f32>,
     pub mouth_dy: Vec<f32>,
+    pub scalp: Vec<f32>,
     pub scalp_front: Vec<f32>,
     pub lip: Vec<f32>,
     pub mouth_sock: Vec<f32>,
@@ -83,6 +84,8 @@ pub(crate) struct FacialHair {
     brow: Zone<BrowSpot>,
     brow_places: modelled::Places,
     beard: Zone<BeardSpot>,
+    /// In front of the ears, up to the hair.
+    sideburns: Zone<BeardSpot>,
     /// Follicles whose hair the beard clumps around, and the nearest one of each follicle.
     clump_seeds: Vec<usize>,
     clump_of: Vec<Option<usize>>,
@@ -128,6 +131,7 @@ impl FacialHair {
         let count = positions.len();
         let mut in_brow = vec![false; count];
         let mut in_beard = vec![false; count];
+        let mut in_sideburns = vec![false; count];
         let mut noise = vec![0f32; count];
         let mut posterior = vec![0f32; count];
         for v in 0..count {
@@ -152,7 +156,12 @@ impl FacialHair {
                 && read(&f.beard_lower, v) > -24.0
                 && front > -0.15
                 && !nose;
-            if !in_brow[v] && !in_beard[v] {
+            in_sideburns[v] = ear < 0.35
+                && socket < 0.2
+                && (-0.05..0.62).contains(&front)
+                && (-6.0..100.0).contains(&read(&f.mouth_dy, v))
+                && read(&f.scalp, v) < 9.0;
+            if !in_brow[v] && !in_beard[v] && !in_sideburns[v] {
                 continue;
             }
             noise[v] = value_noise(point.map(|value| value * 260.0), EDGE_NOISE) as f32;
@@ -189,6 +198,7 @@ impl FacialHair {
         };
         let brow = shape.zone(&in_brow, 5.0, 0x6a09_e667, brow_spot);
         let beard = shape.zone(&in_beard, 1.0, 0xbb67_ae85, beard_spot);
+        let sideburns = shape.zone(&in_sideburns, 1.0, 0x510e_527f, beard_spot);
 
         let brow_places = modelled::Places::new(&brow, |index| {
             shape.place(&brow.patch, &brow.follicles[index])[0]
@@ -224,6 +234,7 @@ impl FacialHair {
             brow,
             brow_places,
             beard,
+            sideburns,
             clump_seeds,
             clump_of,
         }
@@ -241,6 +252,13 @@ impl FacialHair {
                 };
                 let density = groom.density_at(&skin) * (1.0 - smoothstep(0.22, 0.6, spot.lip));
                 tint[vertex as usize][0] = density as f32;
+            }
+        }
+        if let Some(groom) = beard::sideburns(&appearance.beard_style) {
+            for (vertex, spot) in &self.sideburns.vertices {
+                let density = groom.density_at(spot) as f32;
+                let tint = &mut tint[*vertex as usize][0];
+                *tint = tint.max(density);
             }
         }
         let style = &appearance.brow_style;

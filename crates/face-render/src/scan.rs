@@ -14,6 +14,7 @@ const MICRO: &[u8] = include_bytes!("../data/skin-micro.png");
 const MICRO_AGES: [f64; 3] = [20.0, 40.0, 70.0];
 /// From photographs (CC BY); see `data/LICENSE-IRISES.txt`.
 const IRISES: &[u8] = include_bytes!("../data/irises.png");
+const MORE_IRISES: &[u8] = include_bytes!("../data/irises-more.png");
 
 /// Cloth of the hats: slopes and tone, a layer for each; see
 /// `tools/build_accessories.py`.
@@ -24,6 +25,10 @@ const WRINKLES: &[u8] = include_bytes!("../data/wrinkles.png");
 /// Slope, tone and roughness of cloth, a layer for each; see
 /// `tools/build_fabrics.py`.
 const FABRICS: &[u8] = include_bytes!("../data/fabrics.png");
+
+/// Distance to the outline and shading of numbers, crests and tattoos, a layer
+/// for each; see `tools/build_marks.py`.
+const MARKS: &[u8] = include_bytes!("../data/marks.png");
 
 /// Height (one channel) and tone (brightness, redness, shine) of the skin.
 pub struct SkinScan {
@@ -36,9 +41,12 @@ pub struct SkinScan {
     pub micro: TextureView,
     /// Patterns of four irises.
     pub irises: TextureView,
+    /// Three more, for players with extras.
+    pub more_irises: TextureView,
     pub hats: TextureView,
     pub wrinkles: TextureView,
     pub fabrics: TextureView,
+    pub marks: TextureView,
 }
 
 /// The two layers of `micro` next to an age, the share of the second and the
@@ -222,7 +230,19 @@ impl SkinScan {
                 TextureFormat::Rgba8Unorm,
                 TextureViewDimension::D2Array,
             ),
+            marks: Pixels::upload_layers(
+                Pixels::decode(MARKS).layers(),
+                device,
+                queue,
+                TextureFormat::Rg8Unorm,
+                TextureViewDimension::D2Array,
+            ),
             irises: Pixels::decode(IRISES).opaque().upload(
+                device,
+                queue,
+                TextureFormat::Rgba8Unorm,
+            ),
+            more_irises: Pixels::decode(MORE_IRISES).opaque().upload(
                 device,
                 queue,
                 TextureFormat::Rgba8Unorm,

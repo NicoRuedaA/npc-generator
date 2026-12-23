@@ -69,6 +69,13 @@ float hairCoverage(float scalp, float front) {
     float wander = noise3(p * 95.0) - 0.5;
     above += streak * (uHairPart.x > 0.5 ? 5.0 : 9.0) + wander * 7.0;
     float shaved = 1.0 - uHairStyle.z * (1.0 - smoothstep(0.15, 0.85, front)) * (1.0 - smoothstep(0.0, 45.0, scalp - threshold));
+#ifdef STYLED
+    if (uBareCrown > 0.0) {
+      // Must match HairStyle::crown.
+      float gap = distance(p, vec3(0.0, 0.392, -0.034)) + wander * 0.006;
+      shaved *= mix(0.06, 1.0, smoothstep(uBareCrown - 0.016, uBareCrown + 0.024, gap));
+    }
+#endif
     return smoothstep(0.5, min(8.0 * uHairlineSoftness, 21.0), above) * shaved;
   }
   float jitter = (noise3(vObject * 380.0) - 0.5) * 2.4 + (noise3(vObject * 1500.0) - 0.5) * 0.8;
@@ -335,6 +342,282 @@ vec4 clothTone(vec3 place, float layer, float size) {
   tone += texture(uFabrics, vec3(p.x, -p.y, layer)).ba * share.z;
   return vec4((tone - 128.0 / 255.0) * 2.0, 0.0, 0.0);
 }
+#ifdef STYLED
+// Distance that the outlines of the marks reach, for a half side of 1. Must
+// match tools/build_marks.py.
+const float MARK_REACH = 0.125;
+// Way to the outline (inside is positive) and shading of a drawing at a place
+// in its square, from -1 to 1 with y up. `pixel` is how much of it a pixel covers.
+vec2 markAt(float layer, vec2 at, float pixel) {
+  vec2 read = textureLod(uMarks, vec3(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5, layer), max(log2(pixel * 128.0), 0.0)).rg;
+  float inside = step(max(abs(at.x), abs(at.y)), 1.0);
+  return mix(vec2(-MARK_REACH, 0.0), vec2((read.x * 2.0 - 1.0) * MARK_REACH, read.y), inside);
+}
+float covering(float way, float pixel) { return clamp(way / max(pixel, 1e-6) + 0.5, 0.0, 1.0); }
+// Share of the second color at a place of a shirt (m, from the middle of the
+// neckline), `depth` in front of the middle of the trunk. `arm` is the way
+// around a sleeve, and `along` it.
+float shirtPattern(vec2 at, float depth, float along, vec2 arm, float pixel) {
+  int design = int(uStrip.x + 0.5);
+  bool sleeve = along > 0.0;
+  float turn = atan(arm.y, arm.x);
+  float way = -1.0;
+  if (design == 1) {
+    float x = sleeve ? turn * 0.14 / 2.0944 : at.x + 0.035;
+    way = 0.035 - abs(mod(x, 0.14) - 0.035);
+  } else if (design == 2) {
+    float x = sleeve ? turn * 0.036 / 0.62832 : at.x + 0.018;
+    way = 0.0024 - abs(mod(x, 0.036) - 0.018);
+  } else if (design == 3) {
+    float y = sleeve ? along + 0.02 : at.y;
+    way = 0.0325 - abs(mod(y + 0.02, 0.13) - 0.0325);
+  } else if (design == 4) {
+    way = sleeve ? -1.0 : 0.058 - abs(at.x * 0.70 - (at.y + 0.20) * 0.71);
+  } else if (design == 5) {
+    way = sleeve ? -1.0 : at.x;
+  } else if (design == 6) {
+    way = sleeve ? -1.0 : min(abs(at.x), abs(at.y + 0.23)) * sign(at.x * (at.y + 0.23)) * -1.0;
+  } else if (design == 7) {
+    way = sleeve ? -1.0 : 0.062 - abs(at.x);
+  } else if (design == 8) {
+    // From side to side of the chest; the back is for the number.
+    way = sleeve ? -1.0 : min(0.058 - abs(at.y + 0.215), depth);
+  } else if (design == 9) {
+    vec2 cell = sleeve ? vec2(turn * 0.18 / 2.0944, along + 0.02) : at + vec2(0.045, 0.02);
+    vec2 to = 0.045 - abs(mod(cell, 0.18) - 0.045);
+    way = min(abs(to.x), abs(to.y)) * sign(to.x * to.y);
+  } else if (design == 10) {
+    way = along;
+  } else if (design == 11) {
+    // Down from the neck over the shoulders, and along the sleeves.
+    way = sleeve ? cos(turn) * 0.05 - 0.022 : at.y + 0.034 + 0.10 * abs(at.x);
+  }
+  // Stripes that are thinner than a pixel turn into a mixture.
+  float share = design == 2 ? 0.133 : 0.5;
+  float even = design == 2 ? smoothstep(0.012, 0.03, pixel) : smoothstep(0.05, 0.12, pixel);
+  return mix(covering(way, pixel), share, design > 0 && design < 4 || design == 9 ? even : 0.0);
+}
+// How much of a number covers a place, with 1.7 as its height.
+float numberAt(vec2 at, float pixel) {
+  float way = markAt(uNumber.y, at - vec2(uNumber.z, 0.0), pixel).x;
+  if (uNumber.x > -0.5) way = max(way, markAt(uNumber.x, at + vec2(uNumber.z, 0.0), pixel).x);
+  return covering(way, pixel);
+}
+// Color of the patch behind a number and share of it; then the number itself.
+void printNumber(inout vec3 cloth, inout float printed, vec2 at, float height, float pixel) {
+  vec2 place = at / height * 1.7;
+  float fine = pixel / height * 1.7;
+  if (max(abs(place.x) - 0.95, abs(place.y)) > 1.15) return;
+  if (uNumberInk.w > 0.5) {
+    vec2 out_ = abs(place) - vec2(uNumber.z + 0.40, 0.88);
+    float patched = covering(0.12 - length(max(out_, 0.0)) - min(max(out_.x, out_.y), 0.0), fine);
+    cloth = mix(cloth, uNumberPatch, patched);
+  }
+  float ink = numberAt(place, fine);
+  cloth = mix(cloth, uNumberInk.rgb, ink);
+  printed = max(printed, ink);
+}
+// The crest: its color, and its share.
+vec4 crestAt(vec2 at, float pixel) {
+  vec2 p = at / uCrest.w;
+  float fine = pixel / uCrest.w;
+  float way = markAt(10.0 + uCrest.x, p, fine).x;
+  if (way <= -MARK_REACH * 0.98) return vec4(0.0);
+  int parts = int(uCrest.y + 0.5);
+  float second = 0.0;
+  if (parts == 1) second = covering(p.x, fine);
+  else if (parts == 2) second = covering(min(abs(p.x), abs(p.y)) * sign(p.x * p.y), fine);
+  else if (parts == 3) second = covering(0.30 - abs(p.y), fine);
+  else if (parts == 4) second = covering(0.24 - abs(p.x - p.y) * 0.7071, fine);
+  else if (parts == 5) second = covering(0.13 - abs(mod(p.x + 0.13, 0.52) - 0.13), fine);
+  vec3 color = mix(uCrestColors[0], uCrestColors[1], second);
+  // The symbol stands on a round field of one color.
+  float symbol = markAt(19.0 + uCrest.z, p / 0.50, fine / 0.50).x;
+  if (parts > 0) {
+    float field = 0.56 - length(p);
+    color = mix(color, uCrestInk, covering(field + 0.05, fine));
+    color = mix(color, uCrestColors[0], covering(field, fine));
+  }
+  color = mix(color, uCrestInk, covering(symbol, fine / 0.50));
+  color = mix(uCrestInk, color, covering(way - 0.075, fine));
+  color = mix(uCrestColors[1], color, covering(way - 0.022, fine));
+  return vec4(color, covering(way, fine));
+}
+// A shirt with its pattern, number and crest.
+vec3 shirtColor(vec2 at, float depth, float along, vec2 arm, float pixel, out float printed) {
+  printed = 0.0;
+  vec3 cloth = mix(uKitPrimary, uKitSecondary, shirtPattern(at, depth, along, arm, pixel));
+  if (along > 0.0) {
+    // The armband of a captain, around the left sleeve.
+    if (uArmband.w > 0.5 && at.x > 0.0) {
+      float band = covering(0.031 - abs(along - 0.128), pixel);
+      vec2 place = vec2(-atan(arm.y, arm.x) * 0.055, 0.128 - along) / 0.021;
+      float letter = covering(markAt(10.0, place, pixel / 0.021).x, pixel / 0.021);
+      float light = dot(uArmband.rgb, vec3(0.2126, 0.7152, 0.0722));
+      cloth = mix(cloth, mix(uArmband.rgb, vec3(light > 0.2 ? 0.02 : 0.75), letter), band);
+      printed = band * 0.5;
+    }
+    return cloth;
+  }
+  if (depth > 0.0) {
+    if (uNumber.w > 0.5) printNumber(cloth, printed, at + vec2(0.0, 0.215), uNumberSize.y, pixel);
+    if (uCrest.x > 0.5) {
+      vec4 crest = crestAt(at - vec2(0.093, -0.083), pixel);
+      cloth = mix(cloth, crest.rgb, crest.a);
+      printed = max(printed, crest.a * 0.6);
+    }
+  } else if (uNumber.w > 0.5) {
+    printNumber(cloth, printed, vec2(-at.x, at.y + 0.055 + uNumberSize.x * 0.5), uNumberSize.x, pixel);
+  }
+  return cloth;
+}
+// Share of a stripe `half_` wide in a pattern that repeats at whole numbers.
+float striped(float way, float half_, float pixel) {
+  float off = abs(fract(way) - 0.5);
+  float soft = clamp(pixel, 0.004, 0.5);
+  return smoothstep(0.5 - half_ - soft, 0.5 - half_ + soft, off);
+}
+// Colors of street tops: `turn` goes once around the trunk, `radius` is the way
+// from its middle and `down` that from the collar (m); `along` and `around` are
+// the same on the sleeves.
+vec3 garmentColor(float turn, float radius, float down, float along, float around, float pixel) {
+  vec3 base = uGarment.rgb;
+  if (uGarment.w < 0.5) return base;
+  bool sleeve = along > 0.05;
+  // Around the trunk it is a length from the middle of the front or the back to
+  // the seams at the sides, which gets shorter towards the neck.
+  vec2 at = sleeve ? vec2(around * 0.42, along) : vec2(min(abs(turn), 0.5 - abs(turn)) * 6.2831853 * min(1.4 * radius, 0.15), down);
+  if (uGarment.w < 1.5) {
+    // Shirts have thin stripes that go down, the others broad ones around.
+    if (vSurface.x > 14.5 && vSurface.x < 15.5) {
+      return mix(base, uGarmentTrim.rgb, striped(at.x / 0.019 + 0.5, 0.09, pixel / 0.019) * 0.85);
+    }
+    return mix(base, uGarmentTrim.rgb, striped(at.y / 0.034, 0.17, pixel / 0.034));
+  }
+  // Checks: broad bands in both directions and a thin line between them.
+  const float EVERY = 0.062;
+  vec2 way = at / EVERY;
+  float fine = pixel / EVERY;
+  vec2 broad = vec2(striped(way.x, 0.21, fine), striped(way.y, 0.21, fine));
+  vec2 thin = vec2(striped(way.x + 0.5, 0.025, fine), striped(way.y + 0.5, 0.025, fine));
+  vec3 color = mix(base, uGarmentTrim.rgb, (broad.x + broad.y) * 0.42);
+  return mix(color, mix(base, uGarmentTrim.rgb, 0.9), max(thin.x, thin.y) * 0.55);
+}
+// How much of a scar there is, measured from the front as its ends are.
+float scarAt(vec3 p) {
+  if (uScar[0].w <= 0.0 || p.z < 0.03) return 0.0;
+  vec2 way = uScar[1].xy - uScar[0].xy;
+  float t = clamp(dot(p.xy - uScar[0].xy, way) / dot(way, way), 0.0, 1.0);
+  vec2 off = p.xy - uScar[0].xy - way * t;
+  float wander = (noise3(p * 260.0) - 0.5) * 0.0011 + (noise3(p * 900.0) - 0.5) * 0.0005;
+  float wide = uScar[0].w * (1.0 - 0.75 * pow(abs(2.0 * t - 1.0), 3.0)) * (0.75 + 0.6 * noise3(p * 420.0));
+  return 1.0 - smoothstep(0.55, 1.5, abs(length(off) + wander) / wide);
+}
+vec3 scarred(vec3 skin, float scar) {
+  vec3 fresh = mix(skin * vec3(1.55, 1.30, 1.28) + vec3(0.045, 0.024, 0.022), skin * vec3(1.06, 0.82, 0.82) + vec3(0.085, 0.045, 0.045), uSkinLightness);
+  return mix(skin, fresh, scar * 0.92);
+}
+// Skin without pigment. `region` is how likely it is at the place, and `p` is
+// the same on both sides of the body.
+vec3 unpigmented(vec3 skin, vec3 p, float region) {
+  if (uWorn.y < 0.5) return skin;
+  vec3 q = p + uWorn.w * 0.37;
+  float edge = noise3(q * 42.0) * 0.55 + noise3(q * 105.0) * 0.3 + noise3(q * 320.0) * 0.15;
+  float amount = region + (edge - 0.5) * 1.5 - mix(0.78, 0.30, (uWorn.y - 1.0) * 0.5);
+  float bare = smoothstep(0.0, 0.045, amount);
+  // Islands of color around the pores.
+  bare *= 1.0 - 0.8 * smoothstep(0.62, 0.74, noise3(q * 260.0)) * (1.0 - smoothstep(0.05, 0.3, amount));
+  float light = dot(skin / max(uSkin, vec3(0.01)), vec3(0.3333));
+  return mix(skin, vec3(0.64, 0.43, 0.345) * clamp(light, 0.4, 1.3), bare);
+}
+// Ink in the skin: `way` and `shade` as in markAt, `pixel` in the same units.
+vec3 inked(vec3 skin, vec2 read, float pixel, vec3 hue) {
+  // It spreads a little over the years.
+  float ink = covering(read.x, max(pixel, 0.014)) * 0.94;
+  vec3 dark = skin * vec3(0.10, 0.115, 0.13) + vec3(0.004, 0.006, 0.008);
+  float wash = read.y * (1.0 - ink);
+  vec3 washed = uWorn.x > 0.5 ? skin * hue : mix(skin, dark, 0.62);
+  return mix(mix(skin, washed, wash), dark, ink);
+}
+// Colors of ink; its hue changes from one drawing to the next.
+vec3 inkHue(float pick) {
+  int which = int(mod(pick, 5.0));
+  if (which == 0) return vec3(0.85, 0.12, 0.10);
+  if (which == 1) return vec3(0.13, 0.42, 0.24);
+  if (which == 2) return vec3(0.12, 0.30, 0.62);
+  if (which == 3) return vec3(0.95, 0.52, 0.10);
+  return vec3(0.42, 0.18, 0.50);
+}
+// One drawing with its middle at 0, as large as `size` (m) in each direction.
+vec3 tattooed(vec3 skin, float kind, vec2 at, float size, float pixel) {
+  return inked(skin, markAt(34.0 + kind, at / size, pixel / size), pixel / size, inkHue(kind + uWorn.w));
+}
+const float FLOWERS[5] = float[5](9.0, 12.0, 10.0, 18.0, 11.0);
+const float FORMS[5] = float[5](4.0, 5.0, 3.0, 7.0, 6.0);
+const float WATER[5] = float[5](16.0, 20.0, 8.0, 12.0, 16.0);
+const float MIXED[8] = float[8](9.0, 15.0, 17.0, 22.0, 19.0, 23.0, 21.0, 24.0);
+// A sleeve of drawings from the shoulder to the wrist. `turn` is the way around
+// the arm (rad) and `along` the way down (m).
+vec3 sleeveOfInk(vec3 skin, int kind, float turn, float along, float side, float pixel) {
+  const float ROW = 0.082;
+  float radius = mix(0.050, 0.030, smoothstep(0.05, 0.45, along));
+  float covers = smoothstep(0.462, 0.460, along) * smoothstep(0.02, 0.06, along);
+  if (covers <= 0.0) return skin;
+  float row = floor(along / ROW);
+  float around = turn / 6.2831853 * 3.0 + 0.5 * mod(row, 2.0) + side * 0.37;
+  float column = floor(around);
+  float cell = mod(column, 3.0) + 3.0 * row + 31.0 * side + uWorn.w;
+  vec2 at = vec2((fract(around) - 0.5) * 2.0943951 * radius, (0.5 - fract(along / ROW)) * ROW);
+  float lean = (hash31(vec3(cell, 5.0, 1.0)) - 0.5) * 1.1;
+  at = vec2(at.x * cos(lean) - at.y * sin(lean), at.x * sin(lean) + at.y * cos(lean));
+  float pick = hash31(vec3(cell, 2.0, 9.0));
+  float drawing = MIXED[int(pick * 7.99)];
+  if (kind == 0) drawing = FLOWERS[int(pick * 4.99)];
+  if (kind == 1) drawing = FORMS[int(pick * 4.99)];
+  if (kind == 2) drawing = WATER[int(pick * 4.99)];
+  float size = 0.040;
+  vec2 read = markAt(34.0 + drawing, at / size, pixel / size);
+  // Between them, smoke that leaves a line of skin around each.
+  vec3 q = vec3(cos(turn) * 2.2, sin(turn) * 2.2, along * 34.0) + side * 9.0 + uWorn.w;
+  float smoke = smoothstep(0.35, 0.75, noise3(q * 1.6) * 0.65 + noise3(q * 4.0) * 0.35);
+  float grain = 0.75 + 0.5 * noise3(vec3(turn * 40.0, along * 1400.0, 3.0));
+  smoke = mix(0.30, 0.95, smoke) * grain * smoothstep(-0.055, -0.105, read.x);
+  vec3 dark = skin * vec3(0.10, 0.115, 0.13) + vec3(0.004, 0.006, 0.008);
+  vec3 filled = mix(skin, uWorn.x > 0.5 && kind == 2 ? skin * vec3(0.12, 0.30, 0.55) : dark, clamp(smoke, 0.0, 0.9) * 0.8);
+  vec3 drawn = inked(filled, read, pixel / size, inkHue(cell));
+  return mix(skin, drawn, covers);
+}
+// Tattoos on arms and legs. `limb` is 1 and 2 for the right and left arm, 3 and
+// 4 for the legs, and `way` goes around it as in body-core's `go_around`.
+vec3 limbInk(vec3 skin, int limb, vec2 way, float along, float height, float pixel) {
+  bool left = limb == 2 || limb == 4;
+  if (limb <= 2) {
+    float kind = left ? uTattoos.y : uTattoos.x;
+    if (kind < 0.5) return skin;
+    vec2 place = left ? uTattooPlaces.zw : uTattooPlaces.xy;
+    float turn = atan(way.y, way.x);
+    if (kind > 24.5) return sleeveOfInk(skin, int(kind - 24.5), turn, along, left ? 1.0 : 0.0, pixel);
+    // Seen from the outside, the front is on the right of the right arm.
+    float mirror = left ? -1.0 : 1.0;
+    if (kind < 2.5 || kind > 19.5 && kind < 20.5) {
+      // These go around the arm: two drawings meet on both sides.
+      vec2 at = vec2(fract(turn / 3.14159265 + 0.5) * 2.0 - 1.0, (place.y - along) / 0.060);
+      return inked(skin, markAt(34.0 + kind, at, pixel / 0.060), pixel / 0.060, inkHue(kind + uWorn.w));
+    }
+    float off = turn - place.x;
+    off -= 6.2831853 * floor(off / 6.2831853 + 0.5);
+    return tattooed(skin, kind, vec2(off * 0.040 * mirror, place.y - along), 0.056, pixel);
+  }
+  // Odd ones are on the right calf.
+  if (uTattoos.z < 0.5 || (mod(uTattoos.z, 2.0) > 0.5) == left) return skin;
+  float turn = atan(way.y, way.x) - 0.55;
+  if (uTattoos.z < 2.5) {
+    vec2 at = vec2(fract(turn / 2.0943951) * 2.0 - 1.0, (height - 0.33) / 0.062);
+    return inked(skin, markAt(34.0 + uTattoos.z, at, pixel / 0.062), pixel / 0.062, inkHue(uTattoos.z + uWorn.w));
+  }
+  return tattooed(skin, uTattoos.z, vec2(turn * 0.058 * (left ? -1.0 : 1.0), height - 0.33), 0.072, pixel);
+}
+#endif
 // Pre-integrated skin diffusion (Penner & Borshukov): red follows the smooth
 // geometric normal, green/blue the detailed normal (cheap normal blurring).
 vec3 skinDiffuse(float nlGeometric, float nlDetail, float curvature) {
@@ -634,6 +917,12 @@ vec3 irisStroma(float u, float angle, float pixelAngle) {
     float margin = 0.5 * exp2(ceil(level)) / 128.0;
     vec2 at = vec2(angle / 6.2831853 + uIrisOffset.x / 64.0, (uIrisDetail2.w + clamp(u, margin, 1.0 - margin)) / 4.0);
     vec2 pattern = (textureLod(uIrises, at, level).rg - 128.0 / 255.0) * 3.2;
+#ifdef STYLED
+    if (uIrisDetail2.w > 3.5) {
+      at.y = (uIrisDetail2.w - 4.0 + clamp(u, margin, 1.0 - margin)) / 4.0;
+      pattern = (textureLod(uMoreIrises, at, level).rg - 128.0 / 255.0) * 3.2;
+    }
+#endif
     stroma = mix(vec3(luma), base, 0.6) * 0.82 * exp(clamp(pattern.x, -1.5, 0.9) * 0.65);
     // Less blue and more amber next to the pupil, on some more than on others.
     stroma *= exp(vec3(0.5, 0.05, -0.5) * max(pattern.y, -0.1) * mix(0.25, 0.8, uIrisDetail2.y));
@@ -906,6 +1195,31 @@ void main() {
       float sun = skinSpots(p + 7.7, 0.013, uSkinDetail2.x * 0.7, vec2(0.0012, 0.0034), 0.45, footprint) * bare;
       albedo *= mix(vec3(1.0), vec3(0.8, 0.68, 0.56), sun * 0.7 * fair);
     }
+#ifdef STYLED
+    float scarHere = 0.0;
+    if (uStrip.w > 0.5) {
+      if (uWorn.y > 0.5) {
+        vec3 p = vec3(abs(vTemplate.x), vTemplate.yz);
+        float eye = 1.0 - smoothstep(0.008, 0.036, distance(p, vec3(abs(uRegionAnchors[4].x), uRegionAnchors[4].y + 0.006, uRegionAnchors[4].z)));
+        float mouth = 1.0 - smoothstep(0.012, 0.044, distance(p * vec3(0.75, 1.0, 1.0), uRegionAnchors[5]));
+        albedo = unpigmented(albedo, p, 0.85 * max(eye, mouth));
+      }
+      if (uTattoos.w > 0.5) {
+        // On one side of the neck, under the ear.
+        float side = mod(uTattoos.w, 2.0) > 0.5 ? -1.0 : 1.0;
+        float turn = atan(vTemplate.x * side, vTemplate.z + 0.005) - 1.45;
+        vec2 at = vec2(-turn * side * 0.058, vTemplate.y - 0.186);
+        float whole = max(length(dFdx(vObject)), length(dFdy(vObject)));
+        if (abs(turn) < 1.2) albedo = tattooed(albedo, uTattoos.w, at, 0.030, whole);
+      }
+      scarHere = scarAt(vObject);
+      if (scarHere > 0.0) {
+        albedo = scarred(albedo, scarHere);
+        normal = raised(normal, scarHere * 0.00022);
+        roughness = mix(roughness, 0.42, scarHere * 0.6);
+      }
+    }
+#endif
     // Wet posterior lid margin and caruncle (inner canthus): moist pink
     // mucosa with a slightly lumpy caruncle and a sharp wet highlight.
     float wet = clamp(vEyeMask.y, 0.0, 1.0);
@@ -1020,7 +1334,11 @@ void main() {
     // takes a faint root tint, and stubble a follicle darkening, graded by
     // the same per-vertex density as the strand roots: it never extends
     // past the hair and fades with it (no painted patch or stencil edge).
+#ifndef STYLED
     vec2 facialHair = clamp(vFacialHair, 0.0, 1.0);
+#else
+    vec2 facialHair = clamp(vFacialHair, 0.0, 1.0) * (1.0 - scarHere);
+#endif
     if (facialHair.x + facialHair.y > 0.0) {
       float footprint = max(length(dFdx(vObject)), length(dFdy(vObject)));
       // Fine follicle dots (~0.15 mm), faded out before they would alias.
@@ -1246,6 +1564,14 @@ void main() {
     reflected *= mix(vec3(1.0), vec3(0.82, 1.0, 0.93), coated);
     vec3 premultiplied = reflected * fresnel * mix(1.0, 0.9, lens) * lidFade + vec3(0.01, 0.012, 0.016) * haze;
     float a = clamp(fresnel * mix(1.0, 0.7, lens) * lidFade + 0.06 * haze + 0.012 * (lens - haze), 0.0, 1.0);
+#ifdef STYLED
+    if (lens > 0.5 && uWorn.z > 0.5) {
+      // Sunglasses: darker at the top, and they show more of what is around.
+      float dark = mix(0.80, 0.94, smoothstep(-0.012, 0.012, vObject.y - uEyeCenters[0].y));
+      premultiplied = premultiplied * 1.7 + vec3(0.006, 0.0055, 0.005) * dark;
+      a = a + dark * (1.0 - a);
+    }
+#endif
     if (tear > 0.5) {
       // The meniscus fills the lid/eyeball junction: a thin lit body of wet
       // conjunctiva (strongest in the corner of the fillet) under the water.
@@ -1264,7 +1590,17 @@ void main() {
     if (uSkinDetail2.z > 0.5) {
       // Highlights thinner than a pixel would break the frame into dashes.
       float small = smoothstep(0.0004, 0.0016, max(length(dFdx(vObject)), length(dFdy(vObject))));
+#ifndef STYLED
       if (kind < 0.5) {
+#else
+      if (kind > 3.5) {
+        // Earrings: gold or silver.
+        metal = 1.0;
+        metalColor = kind < 4.5 ? vec3(0.86, 0.58, 0.24) : vec3(0.72, 0.72, 0.73);
+        albedo = metalColor * 0.06;
+        roughness = mix(0.16, 0.45, small);
+      } else if (kind < 0.5) {
+#endif
         // Metal has no color of its own: it tints what it reflects.
         metal = 1.0;
         metalColor = uFrame.w > 0.5 ? uFrame.rgb : vec3(0.6);
@@ -1298,9 +1634,34 @@ void main() {
     f0 = 0.028;
     wrap = 0.25;
     sheen = 0.0;
+#ifdef STYLED
+    if (vSurface.x > 1.5) {
+      // An elastic band: fine ribs along it.
+      normal = safeNormalize(vViewNormal, normal);
+      float across = vUv.y / 0.0011;
+      float seen = 1.0 - smoothstep(0.25, 0.6, fwidth(across));
+      float rib = 0.5 + 0.5 * cos(across * 6.2831853);
+      albedo = uHat.rgb * mix(0.92, 0.70 + 0.35 * rib, seen);
+      normal = raised(normal, rib * 0.00012 * seen);
+      geometricNormal = normal;
+      clothSheen = vec2(0.3, 0.45);
+    }
+#endif
   } else if (uComponent == 6) {
     float collarBand = 1.0 - smoothstep(0.110, 0.116, vUv.y);
     albedo = mix(uKitPrimary, uKitSecondary, collarBand);
+#ifdef STYLED
+    float printed = 0.0;
+    if (uStrip.w > 0.5) {
+      vec3 at = vObject - vec3(0.0, uCollarPlane.x - 0.008, uCollarPlane.y);
+      float armhole = abs(vObject.x) - 0.155 - 0.10 * (uCollarPlane.x - 0.05 - vObject.y);
+      float pixel = max(length(dFdx(vObject)), length(dFdy(vObject)));
+      // A sleeve hangs from here; its outside is up.
+      vec2 arm = normalize(vec2(abs(at.x) - 0.12, at.z));
+      vec3 shirt = shirtColor(at.xy, at.z, armhole, arm, pixel, printed);
+      albedo = mix(shirt, uKitSecondary, collarBand);
+    }
+#endif
     // Ribs: raised threads with shade between them.
     float ribs = 0.5 + 0.5 * cos(vUv.x * 1068.14);
     float finest = 1.0 - smoothstep(0.25, 0.6, fwidth(vUv.x) * 170.0);
@@ -1341,7 +1702,11 @@ void main() {
     vec4 tones = clothTone(vObject, 0.0, 0.062);
     normal = safeNormalize(normal + mat3(uView) * threads.xyz * mix(0.7, 0.25, collarBand), normal);
     albedo *= exp(clamp(tones.x * 0.6, -0.7, 0.5));
+#ifndef STYLED
     roughness = clamp(mix(0.66, 0.85, collarBand) + tones.y, 0.5, 1.0);
+#else
+    roughness = clamp(mix(0.66, 0.85, collarBand) + tones.y, 0.5, 1.0) - 0.12 * printed;
+#endif
     clothSheen = mix(vec2(0.22, 0.35), vec2(0.45, 0.5), collarBand);
     specularWeight = mix(0.6, 0.3, collarBand);
     f0 = 0.03;
@@ -1374,6 +1739,16 @@ void main() {
       albedo = mix(albedo, pale, palm * 0.85);
       albedo *= mix(vec3(1.0), mix(vec3(0.72, 0.7, 0.7), vec3(1.04, 0.84, 0.82), uSkinLightness), joint * 0.7);
       albedo = mix(albedo, mix(albedo * 1.5 + vec3(0.03, 0.018, 0.014), albedo * vec3(1.12, 0.98, 0.98), uSkinLightness), nail * 0.8);
+#ifdef STYLED
+      if (uStrip.w > 0.5) {
+        vec2 way = vec2(vSurface.y, vEyeMask.y);
+        if (uWorn.y > 0.5) {
+          float region = max(smoothstep(0.40, 0.52, along), joint);
+          albedo = unpigmented(albedo, vec3(way * 0.045, along > 0.0 ? along : height + 3.0), 0.85 * region);
+        }
+        albedo = limbInk(albedo, int(vEyeMask.x + 0.5), way, along, height, footprint);
+      }
+#endif
       // Pores and fine lines of real skin, as on the cheeks but softer, and
       // none of its oil.
       vec4 pores = bodyMicro(vObject);
@@ -1397,7 +1772,16 @@ void main() {
       roughness = 0.8;
       f0 = 0.03;
       wrap = 0.18;
+#ifndef STYLED
       bool shoe = material == 4 || material >= 8;
+#else
+      bool canvas = material == 21;
+      bool boot = material == 22;
+      if (canvas || boot) material = 8;
+      bool shoe = material == 4 || material == 8 || material == 9;
+      // Collars, hoods and cords: no ribs, and vEyeMask.y goes across them.
+      bool plain = vEyeMask.x < -1.5;
+#endif
       bool band = vEyeMask.x < -0.5; // ribbed collars, cuffs and tops of socks
       // Which cloth it is: its layer, the size of a tile (m), how deep it is.
       vec3 cloth = vec3(0.0, 0.062, 0.7);
@@ -1409,6 +1793,15 @@ void main() {
       if (material == 4) cloth = vec3(4.0, 0.12, 0.35);
       if (material == 8) cloth = vec3(4.0, 0.10, 0.6);
       if (material == 9) cloth = vec3(0.0, 0.055, 1.2);
+#ifdef STYLED
+      if (material == 12 || material == 20) cloth = vec3(1.0, 0.10, 0.5);
+      if (material == 13 || material == 14 || material == 18) cloth = vec3(3.0, 0.13, 0.7);
+      if (material == 15) cloth = vec3(1.0, 0.075, 0.35);
+      if (material == 16) cloth = vec3(0.0, 0.040, 0.8);
+      if (material == 17) cloth = vec3(0.0, 0.050, 0.3);
+      if (material == 19) cloth = vec3(1.0, 0.085, 0.45);
+      if (canvas) cloth = vec3(1.0, 0.055, 0.8);
+#endif
       if (shoe && vEyeMask.x > 0.95) cloth = vec3(3.0, 0.05, vEyeMask.x > 1.5 && vEyeMask.x < 3.5 ? 0.5 : 0.0);
       vec4 weave = clothWeave(vObject, cloth.x, cloth.y);
       vec3 threads = weave.xyz * cloth.z;
@@ -1420,6 +1813,39 @@ void main() {
         albedo *= exp(clamp(tones.x * (material == 6 ? 0.9 : 0.6), -0.7, 0.5));
         roughness = clamp(0.8 + tones.y, 0.5, 1.0);
       }
+#ifdef STYLED
+      bool street = material >= 12 && material <= 20;
+      vec3 dyed = exp(vec3(clamp(tones.x * 0.6, -0.7, 0.5)));
+      float turn = material == 19 || material == 20 ? vEyeMask.x : atan(vTemplate.x, vEyeMask.y) / 6.2831853;
+      if (street && material != 18 && material != 19 && !shoe) albedo = uGarment.rgb * dyed;
+      if (plain) {
+        clothSheen = material == 14 ? vec2(0.8, 0.6) : vec2(0.35, 0.45);
+        specularWeight = 0.35;
+        sewn = 1.0;
+        if (material == 14) {
+          // A hood; its cords have no way across.
+          if (vEyeMask.y < 0.0) {
+            albedo = mix(uGarmentTrim.rgb, vec3(0.62, 0.60, 0.56), 0.35);
+            relief = 0.0003 * sin(vSurface.y * 2600.0) * (1.0 - smoothstep(0.0004, 0.0012, footprint));
+          } else {
+            sewn = abs(vEyeMask.y - 5.5) * 0.004;
+          }
+        } else if (material == 16) {
+          albedo = mix(albedo, uGarmentTrim.rgb * dyed, uGarment.w < 0.5 ? smoothstep(6.6, 6.7, vEyeMask.y) * (1.0 - smoothstep(7.3, 7.4, vEyeMask.y)) : 0.0);
+          clothSheen = vec2(0.5, 0.5);
+        } else if (material == 15) {
+          albedo = garmentColor(0.0, 0.0, 0.0, 0.1 + vEyeMask.y * 0.006, vSurface.y / 0.42, footprint) * dyed;
+          sewn = min(abs(vEyeMask.y - 7.6), abs(vEyeMask.y - 2.0)) * 0.006;
+        } else if (material == 17) {
+          // The zip goes on up to the edge.
+          float teeth = 1.0 - smoothstep(0.0024, 0.0030 + footprint, vSurface.y);
+          albedo = mix(albedo, uGarment.rgb * 0.55, 1.0 - smoothstep(0.0075, 0.0080 + footprint, vSurface.y));
+          albedo = mix(albedo, vec3(0.32), teeth);
+          relief = 0.0010 * teeth;
+          sewn = min(abs(vEyeMask.y - 3.4) * 0.01, abs(vSurface.y - 0.0165));
+        }
+      } else
+#endif
       if (band) {
         // Ribs across the band, vSurface.y goes along it.
         float width = material == 3 ? 0.0032 : 0.0024;
@@ -1433,14 +1859,42 @@ void main() {
         specularWeight = 0.3;
       } else if (material == 1) {
         // Jersey: smooth polyester, with a seam at collar, sleeves and hem.
+#ifndef STYLED
         sewn = min(abs(0.186 - along), abs(along + 0.1) < 0.05 ? abs(height - 0.84) : 1.0);
+#else
+        float hem = 0.186;
+        sewn = 1.0;
+        if (uStrip.w > 0.5) {
+          // vTemplate: way to the left, and around the arm; vSurface.y: height.
+          float printed;
+          hem = uStrip.y > 0.5 && uStrip.y < 1.5 ? 0.476 : 0.186;
+          albedo = shirtColor(vec2(vTemplate.x, vSurface.y) * uStrip.z, vEyeMask.y, along, vTemplate.yz, footprint * uStrip.z, printed);
+          albedo *= exp(clamp(tones.x * 0.6, -0.7, 0.5));
+          roughness -= 0.12 * printed;
+          threads *= 1.0 - 0.5 * printed;
+          sewn = abs(along);
+        }
+        sewn = min(sewn, min(abs(hem - along), abs(along + 0.1) < 0.05 ? abs(height - 0.84) : 1.0));
+#endif
         sewn = min(sewn, abs(vEyeMask.x - 0.021));
         clothSheen = vec2(0.22, 0.35);
         specularWeight = 0.6;
         roughness -= 0.14;
       } else if (material == 2) {
         // Shorts: a stripe of the other color at the hem.
+#ifndef STYLED
         albedo = mix(uKitPrimary, albedo, smoothstep(-0.0004, 0.0004 + footprint, abs(height - 0.585) - 0.005));
+#else
+        albedo = mix(uKitHem, albedo, smoothstep(-0.0004, 0.0004 + footprint, abs(height - 0.585) - 0.005));
+        if (uNumber.w > 0.5 && vEyeMask.x > 0.0) {
+          // The number on the right leg, over the stripe.
+          float printed = 0.0;
+          vec2 at = vec2(-1.5 - vUv.x, vEyeMask.y) * uStrip.z;
+          vec3 ink = albedo;
+          printNumber(ink, printed, at - vec2(-0.118, 0.036 + uNumberSize.z * 0.5), uNumberSize.z, footprint * uStrip.z);
+          albedo = mix(albedo, uKitHem, printed);
+        }
+#endif
         sewn = min(abs(vEyeMask.x), abs(height - 0.572));
         clothSheen = vec2(0.22, 0.35);
         specularWeight = 0.6;
@@ -1449,9 +1903,140 @@ void main() {
         // Socks: two rings under the turned top; ribs down the leg would need
         // a place around it, so the knit does.
         float ring = min(abs(height - 0.392), abs(height - 0.374)) - 0.0045;
+#ifndef STYLED
         if (height > 0.2) albedo = mix(uKitSecondary, albedo, smoothstep(-0.0004, 0.0004 + footprint, ring));
+#else
+        if (height > 0.2) albedo = mix(uKitRings, albedo, smoothstep(-0.0004, 0.0004 + footprint, ring));
+#endif
         sewn = 1.0;
         clothSheen = vec2(0.6, 0.55);
+#ifdef STYLED
+      } else if (material == 10) {
+        // Gloves of a goalkeeper: latex on the palms, vTemplate has them, and a
+        // strap around the wrist. vTemplate.z is the way along the arm.
+        float latex = smoothstep(0.35, 0.5, vTemplate.x);
+        float light = dot(uKitPrimary, vec3(0.2126, 0.7152, 0.0722));
+        vec3 shell = mix(vec3(0.76, 0.76, 0.74), vec3(0.03), step(0.45, light));
+        float strap = 1.0 - smoothstep(0.500, 0.501, vTemplate.z);
+        float panel = smoothstep(0.35, 0.40, noise3(vec3(vTemplate.z * 60.0, 3.0, 1.0)));
+        albedo = mix(mix(shell, uKitPrimary, panel * 0.85), vec3(0.72, 0.71, 0.67), latex);
+        albedo = mix(albedo, uKitSecondary * 0.8 + 0.01, strap);
+        sewn = min(abs(vTemplate.z - 0.500), latex > 0.05 && latex < 0.95 ? 0.0 : 1.0);
+        relief = 0.0010 * strap + (noise3(vObject * 420.0) - 0.5) * 0.0003 * latex;
+        roughness = mix(0.7, 0.9, latex);
+        clothSheen = vec2(0.2, 0.4);
+      } else if (material == 18) {
+        // Joggers: soft inside, with a seam down the side and pockets.
+        vec4 made = trouserSeams();
+        sewn = min(abs(vEyeMask.x), made.x);
+        relief += 0.0005 * made.z;
+        clothSheen = vec2(0.8, 0.6);
+        specularWeight = 0.3;
+      } else if (material == 19 || material == 20) {
+        // Skirts: a seam on both sides and a hem.
+        if (material == 20) albedo = garmentColor(turn, 0.15, 0.40 + vEyeMask.y, -1.0, 0.0, footprint) * dyed;
+        sewn = min(abs(height - vSurface.y - 0.022), abs(turn - 0.25) * 0.9);
+        clothSheen = vec2(0.45, 0.5);
+        specularWeight = 0.35;
+      } else if (street) {
+        // Tops: vTemplate and vEyeMask.y are the place on the pattern as on
+        // jerseys, vSurface.y the height (m) over the neckline.
+        float x = vTemplate.x, down = -vSurface.y;
+        bool front = vEyeMask.y > 0.0;
+        float over = along < -0.05 ? vTemplate.y : 1.0; // height over the hem
+        bool warm = material == 13 || material == 14 || material == 17;
+        float round_ = atan(vTemplate.z, vTemplate.y) / 6.2831853;
+        albedo = garmentColor(turn, length(vec2(x, vEyeMask.y)), down, along, round_, footprint) * dyed;
+        sewn = min(abs(along), abs(vEyeMask.x - 0.020));
+        float pressed = 0.0; // buttons and zips
+        if (warm) {
+          float cuff = max(smoothstep(0.449, 0.451, along), 1.0 - smoothstep(0.044, 0.046, over));
+          float rib = 0.5 + 0.5 * cos((along > 0.0 ? round_ * 40.0 : turn * 250.0) * 6.2831853);
+          float seen = cuff * (1.0 - smoothstep(0.0012, 0.0024, footprint));
+          vec3 ribbed = material == 17 ? uGarmentTrim.rgb : uGarment.rgb;
+          albedo = mix(albedo, ribbed * dyed, cuff);
+          albedo *= 1.0 - 0.2 * (1.0 - rib) * seen - 0.05 * cuff;
+          relief = rib * 0.0005 * seen + 0.0008 * cuff;
+          sewn = min(sewn, along > 0.0 ? abs(along - 0.450) : abs(over - 0.045));
+          if (material == 14 && front && along < 0.0) {
+            // The pocket: wide below, with slanted openings.
+            float high = (over - 0.052) / 0.165;
+            float side = mix(0.135, 0.085, smoothstep(0.30, 1.0, high));
+            float inside = min(min(side - abs(x), (1.0 - high) * 0.165), high * 0.165);
+            sewn = min(sewn, abs(inside));
+            relief += 0.0012 * smoothstep(0.0, 0.002, inside);
+            float slit = high > 0.28 && high < 1.0 ? abs(side - abs(x)) : 1.0;
+            albedo *= 1.0 - 0.5 * (1.0 - smoothstep(0.0008, 0.0026, slit));
+          }
+          if (material == 17) {
+            // A stripe down the sleeves, and a zip.
+            float stripe = along > 0.0 && along < 0.45 ? 1.0 - smoothstep(-max(footprint, 0.0004), max(footprint, 0.0004), abs(round_) * 0.30 - 0.013) : 0.0;
+            albedo = mix(albedo, uGarmentTrim.rgb * dyed, stripe);
+            sewn = min(sewn, along > 0.0 && along < 0.45 ? abs(abs(round_) * 0.30 - 0.013) : 1.0);
+            if (front && along < 0.0) {
+              float teeth = 1.0 - smoothstep(0.0024, 0.0030 + footprint, abs(x));
+              float tape = 1.0 - smoothstep(0.0075, 0.0080 + footprint, abs(x));
+              float tooth = step(0.5, fract(down / 0.0030 + step(0.0, x) * 0.5));
+              albedo = mix(albedo, uGarment.rgb * 0.55, tape);
+              albedo = mix(albedo, vec3(0.42, 0.42, 0.43) * mix(1.0, 0.45, tooth * (1.0 - smoothstep(0.0008, 0.0018, footprint))), teeth);
+              relief += 0.0010 * teeth;
+              pressed = teeth;
+              sewn = min(sewn, abs(abs(x) - 0.0165));
+            }
+            clothSheen = vec2(0.25, 0.35);
+            roughness -= 0.16;
+          } else {
+            clothSheen = vec2(0.8, 0.6);
+          }
+          specularWeight = material == 17 ? 0.6 : 0.3;
+        } else {
+          float end = material == 15 ? 0.432 : 0.172;
+          sewn = min(sewn, min(abs(along - end), abs(over - 0.018)));
+          if (material == 15 || material == 16) {
+            // The strip with the buttons, all the way down or only at the top.
+            float long_ = material == 15 ? 9.0 : 0.135;
+            float half_ = 0.0155;
+            if (front && along < 0.0 && down < long_ + 0.002) {
+              float strip = min(abs(abs(x) - half_), down > long_ - 0.02 ? abs(down - long_) : 1.0);
+              sewn = min(sewn, abs(x) < half_ + 0.002 ? strip : 1.0);
+              relief += 0.0007 * step(abs(x), half_) * step(down, long_);
+              float every = material == 15 ? 0.088 : 0.048;
+              float number = floor((down - 0.012) / every + 0.5);
+              vec2 at = vec2(x, down - 0.012 - number * every);
+              float radius = length(at);
+              float button = 1.0 - smoothstep(0.0052, 0.0052 + max(footprint, 0.0003), radius);
+              button *= step(-0.5, number) * step(number * every + 0.02, long_);
+              float light = dot(uGarment.rgb, vec3(0.2126, 0.7152, 0.0722));
+              vec3 shell = light > 0.35 ? vec3(0.60, 0.57, 0.50) : light > 0.05 ? vec3(0.44, 0.40, 0.33) : vec3(0.035);
+              float holes = 1.0 - smoothstep(0.0005, 0.0009, length(abs(at) - 0.0012));
+              shell *= 1.0 - 0.75 * holes * (1.0 - smoothstep(0.0004, 0.0010, footprint));
+              albedo = mix(albedo, shell, button);
+              relief += 0.0011 * button * smoothstep(0.0030, 0.0044, radius) + 0.0007 * button;
+              float shade = smoothstep(0.0086, 0.0050, radius) * (1.0 - button) * step(-0.5, number) * step(number * every + 0.02, long_);
+              albedo *= 1.0 - 0.35 * shade;
+              pressed = button;
+            }
+            if (material == 15) {
+              // Stitched cuffs, and a yoke over the back.
+              sewn = min(sewn, abs(along - 0.486));
+              if (!front && along < 0.0) sewn = min(sewn, abs(down - 0.075));
+            }
+          }
+          clothSheen = vec2(0.5, 0.5);
+          specularWeight = 0.3;
+        }
+        threads *= 1.0 - pressed;
+        roughness = mix(roughness, 0.35, pressed);
+        specularWeight = mix(specularWeight, 1.0, pressed);
+        clothSheen.x *= 1.0 - pressed;
+      } else if (material == 11) {
+        // Tight sleeves.
+        sewn = abs(along - 0.470);
+        clothSheen = vec2(0.3, 0.35);
+        specularWeight = 0.6;
+        roughness -= 0.1;
+        threads *= 0.4;
+#endif
       } else if (material == 5) {
         // Cotton: ribbed cuffs and waistband on sweatshirts, sewn hems on others.
         bool warm = vSurface.y > 0.3;
@@ -1515,6 +2100,9 @@ void main() {
           // Laces: woven.
           albedo = bright > 0.45 ? vec3(0.80, 0.79, 0.76) : vec3(0.70, 0.70, 0.68);
           if (material == 9 && bright <= 0.45) albedo = vec3(0.05);
+#ifdef STYLED
+          if (boot) albedo = mix(upper * 0.5, vec3(0.30, 0.20, 0.10), bright > 0.2 ? 0.3 : 0.0);
+#endif
           albedo *= 0.85 + 0.15 * exp(clamp(tones.x, -0.5, 0.4));
           roughness = 0.85;
           clothSheen = vec2(0.4, 0.5);
@@ -1527,6 +2115,11 @@ void main() {
             roughness = 0.35;
           } else if (material == 8) {
             albedo = vec3(0.74, 0.72, 0.68);
+#ifdef STYLED
+            // The soles of boots are dark, with a heel of stacked leather.
+            if (boot) albedo = vec3(0.035, 0.027, 0.022);
+            if (boot) accent = vec3(0.06, 0.04, 0.03);
+#endif
             float line = abs(height - 0.0205) - 0.0011;
             albedo = mix(accent, albedo, smoothstep(-0.0003, 0.0003 + footprint, line));
             float grip = 1.0 - smoothstep(0.006, 0.0065, height);
@@ -1564,13 +2157,35 @@ void main() {
             float ribs = smoothstep(0.60, 0.64, along) * (1.0 - toe) * step(0.02, height);
             relief = 0.00025 * ribs * sin(along * 520.0) + 0.0004 * sewnOn;
           } else if (material == 8) {
+#ifdef STYLED
+            if (canvas) {
+              // One piece of cloth, with a rubber cap over the toes.
+              albedo = upper * exp(clamp(tones.x * 0.9, -0.6, 0.4));
+              albedo = mix(albedo, vec3(0.70, 0.68, 0.64), toe);
+              threads *= 1.0 - toe;
+              heel = 0.0;
+              stay = 0.0;
+              sewnOn = toe;
+            } else if (boot) {
+              // Smooth leather that is darker at toes and heel.
+              albedo *= mix(1.0, 0.72, max(smoothstep(0.62, 0.95, along), smoothstep(0.25, 0.05, along)));
+              accent = upper;
+            }
+#endif
             albedo = mix(albedo, accent, heel * 0.85);
             // Small holes over the toes.
             vec2 holes = fract(vec2(along * 260.0, vSurface.y * 1000.0) / 7.0) - 0.5;
             float hole = (1.0 - smoothstep(0.13, 0.17, length(holes))) * smoothstep(0.70, 0.71, along) * (1.0 - smoothstep(0.775, 0.785, along)) * (1.0 - smoothstep(0.024, 0.026, across));
+#ifdef STYLED
+            if (canvas || boot) hole = 0.0;
+#endif
             albedo *= 1.0 - 0.75 * hole;
             relief = 0.0008 * sewnOn - 0.0006 * hole;
             roughness = 0.52 + tones.y * 0.5;
+#ifdef STYLED
+            if (canvas) roughness = mix(0.88, 0.55, toe);
+            if (boot) roughness = 0.40 + tones.y * 0.5;
+#endif
           } else {
             // Knitted, with smooth pieces welded on.
             albedo = upper * exp(clamp(tones.x * 1.6 * (1.0 - sewnOn), -0.9, 0.4));

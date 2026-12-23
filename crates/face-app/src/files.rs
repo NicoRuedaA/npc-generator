@@ -55,7 +55,7 @@ pub fn parse_codes(text: &str) -> (Vec<Profile>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy_face::Presentation;
+    use bevy_face::{Extra, Presentation};
 
     #[test]
     fn reads_codes_and_reports_bad_lines() {
@@ -64,6 +64,17 @@ mod tests {
         assert_eq!(profiles, [profile]);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].starts_with("line 3:"));
+    }
+
+    #[test]
+    fn the_longest_file_names_fit() {
+        // Every option of a goalkeeper or captain, and a body of their own.
+        let mut longest = Profile::new(u32::MAX, 60, Presentation::Neutral);
+        for &item in Extra::ALL {
+            longest = longest.with_extra(item, u8::MAX);
+        }
+        longest = longest.with_physique(longest.physique());
+        assert!(file_name(&longest).len() <= 255);
     }
 
     #[test]

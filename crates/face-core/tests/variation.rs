@@ -17,7 +17,7 @@ fn codes_keep_every_trait() {
         let age = 16 + (seed % 45) as u8;
         let profile = Profile::new(seed, age, PRESENTATIONS[seed as usize % 3]);
         let code = profile.to_string();
-        assert!(code.starts_with("SF6~"));
+        assert!(code.starts_with("SF7~"));
         assert_eq!(code.parse(), Ok(profile), "{code}");
     }
 }
@@ -46,7 +46,7 @@ fn new_faces_use_more_head_shapes() {
     };
     let broad = Profile::new(7, 30, Presentation::Neutral);
     let narrow = Profile::classic(7, 30, Presentation::Neutral).enriched();
-    assert!(broad.to_string().starts_with("SF6~"));
+    assert!(broad.to_string().starts_with("SF7~"));
     assert!(narrow.to_string().starts_with("SF3~"));
     let (a, b) = (positions(&broad), positions(&narrow));
     let farthest = a

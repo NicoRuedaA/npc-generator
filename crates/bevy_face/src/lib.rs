@@ -14,6 +14,9 @@
 //! App::new().add_plugins((DefaultPlugins, FacePlugin)).add_systems(Startup, show);
 //! ```
 //!
+//! [`Team`] makes a squad with one kit, and [`Profile::with_extra`] sets haircuts,
+//! tattoos, numbers and the other options of [`Extra`].
+//!
 //! Faces are generated on background threads and drawn with the graphics
 //! device the game already uses, at most one per frame. Dropping the handle
 //! cancels the work. The images are display-ready and opaque.
@@ -31,8 +34,8 @@ use face_render::{FaceModel, Framing, Readback, Renderer, View};
 
 pub use body_core::{self, Clothes, Pose};
 pub use face_core::{
-    self, Expression, Feature, Gaze, Kit, Measure, Physique, Presentation, Profile, Rgb, Trait,
-    Variation,
+    self, Expression, Extra, Feature, Gaze, Kit, Measure, Physique, Presentation, Profile, Rgb,
+    Strip, Team, Trait, Variation,
 };
 pub use face_render::{self, Camera, Lighting};
 

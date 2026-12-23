@@ -1,7 +1,10 @@
 """Fit GNM Body v4.0 to the reference bodies and read poses off their animations.
 
     uv run --with numpy --with scipy --with torch \
-        python tools/fit_body.py <gnm_body.npz> <folder with base_*_animada.glb>
+        python tools/fit_body.py <gnm_body.npz> <folder with base_*_animada.glb> [--poses]
+
+With --poses it only reads poses that are new in body-poses.json; the bodies and
+the other poses stay as they are.
 
 The references are the ten adult bodies of `open city`, made with Meshy: a slim,
 a standard, a heavy, a muscular and an old one of each sex. Every one has a mesh
@@ -237,10 +240,13 @@ def fit(model, reference, random):
 POSES = json.loads((OUTPUT.parent / "body-poses.json").read_text())
 
 
+PARENTS = {"spine_1": "Hips", "spine_2": "Spine", "spine_3": "Chest", "left_shoulder": "Shoulder_R", "right_shoulder": "Shoulder_L",
+           "left_toe_base": "Toe_R", "right_toe_base": "Toe_L"}
+
+
 def poses(model, reference, fitted):
     """Rotation in space of the joints in every pose, the chest facing ahead."""
-    parent = {"spine_1": "Hips", "spine_2": "Spine", "spine_3": "Chest", "left_shoulder": "Shoulder_R", "right_shoulder": "Shoulder_L",
-              "left_toe_base": "Toe_R", "right_toe_base": "Toe_L"} | JOINTS
+    parent = PARENTS | JOINTS
     result = {}
     for name, pose in POSES.items():
         animation, moment = pose["animation"], pose["moment"]
@@ -256,6 +262,59 @@ def poses(model, reference, fitted):
                 turns.append(turns[model.parents[k]])
         result[name] = {"turns": np.round(turns, 5).tolist()}
     return result
+
+
+def stored_fit(names, reference, known):
+    """Turns of the joints that lay the model over the standard man, from the
+    poses that were read with them."""
+    from scipy.optimize import least_squares
+
+    moved = {name: reference.turns(POSES[name]["animation"], POSES[name]["moment"]) for name in known}
+    joints = {theirs: names.index(ours) for ours, theirs in JOINTS.items()}
+    joints |= {"Spine": names.index("spine_2"), "Chest": names.index("spine_3")}
+
+    def about(angle):
+        return np.array([[np.cos(angle), 0, -np.sin(angle)], [0, 1, 0], [np.sin(angle), 0, np.cos(angle)]])
+
+    def fits(angles, theirs, k):
+        return [
+            moved[name][theirs].T @ about(angle).T @ np.array(pose["turns"][k])
+            for angle, (name, pose) in zip(angles, known.items())
+        ]
+
+    def apart(angles):
+        return np.concatenate([
+            (np.array(every) - np.mean(every, 0)).ravel() for theirs, k in joints.items() for every in [fits(angles, theirs, k)]
+        ])
+
+    found = least_squares(apart, np.zeros(len(known)))
+    print(f"the stored poses agree to {abs(apart(found.x)).max():.6f}")
+
+    def pure(m):
+        u, _, v = np.linalg.svd(m)
+        return u @ v
+
+    return lambda theirs, k: pure(np.mean(fits(found.x, theirs, k), 0))
+
+
+def new_poses(path, folder):
+    """Read only the poses that are not in the output yet."""
+    data = np.load(path, allow_pickle=False)
+
+    class Skeleton:
+        joint_names = [str(name) for name in data["joint_names"]]
+        parents = data["joint_parent_indices"]
+
+    stored = json.loads(OUTPUT.read_text())
+    reference = Glb(folder / KINDS["man_standard"])
+    fit_of = stored_fit(Skeleton.joint_names, reference, stored["poses"])
+    parent = PARENTS | JOINTS
+    fitted = [fit_of(parent[name], k) if name in parent else None for k, name in enumerate(Skeleton.joint_names)]
+    read = poses(Skeleton, reference, fitted)
+    for name, pose in stored["poses"].items():
+        print(f"{name}: {abs(np.array(pose['turns']) - np.array(read[name]['turns'])).max():.6f} from the stored one")
+    stored["poses"] = {name: stored["poses"].get(name, read[name]) for name in POSES}
+    OUTPUT.write_text(json.dumps(stored, separators=(",", ":")) + "\n")
 
 
 def main(path, folder):
@@ -275,4 +334,4 @@ def main(path, folder):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), Path(sys.argv[2]))
+    (new_poses if "--poses" in sys.argv else main)(Path(sys.argv[1]), Path(sys.argv[2]))

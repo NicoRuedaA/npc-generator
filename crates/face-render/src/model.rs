@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use face_core::{
-    CONTACT_SAMPLES, EyeRig, FIELD_COUNT, Face, HairPattern, HeadTopology, Mesh, NEIGHBORS,
-    Parting, Pigment, Presentation, REDUCED_FRACTION, Randomizer, StrandMesh, StrandVertex,
-    bust_neighbors, cloth_color, hash_seed, srgb_to_linear,
+    CONTACT_SAMPLES, Casual, Extra, EyeRig, FIELD_COUNT, Face, HairPattern, HeadTopology, Mesh,
+    NEIGHBORS, Number, Parting, Pigment, Presentation, REDUCED_FRACTION, Randomizer, Rgb,
+    StrandMesh, StrandVertex, bust_neighbors, cloth_color, hash_seed, srgb_to_linear,
 };
 use glam::DVec3;
 use wgpu::util::DeviceExt;
@@ -290,6 +290,8 @@ pub(crate) struct FaceData {
     pub seed: u32,
     /// Not a classic face.
     pub varied: bool,
+    /// Has some of the options of [`Extra`].
+    pub styled: bool,
 }
 
 fn linear(color: [f64; 3]) -> [f64; 3] {
@@ -345,6 +347,50 @@ struct StrandStyle {
     dither: f64,
     /// 1 for the softer light of new faces.
     real: f64,
+    /// Share of the light around that reaches it. The reflector in front of
+    /// dark skin is for the face: black hair would turn grey in its light.
+    surroundings: f64,
+    /// See [`face_core::Appearance::dye`].
+    dye: Option<(u8, [f64; 3])>,
+}
+
+/// Scars, tattoos and other things on the skin that not everybody has.
+fn marks(look: &mut Uniforms, face: &Face) {
+    let get = |item| f64::from(face.profile.extra(item));
+    let scar = face.scar.map(|ends| {
+        let [[ax, ay, az], [bx, by, bz]] = ends;
+        [ax, ay, az, 0.0011, bx, by, bz, 0.0]
+    });
+    let mut random = Randomizer::new(hash_seed(&format!("{}:tattoos", face.profile.seed())));
+    let mut between = |low: f64, high: f64| low + (high - low) * random.next_f64();
+    let places = [
+        between(-0.5, 0.9),
+        between(0.325, 0.375),
+        between(-0.5, 0.9),
+        between(0.325, 0.375),
+    ];
+    let casual = Casual::of(&face.profile);
+    let [r, g, b] = casual.map_or([0.0; 3], |casual| shade(casual.color));
+    let pattern = casual.map_or(0.0, |casual| f64::from(casual.pattern));
+    let [x, y, z] = casual.map_or([0.0; 3], |casual| shade(casual.trim));
+    look.set("uGarment", &[r, g, b, pattern])
+        .set("uGarmentTrim", &[x, y, z, 0.0]);
+    look.set("uScar", &scar.unwrap_or([0.0; 8]))
+        .set("uTattoos", &Extra::TATTOOS.map(get))
+        .set("uTattooPlaces", &places)
+        .set(
+            "uWorn",
+            &[
+                get(Extra::TattooInk),
+                get(Extra::Vitiligo),
+                get(Extra::Lenses),
+                f64::from(face.profile.seed() % 997),
+            ],
+        );
+}
+
+fn shade(color: Rgb) -> [f64; 3] {
+    color.channels().map(|channel| f64::from(channel) / 255.0)
 }
 
 /// Static inputs shared by every face.
@@ -364,7 +410,19 @@ impl Loader<'_> {
         let solid = |mesh: &Mesh| Solid::new(device, mesh);
         let bust = solid(body.unwrap_or(&face.bust.mesh));
         let bun = face.bun.as_ref().map(solid);
-        let frames = face.glasses.as_ref().map(|glasses| solid(&glasses.frames));
+        // Earrings are of metal, too.
+        let worn = [
+            face.glasses.as_ref().map(|glasses| &glasses.frames),
+            face.earrings.as_ref(),
+        ];
+        let frames = match worn {
+            [Some(frames), Some(earrings)] => {
+                let mut both = frames.clone();
+                both.extend(earrings);
+                Some(solid(&both))
+            }
+            [frames, earrings] => frames.or(earrings).map(solid),
+        };
         let mut blocks = OcclusionBlocks {
             envelope: count,
             ..Default::default()
@@ -386,6 +444,8 @@ impl Loader<'_> {
         };
         let rigs = &face.eyes.rigs;
         let varied = face.profile.variation().is_some();
+        let dark = 1.0 - face.skin_regions.lightness.clamp(0.0, 1.0);
+        let fill = if varied { 1.0 + 0.7 * dark } else { 1.0 };
         FaceData {
             head: vertex_buffer(device, &self.head(face)),
             envelope: appearance
@@ -409,6 +469,11 @@ impl Loader<'_> {
                     block: blocks.envelope,
                     dither: if varied { 0.5 } else { 0.0 },
                     real: if varied { 1.0 } else { 0.0 },
+                    surroundings: 1.0 / fill,
+                    dye: appearance.dye.map(|(kind, dye)| {
+                        let tied = appearance.hair_style.is_some_and(|style| style.is_tied());
+                        (kind + 5 * u8::from(tied), dye)
+                    }),
                 },
             ),
             beard: strands(
@@ -421,6 +486,8 @@ impl Loader<'_> {
                     block: 0,
                     dither: if varied { 0.6 } else { 0.0 },
                     real: 0.0,
+                    surroundings: 1.0,
+                    dye: None,
                 },
             ),
             brows: strands(
@@ -433,22 +500,22 @@ impl Loader<'_> {
                     block: 0,
                     dither: if varied { 0.22 } else { 0.0 },
                     real: if varied { 0.25 } else { 0.0 },
+                    surroundings: 1.0,
+                    dye: None,
                 },
             ),
-            look: self.look(face),
+            look: self.look(face, figure.map_or(1.0, |(_, scale)| scale)),
             skin_hue: {
                 let skin = living_skin(linear(appearance.skin), face.skin_regions.lightness);
                 skin.map(|value| value / luminance(skin))
             },
-            fill: {
-                let dark = 1.0 - face.skin_regions.lightness.clamp(0.0, 1.0);
-                if varied { 1.0 + 0.7 * dark } else { 1.0 }
-            },
+            fill,
             paper: paper(appearance.kit_primary),
             collar: [face.bust.collar_height, face.bust.collar_z],
             eye_apexes: [0, 1].map(|side| DVec3::from(rigs[side].apex)),
             seed: face.profile.seed(),
             varied,
+            styled: face.profile.has_extras(),
             bust,
             bun,
             frames,
@@ -487,7 +554,12 @@ impl Loader<'_> {
         let light = ((luminance(base) - 0.02) / 0.23).clamp(0.0, 1.0);
         let tips = style.tip_lightening * light * light * (3.0 - 2.0 * light);
         let mut look = Uniforms::new(self.hair_layout);
-        look.set("uHairPigment", &base)
+        let [r, g, b, kind] = style.dye.map_or([0.0; 4], |(kind, dye)| {
+            let [r, g, b] = linear(dye);
+            [r, g, b, kind.into()]
+        });
+        look.set("uHairDye", &[r, g, b, kind])
+            .set("uHairPigment", &base)
             .set("uHairGrey", &linear(pigment.grey))
             .set(
                 "uHairFibre",
@@ -496,6 +568,7 @@ impl Loader<'_> {
             .set("uHairCenter", &face_core::HEAD_CENTER)
             .set("uStrandReal", &[style.real])
             .set("uStrandDither", &[style.dither])
+            .set("uSurroundings", &[style.surroundings])
             .set("uStrandOpacity", &style.opacity)
             .set("uStrandMinPixels", &[style.min_pixels])
             .set_int("uAoBase", &[style.block as i32]);
@@ -510,7 +583,77 @@ impl Loader<'_> {
         }
     }
 
-    fn look(&self, face: &Face) -> Uniforms {
+    /// Pattern, number and crest of the clothes.
+    fn strip(&self, look: &mut Uniforms, face: &Face, scale: f64) {
+        let strip = &face.appearance.strip;
+        let cloth = |of: Rgb| cloth_color(shade(of));
+        let with = |[r, g, b]: [f64; 3], last: f64| [r, g, b, last];
+        let on = if face.profile.has_extras() { 1.0 } else { 0.0 };
+        look.set(
+            "uStrip",
+            &[strip.design.into(), strip.sleeves.into(), scale, on],
+        );
+        let number = strip.number.map(|number| {
+            let (tens, ones) = (number.value / 10, number.value % 10);
+            // Ones are narrower.
+            let narrow = [tens, ones].iter().filter(|&&digit| digit == 1).count();
+            let apart = [0.935, 0.80, 0.66][narrow] / 2.0;
+            let (tens, apart) = match tens {
+                0 => (-1.0, 0.0),
+                _ => (f64::from(tens), apart),
+            };
+            (number, [tens, ones.into(), apart, 1.0])
+        });
+        let ink = |number: &Number| {
+            let on_patch = if number.patch.is_some() { 1.0 } else { 0.0 };
+            with(cloth(number.color), on_patch)
+        };
+        look.set("uNumber", &number.map_or([0.0; 4], |(_, digits)| digits))
+            .set(
+                "uNumberInk",
+                &number.map_or([0.0; 4], |(number, _)| ink(&number)),
+            )
+            .set(
+                "uNumberPatch",
+                &number
+                    .and_then(|(number, _)| number.patch)
+                    .map_or([0.0; 3], cloth),
+            )
+            .set(
+                "uNumberSize",
+                &number.map_or([0.0; 3], |(number, _)| {
+                    number.heights.map(|height| f64::from(height) / 100.0)
+                }),
+            );
+        let crest = strip.crest;
+        look.set(
+            "uCrest",
+            &crest.map_or([0.0; 4], |crest| {
+                let [outline, parts, symbol] =
+                    [crest.outline, crest.parts, crest.symbol].map(f64::from);
+                [outline, parts, symbol, crest.half_side()]
+            }),
+        )
+        .set(
+            "uCrestColors",
+            crest
+                .map_or([[0.0; 3]; 2], |crest| crest.colors.map(cloth))
+                .as_flattened(),
+        )
+        .set(
+            "uCrestInk",
+            &crest.map_or([0.0; 3], |crest| cloth(crest.ink)),
+        )
+        .set(
+            "uArmband",
+            &strip
+                .armband
+                .map_or([0.0; 4], |band| with(cloth(band), 1.0)),
+        );
+    }
+
+    /// `scale` has the meters for each unit of the clothes.
+    fn look(&self, face: &Face, scale: f64) -> Uniforms {
         let topology = self.topology;
         let appearance = &face.appearance;
         let flag = |value: bool| if value { 1.0 } else { 0.0 };
@@ -541,6 +684,8 @@ impl Loader<'_> {
             .set("uBrowRoot", &darker(appearance.brow.mean()))
             .set("uKitPrimary", &cloth(appearance.kit_primary))
             .set("uKitSecondary", &cloth(appearance.kit_secondary))
+            .set("uKitHem", &cloth(shade(appearance.strip.hem)))
+            .set("uKitRings", &cloth(shade(appearance.strip.rings)))
             .set(
                 "uSkinRegions",
                 &[
@@ -659,8 +804,10 @@ impl Loader<'_> {
                 &[face.bust.collar_height, face.bust.collar_z],
             );
 
+        self.strip(&mut look, face, scale);
+        marks(&mut look, face);
         let (mut region, mut volume, mut softness, mut tint) = ([0.0; 4], [0.0; 4], 1.0, 0.0);
-        let mut shape = [0.0; 2];
+        let (mut shape, mut bare) = ([0.0; 2], 0.0);
         if let Some(style) = &appearance.hair_style {
             let pattern = match style.pattern {
                 HairPattern::Plain | HairPattern::CenterPart => 0.0,
@@ -672,6 +819,7 @@ impl Loader<'_> {
             region = [style.hairline, style.back, style.fade, style.thickness];
             volume = [style.top, style.texture, pattern, 1.0];
             shape = style.hairline_personality();
+            bare = style.bare_crown();
             softness = style.hairline_softness();
             tint = style.scalp_tint();
         }
@@ -686,6 +834,7 @@ impl Loader<'_> {
         look.set("uHairStyle", &region)
             .set("uHairStyle2", &volume)
             .set("uHairlineShape", &shape)
+            .set("uBareCrown", &[bare])
             .set("uHairlineSoftness", &[softness])
             .set("uHairPart", &[part[0], part[1], part[2], tint]);
 
@@ -752,7 +901,11 @@ impl Loader<'_> {
                 iris.limbal_ring,
                 iris.central_tint,
                 iris.vessels,
-                iris_pattern(iris.offset[1], linear(face.appearance.iris)),
+                iris_pattern(
+                    iris.offset[1],
+                    linear(face.appearance.iris),
+                    face.profile.has_extras(),
+                ),
             ],
         )
         .set("uIrisOffset", &iris.offset)
@@ -764,12 +917,16 @@ impl Loader<'_> {
 
 /// Which photographed iris (row of `irises.png`) suits a color: the first
 /// three are light, the last two have the deep openings of dark ones.
-fn iris_pattern(draw: f64, color: [f64; 3]) -> f64 {
-    if luminance(color) > 0.1 {
-        draw % 3.0
-    } else {
-        2.0 + draw % 2.0
+///
+/// Faces without extras keep the parts of two rows that they always had.
+fn iris_pattern(draw: f64, color: [f64; 3], more: bool) -> f64 {
+    let light = luminance(color) > 0.1;
+    if more {
+        // From the fourth on, rows of `irises-more.png`.
+        let rows = if light { [0, 1, 2, 4] } else { [2, 3, 5, 6] };
+        return f64::from(rows[draw as usize % rows.len()]);
     }
+    if light { draw % 3.0 } else { 2.0 + draw % 2.0 }
 }
 
 fn envelope(face: &Face) -> Vec<MeshVertex> {
