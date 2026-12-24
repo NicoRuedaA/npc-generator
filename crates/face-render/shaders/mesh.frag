@@ -477,11 +477,61 @@ float striped(float way, float half_, float pixel) {
   float soft = clamp(pixel, 0.004, 0.5);
   return smoothstep(0.5 - half_ - soft, 0.5 - half_ + soft, off);
 }
+// Tape that throws the light back.
+const vec3 TAPE = vec3(0.56, 0.57, 0.58);
+// What the uniforms of some trades have on them; the numbers are those of
+// `Print` in face-core. The arguments are those of `garmentColor`.
+vec3 uniformColor(vec3 base, int print, float turn, float radius, float down, float along, float pixel) {
+  vec3 trim = uGarmentTrim.rgb;
+  bool sleeve = along > 0.05;
+  if (print == 1) {
+    // Two rows of squares around the chest.
+    vec2 at = vec2(turn * 44.0, (down - 0.205) / 0.021);
+    if (sleeve || at.y < 0.0 || at.y > 2.0) return base;
+    float fine = pixel / 0.021;
+    float odd = sin(at.x * 3.14159265) * sin(at.y * 3.14159265);
+    vec3 other = mix(base, vec3(0.07, 0.20, 0.52), 0.8);
+    return mix(other, trim, smoothstep(-fine, fine, odd));
+  }
+  if (print == 2 || print == 3) {
+    vec3 cloth = base;
+    if (print == 3) {
+      // The vest ends at the shoulders, and is open at the front.
+      float inside = min(-0.004 - along, down - 0.012);
+      if (abs(turn) < 0.25) inside = min(inside, radius * abs(sin(turn * 6.2831853)) - 0.006);
+      if (along > -0.004) inside = -0.004 - along;
+      cloth = mix(base, trim, covering(inside, pixel));
+      if (inside < 0.0) return cloth;
+    }
+    float tape = 1.0;
+    if (sleeve) tape = abs(along - 0.135) - 0.025;
+    else tape = min(abs(down - 0.300), abs(down - 0.425)) - 0.025;
+    if (!sleeve && down < 0.300) {
+      // Over the shoulders, too.
+      tape = min(tape, abs(radius * abs(sin(turn * 6.2831853)) - 0.085) - 0.025);
+    }
+    // A line of the other color along both edges.
+    if (print == 2) cloth = mix(cloth, trim, covering(0.012 - tape, pixel));
+    return mix(cloth, TAPE, covering(-tape, pixel));
+  }
+  if (print == 4) {
+    if (sleeve || abs(turn) > 0.25) return base;
+    float across = abs(radius * sin(turn * 6.2831853)) - 0.052;
+    float row = (down - 0.075) / 0.082;
+    vec2 at = vec2(across, (fract(row) - 0.5) * 0.082);
+    float button = covering(0.0068 - length(at), pixel) * step(0.0, row) * step(row, 4.0);
+    return mix(base, trim, button);
+  }
+  // Shoulders and the top of the sleeves.
+  return mix(base, trim, covering(sleeve ? 0.045 - along : 0.115 - down - 0.10 * radius, pixel));
+}
 // Colors of street tops: `turn` goes once around the trunk, `radius` is the way
 // from its middle and `down` that from the collar (m); `along` and `around` are
 // the same on the sleeves.
 vec3 garmentColor(float turn, float radius, float down, float along, float around, float pixel) {
   vec3 base = uGarment.rgb;
+  int print = int(uGarmentTrim.w + 0.5);
+  if (print > 0) return uniformColor(base, print, turn, radius, down, along, pixel);
   if (uGarment.w < 0.5) return base;
   bool sleeve = along > 0.05;
   // Around the trunk it is a length from the middle of the front or the back to
@@ -1651,6 +1701,17 @@ void main() {
       normal = raised(normal, rib * 0.00012 * seen);
       geometricNormal = normal;
       clothSheen = vec2(0.3, 0.45);
+      if (vSurface.x > 2.5) {
+        // Hard plastic.
+        normal = safeNormalize(vViewNormal, normal);
+        if (dot(normal, viewDirection) < 0.0) normal = -normal;
+        geometricNormal = normal;
+        albedo = uHat.rgb;
+        roughness = 0.34;
+        f0 = 0.045;
+        wrap = 0.05;
+        clothSheen = vec2(0.0, 0.45);
+      }
     }
 #endif
   } else if (uComponent == 6) {
@@ -2080,6 +2141,12 @@ void main() {
         sewn = min(min(abs(vEyeMask.x), abs(height - vSurface.y - 0.025)), min(made.x, made.y));
         relief += 0.0006 * made.z;
         clothSheen = vec2(0.35, 0.45);
+#ifdef STYLED
+        if (abs(uGarmentTrim.w - 2.0) < 0.5) {
+          // Reflective bands under the knees.
+          albedo = mix(albedo, TAPE, covering(0.025 - abs(height - 0.295), footprint));
+        }
+#endif
       } else {
         // Shoes. vUv.x goes from heel to toe, height starts at the floor,
         // vSurface.y is the way to the side and vEyeMask.x the piece.

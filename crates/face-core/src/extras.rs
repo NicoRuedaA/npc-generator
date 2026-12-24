@@ -70,6 +70,8 @@ extras! {
     TattooInk "tattooInk" ["black", "color"]
     ScarPlace "scarPlace" ["usual", "brow", "cheekbone", "forehead", "lip", "chin"]
     Vitiligo "vitiligo" ["none", "light", "medium", "wide"]
+    /// Uniform for the street instead of clothes of their own.
+    Trade "trade" ["none", "police", "nurse", "paramedic", "builder", "waiter", "courier", "street-cleaner", "mechanic", "cook", "guard"]
 }
 
 const COUNT: usize = Extra::ALL.len();
@@ -167,7 +169,7 @@ impl Extras {
 }
 
 /// Haircuts of the first catalog, before those of [`Extra::Cut`].
-const CATALOG: u8 = 16;
+pub(crate) const CATALOG: u8 = 16;
 
 /// How usual each haircut is for men and for women, and how much more on dark
 /// skin than on fair skin (1 is the same).
@@ -207,7 +209,7 @@ const CUTS: [[f64; 3]; 32] = [
 ];
 
 /// Cuts that a hat does not fit over.
-fn too_high_for_hats(cut: u32) -> bool {
+pub(crate) fn too_high_for_hats(cut: u32) -> bool {
     matches!(cut, 11 | 12 | 22 | 23 | 25 | 28 | 30)
 }
 
@@ -273,8 +275,13 @@ pub(crate) fn long_trousers(seed: u32) -> bool {
     Randomizer::new(hash_seed(&format!("{seed}:extra:trousers"))).chance(0.2)
 }
 
-/// Haircut (up to 31) that goes with a face.
-fn natural_cut(profile: &Profile, random: &mut Randomizer) -> u32 {
+/// Haircut (up to 31) that goes with a face; `fits` says how usual it is at its
+/// age.
+pub(crate) fn natural_cut(
+    profile: &Profile,
+    random: &mut Randomizer,
+    fits: impl Fn(u32) -> f64,
+) -> u32 {
     let dark = profile.get(Feature::Skin) >= 4;
     let choices: Vec<(u32, f64)> = (0..)
         .zip(CUTS)
@@ -284,7 +291,8 @@ fn natural_cut(profile: &Profile, random: &mut Randomizer) -> u32 {
                 Presentation::Feminine => women,
                 Presentation::Neutral => (men + women) / 2.0,
             };
-            (cut, usual * if dark { on_dark } else { 2.0 - on_dark })
+            let usual = usual * if dark { on_dark } else { 2.0 - on_dark };
+            (cut, usual * fits(cut))
         })
         .collect();
     random.weighted(&choices)
@@ -324,7 +332,7 @@ pub(crate) fn natural_extras(profile: &Profile) -> NaturalExtras {
 
     // Hair.
     let visible = profile.get(Feature::HairVisible) == 1;
-    let mut cut = natural_cut(profile, &mut stream(Extra::Cut));
+    let mut cut = natural_cut(profile, &mut stream(Extra::Cut), |_| 1.0);
     let mut random = stream(Extra::Baldness);
     if visible && random.chance(baldness_chance(profile)) {
         let grade = random.weighted(&[(2, 0.5), (3, 0.3), (4, 0.2)]);
@@ -479,12 +487,17 @@ pub(crate) fn natural_extras(profile: &Profile) -> NaturalExtras {
     };
     extras.set(Extra::BottomColor, colors_below as u8);
 
-    NaturalExtras {
+    let natural = NaturalExtras {
         extras,
         // Codes of new players keep a catalog value even when it is not used.
         hair: if cut < u32::from(CATALOG) { cut } else { 0 },
         headwear,
         colors,
+    };
+    if profile.is_citizen() {
+        crate::citizen::adapt(profile, natural)
+    } else {
+        natural
     }
 }
 

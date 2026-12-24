@@ -62,12 +62,23 @@ fn head_size(profile: &Profile, own: f64) -> f64 {
         Presentation::Neutral => (1.025, 169.2, 0.219),
     };
     let height = f64::from(profile.physique().get(Measure::Height));
+    let childhood = profile.childhood();
+    if childhood > 0.0 {
+        // Children have a smaller and lower head, and boys and girls the same.
+        let size = 1.025 + (size - 1.025) * profile.maturity();
+        let usual = usual * (1.0 - 0.038 * childhood);
+        return size
+            * profile.head_growth()
+            * (height / profile.usual_height()).powf(0.4)
+            * (usual / own).clamp(0.8, 1.25).sqrt();
+    }
     size * (height / stature).powf(0.4) * (usual / own).clamp(0.8, 1.25).sqrt()
 }
 
 impl Anatomy {
-    /// The head has a height (m) of its own in the model.
-    pub fn of(data: &Data, profile: &Profile, head: f64) -> Self {
+    /// The chin and the top of the head have a height (m) of their own in the
+    /// model.
+    pub fn of(data: &Data, profile: &Profile, [chin, crown]: [f64; 2]) -> Self {
         let physique = profile.physique();
         let woman = match profile.presentation() {
             Presentation::Masculine => 0.0,
@@ -78,6 +89,9 @@ impl Anatomy {
         let muscle = physique.offset(Measure::Muscle);
         // The reference is a player of about seventy.
         let old = ((f64::from(profile.age()) - 35.0) / 35.0).max(0.0);
+        // Children have a body of their own instead of that of an adult.
+        let young = profile.young_body();
+        let grown = (1.0 - young).max(0.0);
         let mut amounts = vec![0.0; data.shapes.len()];
         for (share, [base, heavy, lean, muscular, aged]) in [
             (
@@ -101,7 +115,8 @@ impl Anatomy {
                 ],
             ),
         ] {
-            amounts[base as usize] = share;
+            amounts[base as usize] = share * (1.0 - young);
+            let share = share * grown;
             amounts[heavy as usize] = share * weight.max(0.0);
             amounts[lean as usize] = share * (-weight).max(0.0);
             // Fewer muscles than the average take less away than many add.
@@ -111,37 +126,58 @@ impl Anatomy {
         amounts[Shape::Legs as usize] = physique.offset(Measure::Legs);
         amounts[Shape::Shoulders as usize] = physique.offset(Measure::Shoulders);
         amounts[Shape::Waist as usize] = 1.5 * physique.offset(Measure::Waist);
+        for shape in [Shape::Legs, Shape::Shoulders, Shape::Waist] {
+            amounts[shape as usize] *= 0.6 + 0.4 * grown;
+        }
+        // Teenagers are taller before they are broader: at 12 their shoulders
+        // are 84 % as broad as at 18 (Snyder et al. 1977).
+        amounts[Shape::Shoulders as usize] -= 2.2 * young * grown;
         for (k, amount) in amounts[Shape::Own as usize..].iter_mut().enumerate() {
             let text = format!("{}:body:own:{k}", profile.seed());
             let mut random = Randomizer::new(hash_seed(&text));
             let sum: f64 = (0..3).map(|_| random.next_f64()).sum();
-            *amount = (sum / 3.0 - 0.5) * 3.0;
+            *amount = (sum / 3.0 - 0.5) * 3.0 * (0.6 + 0.4 * grown);
         }
 
         let wide = |point: &[f32; 3]| point.map(f64::from);
         let mut points: Vec<Vec3> = data.points.iter().map(wide).collect();
         let mut joints: Vec<Vec3> = data.joints.iter().map(wide).collect();
-        let mut apply = |shape: usize, amount: f64| {
-            let movement = &data.shapes[shape];
-            for (point, by) in points.iter_mut().zip(&movement.points) {
-                *point = add(*point, scale(wide(by), amount));
-            }
-            for (joint, by) in joints.iter_mut().zip(&movement.joints) {
-                *joint = add(*joint, scale(wide(by), amount));
-            }
-        };
         for (shape, &amount) in amounts.iter().enumerate() {
             if amount != 0.0 {
-                apply(shape, amount);
+                data.shapes[shape].apply(&mut points, &mut joints, amount);
+            }
+        }
+        if young > 0.0 {
+            let [boy, girl, boy_heavy, girl_heavy] = &data.children;
+            // Thin children differ less from the usual ones than heavy ones.
+            let weight = weight * if weight < 0.0 { 0.45 } else { 1.0 };
+            for (share, usual, heavy) in [(1.0 - woman, boy, boy_heavy), (woman, girl, girl_heavy)]
+            {
+                if share > 0.0 {
+                    usual.apply(&mut points, &mut joints, share * young);
+                    heavy.apply(&mut points, &mut joints, share * young * weight);
+                }
             }
         }
         // The head keeps its size, so the body makes up for the whole height.
-        let top = STATURE + GROUND;
-        let unit = head_size(profile, head);
+        let top = if profile.is_citizen() {
+            // The neck of a child meets its body higher up.
+            crown - 0.0075 * profile.childhood()
+        } else {
+            STATURE + GROUND
+        };
+        let unit = head_size(profile, crown - chin);
         let height = f64::from(physique.get(Measure::Height)) / 100.0 / unit;
         let neck = f64::from(data.joints[joint::NECK][1]);
-        let extra = (height - STATURE) / (neck - GROUND);
-        apply(Shape::Taller as usize, extra * BONES);
+        // From the neck to the ground, and what it takes to be that tall.
+        let (long, more) = if young > 0.0 {
+            let sole = points.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let long = joints[joint::NECK][1] - sole;
+            (long, height - (top - neck) - long)
+        } else {
+            (neck - GROUND, height - (top - GROUND))
+        };
+        data.shapes[Shape::Taller as usize].apply(&mut points, &mut joints, more / long * BONES);
         // Every shape grows from its middle; the neck stays below the head.
         let base = data.joints[joint::NECK].map(f64::from);
         let back = sub(base, joints[joint::NECK]);

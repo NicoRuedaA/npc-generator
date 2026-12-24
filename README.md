@@ -1,6 +1,6 @@
 # bevy-face
 
-Player faces, and whole players, from short codes: a Bevy 0.20 plugin, an editor, and a command that makes portraits in bulk. Ported from the JavaScript `face-generator` project.
+People for games, from short codes: players of a team, or the people of a Spanish town from 6 to 85 years, as portraits or from head to toe. A Bevy 0.20 plugin, an editor, and a command that makes pictures in bulk. Ported from the JavaScript `face-generator` project.
 
 ![Portraits of 28 generated players](docs/faces.jpg)
 
@@ -20,6 +20,9 @@ cargo run -p face-app -- batch --lighting stadium --turn 0 --lens 1.5
 cargo run -p face-app -- batch --expression smile --gaze left
 cargo run -p face-app -- batch --body yes --size 1024      # head to toe
 cargo run -p face-app -- batch --body yes --clothes street --pose walking
+cargo run -p face-app -- batch --town yes --body yes          # people of a town
+cargo run -p face-app -- batch --town yes --age 6-12
+cargo run -p face-app -- batch --town yes --trade waiter --body yes
 ```
 
 `cargo run -p face-app -- --help` lists all the options. The editor changes every trait, and the gallery offers new faces to start from:
@@ -27,6 +30,38 @@ cargo run -p face-app -- batch --body yes --clothes street --pose walking
 ![Editor with a face and its traits](docs/editor.jpg)
 
 ![Gallery of random faces](docs/gallery.jpg)
+
+## People of a town
+
+`Profile::someone(seed)` is anybody in a street in Spain, and `Profile::citizen(seed, age, presentation)` someone of an age from 6 to 85:
+
+![28 people of a town](docs/town.jpg)
+
+![The same people from head to toe](docs/town-bodies.jpg)
+
+The same two people at 6, 10, 14, 20, 35, 50, 65 and 80 years:
+
+![A woman and a man at eight ages](docs/ages.jpg)
+
+- **Who they are.** Ages, sexes and countries of birth have the shares of the population of Spain on 1 January 2026 [9]. How skin tones, eyes and hair go with a place of birth is an assumption.
+- **Children** have the stature and the body mass index of the WHO reference [10, 11], with the overweight measured in Spain [12], and heads and faces with the proportions that Snyder et al. measured from 2 to 19 years [13]. Nobody under 18 has a trade or tattoos, and nobody under 16 a beard, sideburns or a bald crown, whatever a code asks for. `Profile::is_minor` tells the game who is under 18.
+- **Adults** have the stature of those born in the same decade [14] and the body mass index of the Spanish health survey of 2023 [15], not that of athletes.
+- **Age** shows after 60 in deeper folds and lines, thinner lips and spots. Hair turns grey at a different age and speed for everybody [16], players as well, and men lose it as counted by Severi et al. [17].
+- **Clothes** are those for the street, by age. One in eight of the adults up to 66 wears the uniform of one of ten trades (`Extra::Trade`, `Profile::working_as`): police, nurse, paramedic, builder, waiter, courier, street cleaner, mechanic, cook and guard. They are inventions, with no text or badge of any real organization; how usual each one is has no source.
+
+![The ten trades](docs/trades.jpg)
+
+A portrait shows the uniform only by its color and its hat; the rest needs the whole body. `docs/plan-npcs.md`, in Spanish, lists all the figures with their sources and the assumptions.
+
+9. INE, *Estadística Continua de Población*, 1 January 2026, [table 56937](https://www.ine.es/jaxiT3/Tabla.htm?t=56937).
+10. WHO, [Height-for-age (5-19 years)](https://www.who.int/tools/growth-reference-data-for-5to19-years/indicators/height-for-age).
+11. WHO, [BMI-for-age (5-19 years)](https://www.who.int/tools/growth-reference-data-for-5to19-years/indicators/bmi-for-age).
+12. AESAN, *Estudio ALADINO 2023*.
+13. R. G. Snyder et al., *Anthropometry of Infants, Children, and Youths to Age 18 for Product Safety Design*, UM-HSRI-77-17 (1977).
+14. NCD Risk Factor Collaboration, "A century of trends in adult human height", *eLife* 5:e13410 (2016).
+15. INE, *Encuesta de Salud de España 2023*.
+16. S. Panhard et al., *Br J Dermatol* 167:865-73 (2012).
+17. G. Severi et al., *Br J Dermatol* 149:1207-13 (2003).
 
 ## Whole bodies
 
@@ -50,7 +85,7 @@ There are ten poses (`Pose::ALL`): standing, ready, waving, celebrating, talking
 
 ![Editor with a whole body](docs/editor-body.jpg)
 
-- **Measures** (`Measure::ALL`): height in centimeters (140 to 210), and weight, muscle, shoulders, waist and legs from 0 to 100 with the average at 50.
+- **Measures** (`Measure::ALL`): height in centimeters (100 to 210, and from 140 for those of 16 or more), and weight, muscle, shoulders, waist and legs from 0 to 100 with the average at 50.
 - **Usual body.** Every code already has one, by seed, presentation and age. The mean stature is that of 19-year-olds in Spain: 176.1 cm for men and 162.0 cm for women [1]. Its spread, and the girths of chest, waist and buttocks, come from ANSUR II [2]. New players weigh about as much for their height as professional football players do [6]: a mean body mass index of 23.3 for men and 21.6 for women, measured on 120 of them. Those with older codes keep their usual body.
 - **Proportions.** The head follows the stature as in ANSUR II, so players are on average 7.6 heads tall. `Figure::scale` gives the meters per unit of the mesh, because the head keeps its size there and the body changes; `PortraitRenderer::load_figure` takes it with the body.
 - **Chosen body.** Changing a measure gives an `SF5` code: the code of the face plus the six measures. The face stays the same, and "Usual body" goes back to the shorter code.
@@ -87,9 +122,9 @@ A shirt has one of twelve designs (`Extra::Design`), short sleeves, long sleeves
 
 ## Codes and traits
 
-New faces have an `SF7` code. On top of the catalog (head, nose, hairstyle, ...) it stores 26 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length, untidiness, waves and frizz of the hair, density of the brows and lashes, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
+New faces have an `SF7` code, players and other people alike: it says inside which of them it is. On top of the catalog (head, nose, hairstyle, ...) it stores 26 continuous traits from 0 to 100: shades of skin, eyes and hair, pores, moles, redness, dark circles, length, untidiness, waves and frizz of the hair, density of the brows and lashes, patchiness of the beard, sagging, fullness, asymmetry, distinctiveness, and more (`Trait::ALL`).
 
-`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face, which keeps its head shape. `SF4` and `SF6` faces use the 170 head shapes of the model instead of the first 32, and `SF6` ones have the build of an athlete; saved `SF3`, `SF4` and `SF5` codes still load and keep their head shape and measures, with the newer skin, eyes, hair, glasses, light and expressions. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names. An `SF7` code is an `SF6` one with up to 66 more characters for the options below (`Extra::ALL`, changed with `Profile::with_extra`); with all of them at zero, it stays an older code with the same picture. Versions of this program before `SF7` cannot read those codes.
+`SF2` and `SF1` codes of the original project still give exactly the same face. "Add finer traits" in the editor, or `Profile::enriched`, turns one into an `SF3` face, which keeps its head shape. `SF4` and `SF6` faces use the 170 head shapes of the model instead of the first 32, and `SF6` ones have the build of an athlete; saved `SF3`, `SF4` and `SF5` codes still load and keep their head shape and measures, with the newer skin, eyes, hair, glasses, light and expressions. `Profile::classic` generates faces like the original did, and `Profile::new` generates the new ones, so the same seed or name gives a different face than before; save codes, not names. An `SF7` code is an `SF6` one with up to 68 more characters for the options below (`Extra::ALL`, changed with `Profile::with_extra`); with all of them at zero, it stays an older code with the same picture. Versions of this program before `SF7` cannot read those codes.
 
 There are 32 hairstyles, here on the same face. Each player wears them with a different length, volume and hairline:
 
@@ -119,7 +154,7 @@ The place and the lens also belong to the picture, not to the face. Photographs 
 
 ```toml
 [dependencies]
-bevy_face = { path = "../bevy-face/crates/bevy_face" }
+bevy_face = { path = "../face-generator-rust/crates/bevy_face" }
 ```
 
 ```rust
@@ -136,7 +171,7 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 }
 ```
 
-`Portrait::new(profile).standing(Clothes::Kit, Pose::Waving)` shows the whole player instead.
+`Portrait::new(profile).standing(Clothes::Kit, Pose::Waving)` shows the whole player instead, and `Clothes::usual(&profile)` is what goes with each person: a kit for players and clothes for the street for everybody else.
 
 `request_live` and `update` change a portrait that is already on screen. `PortraitReady` tells when a picture has arrived. Try `cargo run -p bevy_face --example window`.
 
@@ -165,22 +200,24 @@ Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that proje
 
 - `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_skin_ages.py` does it with the color of the skin at each age, `tools/build_irises.py` with the irises, `tools/build_marks.py` with the numbers, crests and tattoos, `tools/build_places.py` with the photographs of places, `tools/build_brows.py` with the eyebrows, `tools/build_accessories.py` (in Blender) with the glasses and hats, and `tools/build_identities.py` with the head shapes of `SF4`.
 - `tools/build_fabrics.py` builds the cloth from its photographs, `tools/build_wrinkles.py` draws the folds of the expressions, and `tools/build_thickness.py` measures how thick the head is at each point.
-- `tools/build_body.py` builds the body from Google's GNM Body v4.0, whose head has the same mesh as the generated ones. `tools/fit_body.py` finds the builds and poses that it uses (`tools/body-fits.json`) in ten reference bodies, which are not part of the repository; `tools/body-poses.json` lists the poses.
+- `tools/build_body.py` builds the body from Google's GNM Body v4.0, whose head has the same mesh as the generated ones. `tools/fit_body.py` finds the builds and poses that it uses (`tools/body-fits.json`) in ten reference bodies, which are not part of the repository; `tools/body-poses.json` lists the poses. With `--children`, both do the same for children, from four more bodies (`tools/child-fits.json`).
+- `tools/build_childhood.py` builds the way back from the face of an adult to that of a child.
 - `tools/compare_realism.sh <face-app> <folder> [earlier folder]` takes the pictures of a fixed group of faces (`reference/realism-codes.txt`) up close, small, in every place, with every expression, and as whole players in both clothes and all poses, next to earlier ones, and prints the time and the size of the data. It needs ImageMagick.
 
 ## Credits
 
 - Fine skin detail: "Infinite, 3D Head Scan" by Lee Perry-Smith, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), modified. Keep this credit in anything that includes the generator; details in `crates/face-render/data/LICENSE-SCAN.txt`.
 - Head model, head shapes and expressions: Google GNM Head, Apache-2.0; see `crates/face-core/data/LICENSE-GNM.txt`.
-- Body: Google GNM Body v4.0 (preview), Apache-2.0, modified; see `crates/body-core/data/LICENSE-GNM.txt`. Its builds and poses were fitted to ten bodies and their animations made with [Meshy](https://www.meshy.ai) on a paid plan; none of their meshes or textures are included.
+- Body: Google GNM Body v4.0 (preview), Apache-2.0, modified; see `crates/body-core/data/LICENSE-GNM.txt`. Its builds and poses were fitted to fourteen bodies, four of them of children, and their animations made with [Meshy](https://www.meshy.ai) on a paid plan; none of their meshes or textures are included.
 - Color of the skin at each age: MakeHuman system assets, CC0; see `crates/face-render/data/LICENSE-AGES.txt`.
+- Shape of children's heads: MakeHuman body shapes, CC0; see `crates/face-core/data/LICENSE-CHILDHOOD.txt`.
 - Eyebrows modelled hair by hair: Mindfront for MakeHuman, CC0; see `crates/face-core/data/LICENSE-BROWS.txt`.
 - Glasses and hats: models by Elvaerwyn, punkduck and Mindfront for MakeHuman, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified, and others that are CC0. Keep this credit too; details in `crates/face-core/data/LICENSE-ACCESSORIES.txt`.
 - Patterns of the irises: photographs by Thomas Tolkien, Iskra22, Lizapopova143, Cristian Ibarra Santillan and Matt Ming, [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified. Keep this credit too; details in `crates/face-render/data/LICENSE-IRISES.txt`.
 - Finest pores of several fictional people and lines of the lips: estimated from pictures made with an image generator (Google Gemini); see `crates/face-render/data/LICENSE-MICRO.txt`.
 - Photographs of places: [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/places/LICENSE.txt`.
 - Cloth and leather: photographs from [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/LICENSE-FABRICS.txt`.
-- Folds of the expressions, shoes, street clothes, numbers, crests and tattoos: own work. Thickness of the head: derived from Google GNM Head, Apache-2.0.
+- Folds of the expressions, shoes, street clothes, uniforms, helmet, numbers, crests and tattoos: own work. Thickness of the head: derived from Google GNM Head, Apache-2.0.
 
 ## License
 

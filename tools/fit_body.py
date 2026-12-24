@@ -1,10 +1,12 @@
 """Fit GNM Body v4.0 to the reference bodies and read poses off their animations.
 
     uv run --with numpy --with scipy --with torch \
-        python tools/fit_body.py <gnm_body.npz> <folder with base_*_animada.glb> [--poses]
+        python tools/fit_body.py <gnm_body.npz> <folder with base_*_animada.glb> [--poses | --children]
 
 With --poses it only reads poses that are new in body-poses.json; the bodies and
-the other poses stay as they are.
+the other poses stay as they are. With --children it fits the bodies of a boy and
+a girl of 1.35 m, and those of heavier ones, with the length of every bone, and
+writes tools/child-fits.json instead.
 
 The references are the ten adult bodies of `open city`, made with Meshy: a slim,
 a standard, a heavy, a muscular and an old one of each sex. Every one has a mesh
@@ -317,6 +319,25 @@ def new_poses(path, folder):
     OUTPUT.write_text(json.dumps(stored, separators=(",", ":")) + "\n")
 
 
+def children(path, folder):
+    """Bodies of children, whose bones are shorter as well."""
+    random = np.random.default_rng(0)
+    torch.set_num_threads(3)
+    model = Model(path, random)
+    kinds = {"boy": "nino", "girl": "nina", "boy_heavy": "nino_gordo", "girl_heavy": "nina_gorda"}
+    file = OUTPUT.with_name("child-fits.json")
+    chosen = [name for name in kinds if name in sys.argv] or list(kinds)
+    result = {}
+    for name in chosen:
+        coefficients, _, error = fit(model, Glb(folder / f"base_{kinds[name]}_animada.glb"), random)
+        result[name] = {"shapes": np.round(coefficients[len(model.bones) :], 4).tolist(),
+                        "bones": {bone: round(float(value), 4) for bone, value in zip(model.bones, coefficients)}}
+        print(f"{name}: median distance {error:.1f} mm", flush=True)
+    # Those that were fitted before stay.
+    result = (json.loads(file.read_text()) if file.exists() else {}) | result
+    file.write_text(json.dumps(result, separators=(",", ":")) + "\n")
+
+
 def main(path, folder):
     random = np.random.default_rng(0)
     torch.set_num_threads(4)
@@ -334,4 +355,5 @@ def main(path, folder):
 
 
 if __name__ == "__main__":
-    (new_poses if "--poses" in sys.argv else main)(Path(sys.argv[1]), Path(sys.argv[2]))
+    task = new_poses if "--poses" in sys.argv else children if "--children" in sys.argv else main
+    task(Path(sys.argv[1]), Path(sys.argv[2]))

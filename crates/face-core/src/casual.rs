@@ -36,6 +36,24 @@ pub enum CasualShoes {
     HighTop,
 }
 
+/// What is drawn on the clothes of some trades. None of it is that of a real
+/// organization. The values must match `garmentColor` in `mesh.frag`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Print {
+    #[default]
+    None,
+    /// A band of squares around the chest.
+    Squares,
+    /// Reflective bands on trunk, sleeves and legs.
+    Bands,
+    /// A vest with reflective bands over the shirt.
+    Vest,
+    /// Two rows of buttons.
+    Buttons,
+    /// Shoulders in another color.
+    Yoke,
+}
+
 /// What a player wears in the street.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Casual {
@@ -49,6 +67,10 @@ pub struct Casual {
     pub pattern: u8,
     pub bottom_color: Rgb,
     pub shoe_color: Rgb,
+    pub print: Print,
+    pub apron: Option<Rgb>,
+    /// Of the hat that belongs to a uniform.
+    pub hat_color: Option<Rgb>,
 }
 
 /// In the order of [`Extra::StreetColor`], without the first value.
@@ -75,9 +97,88 @@ impl Casual {
         Extra::BottomColor,
     ];
 
+    /// The uniform of a trade, a value of [`Extra::Trade`].
+    fn uniform(trade: u8, seed: u32) -> Self {
+        use CasualBottom::{Chinos, Shorts};
+        use CasualShoes::{AnkleBoot, Court, Runner};
+        use CasualTop::{Polo, Shirt, Sweatshirt, TShirt};
+        const BLACK: u32 = 0x17181b;
+        const YELLOW: u32 = 0xd3e23a;
+        const ORANGE: u32 = 0xf2661b;
+        // Those who work for the same company look alike.
+        let mut random = Randomizer::new(hash_seed(&format!("{}:company:{trade}", seed % 97)));
+        let mut pick = |colors: &[u32]| colors[random.below(colors.len() as u32) as usize];
+        let (top, bottom, shoes) = match trade {
+            1 => (Polo, Chinos, AnkleBoot),
+            2 => (TShirt, Chinos, Runner),
+            3 => (Sweatshirt, Chinos, AnkleBoot),
+            4 => (TShirt, Chinos, AnkleBoot),
+            5 => (Shirt, Chinos, Court),
+            6 => (Polo, [Chinos, Shorts][seed as usize / 97 % 2], Runner),
+            7 => (TShirt, Chinos, AnkleBoot),
+            9 => (Shirt, Chinos, Court),
+            _ => (Shirt, Chinos, AnkleBoot),
+        };
+        let (color, trim, below, print) = match trade {
+            1 => (0x1b2a47, 0xe6ebf0, 0x151b29, Print::Squares),
+            2 => {
+                let color = pick(&[0x5fa39c, 0x3b78a8, 0xe9eded, 0x86ad92]);
+                (color, color, color, Print::None)
+            }
+            3 => (pick(&[YELLOW, ORANGE]), 0x1c2b4a, 0x1c2b4a, Print::Bands),
+            4 => (
+                pick(&[0x5b6470, 0x2c3a55, 0xb9bdc1]),
+                pick(&[ORANGE, YELLOW]),
+                pick(&[0x3b3f45, 0x2c3a55, 0x857457]),
+                Print::Vest,
+            ),
+            5 => (pick(&[0xf2f1ee, BLACK]), BLACK, BLACK, Print::None),
+            6 => {
+                let color = pick(&[0xb3262d, 0x14706a, 0xd9741c, 0x4c3a86, 0x2563a8]);
+                (color, 0x23262b, 0x23262b, Print::Yoke)
+            }
+            7 => (YELLOW, 0x24503c, 0x24503c, Print::Bands),
+            8 => {
+                let color = pick(&[0x27457a, 0x474d56, 0x6e2a2a]);
+                (color, color, color, Print::None)
+            }
+            9 => (0xf4f4f1, BLACK, 0x2a2d32, Print::Buttons),
+            _ => (pick(&[0x4e4336, 0x5d6672]), BLACK, BLACK, Print::Yoke),
+        };
+        let shoe = match (trade, shoes) {
+            (4, _) => 0x8a6a45,
+            (2, _) => 0xe6e5e1,
+            _ => BLACK,
+        };
+        Self {
+            top,
+            bottom,
+            shoes,
+            color: Rgb(color),
+            trim: Rgb(trim),
+            pattern: 0,
+            bottom_color: Rgb(below),
+            shoe_color: Rgb(shoe),
+            print,
+            apron: match trade {
+                5 => Some(Rgb(pick(&[BLACK, 0x4a1a20, 0x2f3b34]))),
+                9 => Some(Rgb(0xeeeeea)),
+                _ => None,
+            },
+            hat_color: match trade {
+                1 | 10 => Some(Rgb(below)),
+                4 => Some(Rgb(pick(&[0xf1f1ee, 0xf2c417, 0x2563a8, ORANGE]))),
+                _ => Some(Rgb(trim)),
+            },
+        }
+    }
+
     /// `None` for players without any of these options, whose clothes are as
     /// before them. The options that are not set stay like those clothes.
     pub fn of(profile: &Profile) -> Option<Self> {
+        if profile.extra(Extra::Trade) != 0 {
+            return Some(Self::uniform(profile.extra(Extra::Trade), profile.seed()));
+        }
         if Self::ITEMS.iter().all(|&item| profile.extra(item) == 0) {
             return None;
         }
@@ -150,6 +251,9 @@ impl Casual {
             pattern: profile.extra(Extra::StreetPattern),
             bottom_color: Rgb(BOTTOMS[usize::from(or(Extra::BottomColor, below)) - 1]),
             shoe_color,
+            print: Print::None,
+            apron: None,
+            hat_color: None,
         })
     }
 }

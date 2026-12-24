@@ -89,6 +89,6 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uTattoos; // on the right arm, the left one, a leg and the neck
   vec4 uTattooPlaces; // way around and along the arms: right, left
   vec4 uGarment; // color of a top in the street, its pattern
-  vec4 uGarmentTrim; // color of that pattern
+  vec4 uGarmentTrim; // color of that pattern, and what a uniform has on it
   vec4 uWorn; // colored ink, vitiligo (1 to 3), dark lenses, a number of the player
 };

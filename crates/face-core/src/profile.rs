@@ -1,6 +1,10 @@
+use std::ops::RangeInclusive;
+
+use crate::casual::Casual;
 use crate::extras::{Extra, Extras, natural_extras};
 use crate::feature::{Domain, Feature};
-use crate::physique::Physique;
+use crate::growth::{ADULT, CITIZEN_AGES};
+use crate::physique::{Measure, Physique};
 use crate::random::{Randomizer, hash_seed};
 use crate::variation::{Trait, Variation, natural_values};
 
@@ -61,6 +65,8 @@ pub(crate) enum Edition {
     Broad,
     /// `SF6`: also the usual build of a football player.
     Athletic,
+    /// `SF8`: people of any age, with the build of the whole population.
+    Citizen,
 }
 
 impl Edition {
@@ -70,6 +76,7 @@ impl Edition {
             Self::First => 3,
             Self::Broad => 4,
             Self::Athletic => 6,
+            Self::Citizen => 8,
         }
     }
 }
@@ -107,6 +114,63 @@ impl Profile {
         }
         face.dress_up(None);
         face.canonical()
+    }
+
+    /// Someone in the streets of a Spanish town: age, sex and complexion are as
+    /// usual as in its population.
+    pub fn someone(seed: u32) -> Self {
+        let (age, presentation) = crate::population::someone(seed);
+        Self::citizen(seed, age, presentation)
+    }
+
+    /// Someone of a town instead of a player, from 6 to 85 years. The clothes
+    /// for them are those for the street. Ages out of [`CITIZEN_AGES`] are
+    /// clamped.
+    pub fn citizen(seed: u32, age: u8, presentation: Presentation) -> Self {
+        let mut face = Self::classic(seed, age, presentation);
+        face.edition = Edition::Citizen;
+        face.age = age.clamp(*CITIZEN_AGES.start(), *CITIZEN_AGES.end());
+        let (skin, colors) = crate::population::complexion(&face);
+        face.identity = Feature::Skin.store(face.identity, skin);
+        face.variation = Some(Variation::random(&face));
+        for (feature, value) in natural_values(&face) {
+            face.write(feature, value);
+        }
+        for (feature, value) in colors.into_iter().flatten() {
+            face.write(feature, value);
+        }
+        face.settle_down();
+        face.dress_up(None);
+        face.canonical().in_own_colors()
+    }
+
+    /// The shirt of portraits in the color of the clothes for the street.
+    fn in_own_colors(mut self) -> Self {
+        if let Some(casual) = Casual::of(&self) {
+            self.kit = Kit {
+                primary: casual.color,
+                secondary: casual.color,
+            };
+        }
+        self
+    }
+
+    /// What depends on the age of citizens, and does not of players.
+    fn settle_down(&mut self) {
+        let stream =
+            |name: &str| Randomizer::new(hash_seed(&format!("{}:citizen:{name}", self.seed)));
+        let feminine = self.presentation == Presentation::Feminine;
+        let hair = match self.age {
+            _ if feminine => 0.995,
+            ..ADULT => 0.99,
+            ADULT..43 => 0.95,
+            _ => 0.88,
+        };
+        let hair = stream("hair").chance(hair);
+        let older = f64::from(self.age.saturating_sub(25));
+        let glasses = stream("glasses").chance(0.1 + 0.006 * older);
+        self.write(Feature::HairVisible, hair.into());
+        self.write(Feature::Glasses, glasses.into());
     }
 
     /// Take the usual [`Extra`]s of this face, except those to `keep`.
@@ -219,6 +283,15 @@ impl Profile {
         self.extras.is_some()
     }
 
+    /// In the uniform of a trade, a value of [`Extra::Trade`], with the hat that
+    /// goes with it. Minors have none.
+    #[must_use]
+    pub fn working_as(self, trade: u8) -> Self {
+        let face = self.with_extra(Extra::Trade, trade);
+        let hat = crate::citizen::trade_hat(face.extra(Extra::Trade), face.seed);
+        face.with(Feature::Headwear, hat).in_own_colors()
+    }
+
     /// Set an option, clamped to its last valid value. A classic face also
     /// gets neutral traits; others keep everything else.
     #[must_use]
@@ -275,7 +348,7 @@ impl Profile {
     #[must_use]
     pub fn with_physique(mut self, physique: Physique) -> Self {
         self.physique = Some(physique);
-        self
+        self.canonical()
     }
 
     /// Whether the body was chosen instead of the one that goes with the rest.
@@ -296,6 +369,69 @@ impl Profile {
 
     pub fn age(&self) -> u8 {
         self.age
+    }
+
+    /// Ages that this one can have: players from 16 to 60, others from 6 to 85.
+    pub fn ages(&self) -> RangeInclusive<u8> {
+        match self.edition {
+            Edition::Citizen => CITIZEN_AGES,
+            _ => MIN_AGE..=MAX_AGE,
+        }
+    }
+
+    /// Whether it is under 18.
+    pub fn is_minor(&self) -> bool {
+        self.age < ADULT
+    }
+
+    /// How much of its head is still that of a child: 1 at 10 years, 0 for
+    /// adults and for players.
+    pub fn childhood(&self) -> f64 {
+        match self.edition {
+            Edition::Citizen => crate::growth::childhood(self.age, self.presentation),
+            _ => 0.0,
+        }
+    }
+
+    /// How much men and women differ at this age, 0 to 1.
+    pub fn maturity(&self) -> f64 {
+        match self.edition {
+            Edition::Citizen => crate::growth::maturity(self.age, self.presentation),
+            _ => 1.0,
+        }
+    }
+
+    /// Years after 24 or so, 1 at 60; citizens go on from there.
+    pub(crate) fn years_since(&self, start: f64, span: f64) -> f64 {
+        let most = if self.is_citizen() { 1.5 } else { 1.0 };
+        ((f64::from(self.age) - start) / span).clamp(0.0, most)
+    }
+
+    /// How much of the way from the body of an adult to that of a child of 10
+    /// years it is; smaller children are beyond that.
+    pub fn young_body(&self) -> f64 {
+        match self.edition {
+            Edition::Citizen => crate::growth::young_body(self.age, self.presentation),
+            _ => 0.0,
+        }
+    }
+
+    /// Mean stature (cm) of people like this one.
+    pub fn usual_height(&self) -> f64 {
+        crate::growth::stature(self.age, self.presentation).0
+    }
+
+    /// Breadth of the head compared with the same person at 18.
+    pub fn head_growth(&self) -> f64 {
+        match self.edition {
+            Edition::Citizen => crate::growth::head_breadth(self.age),
+            _ => 1.0,
+        }
+    }
+
+    /// Whether it comes from [`Self::citizen`] instead of being a player.
+    pub fn is_citizen(&self) -> bool {
+        self.edition == Edition::Citizen
     }
 
     pub fn presentation(&self) -> Presentation {
@@ -385,7 +521,7 @@ impl Profile {
         )
     }
 
-    /// Change age only; ages outside 16..=60 are clamped.
+    /// Change age only; those out of [`Self::ages`] are clamped.
     #[must_use]
     pub fn with_age(mut self, age: u8) -> Self {
         self.age = age;
@@ -402,6 +538,9 @@ impl Profile {
                 if feature.spec().domain == Domain::Appearance {
                     self.write(feature, value);
                 }
+            }
+            if self.is_citizen() {
+                self.settle_down();
             }
         }
         if self.extras.is_some() {
@@ -429,7 +568,8 @@ impl Profile {
     }
 
     pub(crate) fn canonical(mut self) -> Self {
-        self.age = self.age.clamp(MIN_AGE, MAX_AGE);
+        let ages = self.ages();
+        self.age = self.age.clamp(*ages.start(), *ages.end());
         for &feature in Feature::ALL {
             let raw = self.get(feature);
             let count = self.count(feature);
@@ -437,20 +577,31 @@ impl Profile {
                 self.write(feature, raw * count / (feature.mask() + 1));
             }
         }
-        if self.age < 18 {
-            self.write(Feature::Beard, self.get(Feature::Beard).min(2));
+        if self.age < ADULT {
+            let most = if self.age < MIN_AGE { 0 } else { 2 };
+            self.write(Feature::Beard, self.get(Feature::Beard).min(most));
+        }
+        if let Some(body) = self.physique {
+            // Only children are smaller than that.
+            let least = if self.age < MIN_AGE { 0 } else { 140 };
+            let height = body.get(Measure::Height).max(least);
+            self.physique = Some(body.with(Measure::Height, height));
         }
         if let Some(mut extras) = self.extras {
             let shaved = self.get(Feature::HairVisible) == 0;
             let off = |item: Extra, extras: &Extras| match item {
-                // Shaved heads have no cut; nobody has tattoos before 18.
-                Extra::Cut | Extra::Highlights | Extra::Baldness | Extra::Sideburns => shaved,
+                // Shaved heads have no cut; nobody has tattoos or a trade
+                // before 18.
+                Extra::Cut | Extra::Highlights => shaved,
+                Extra::Baldness | Extra::Sideburns => shaved || self.age < MIN_AGE,
                 Extra::HighlightColor => matches!(extras.get(Extra::Highlights), 0 | 4),
-                Extra::TattooRight | Extra::TattooLeft | Extra::TattooLeg | Extra::TattooNeck => {
-                    self.age < 18
-                }
+                Extra::TattooRight
+                | Extra::TattooLeft
+                | Extra::TattooLeg
+                | Extra::TattooNeck
+                | Extra::Trade => self.age < ADULT,
                 Extra::TattooInk => Extra::TATTOOS.iter().all(|&item| extras.get(item) == 0),
-                Extra::BeardCut => self.age < 18,
+                Extra::BeardCut => self.age < ADULT,
                 Extra::ScarPlace => self.get(Feature::Scar) == 0,
                 Extra::CrestParts | Extra::CrestSymbol => extras.get(Extra::Crest) == 0,
                 _ => false,

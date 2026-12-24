@@ -1,10 +1,14 @@
 //! The average body and its shapes, written by `tools/build_body.py`.
 
+use crate::math::{Vec3, add, scale};
+
 /// Height (m) of the ground under the average body, and of the top of its head.
 pub const GROUND: f64 = -1.30124;
 pub const STATURE: f64 = 1.708;
 
 static BODY: &[u8] = include_bytes!("../data/body.bin");
+/// Written by the same tool with `--children`.
+static CHILDREN: &[u8] = include_bytes!("../data/children.bin");
 
 /// The shapes, in the order of the file.
 #[derive(Clone, Copy)]
@@ -48,6 +52,18 @@ pub struct Movement {
     pub points: Vec<[f32; 3]>,
 }
 
+impl Movement {
+    pub fn apply(&self, points: &mut [Vec3], joints: &mut [Vec3], amount: f64) {
+        let move_all = |places: &mut [Vec3], by: &[[f32; 3]]| {
+            for (place, by) in places.iter_mut().zip(by) {
+                *place = add(*place, scale(by.map(f64::from), amount));
+            }
+        };
+        move_all(points, &self.points);
+        move_all(joints, &self.joints);
+    }
+}
+
 pub struct Data {
     /// How much of the generated head each of its points keeps.
     pub share: Vec<f32>,
@@ -63,6 +79,9 @@ pub struct Data {
     pub parents: Vec<Option<usize>>,
     pub joints: Vec<[f32; 3]>,
     pub shapes: Vec<Movement>,
+    /// From the average body to a boy and a girl of 10 years, and from each of
+    /// them to a heavier one.
+    pub children: [Movement; 4],
     /// Joint that each part of the skeleton turns around.
     pub parts: Vec<usize>,
     /// The parts that each point follows, and how much of 255.
@@ -141,6 +160,13 @@ impl Data {
             },
             joints: file.numbers(joints),
             shapes: (0..shapes).map(|_| file.movement(joints, points)).collect(),
+            children: {
+                let mut file = Reader(CHILDREN);
+                assert_eq!(file.bytes(8), b"SFCHLB01", "child body data format");
+                let children = std::array::from_fn(|_| file.movement(joints, points));
+                assert!(file.0.is_empty(), "child body data size");
+                children
+            },
             parts: {
                 let parts = file.counts(parts).into_iter();
                 parts.map(|joint| joint as usize).collect()

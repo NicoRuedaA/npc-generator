@@ -61,6 +61,6 @@ fn only_chosen_bodies_change_the_code() {
 fn measures_stay_in_their_range() {
     let body = Physique::of(&Profile::new(5, 20, Presentation::Neutral));
     assert_eq!(body.with(Measure::Height, 255).get(Measure::Height), 210);
-    assert_eq!(body.with(Measure::Height, 0).get(Measure::Height), 140);
+    assert_eq!(body.with(Measure::Height, 0).get(Measure::Height), 100);
     assert_eq!(body.with(Measure::Legs, 101).get(Measure::Legs), 100);
 }

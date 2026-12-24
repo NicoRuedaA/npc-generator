@@ -113,6 +113,9 @@ impl Editor {
     fn open(&mut self, profile: Profile) {
         self.portrait.expression = Expression::of(&profile);
         self.portrait.gaze = Gaze::of(&profile);
+        if let Some(stance) = &mut self.portrait.stance {
+            stance.clothes = Clothes::usual(&profile);
+        }
         self.edit(profile);
         self.page = Page::Editor;
     }
@@ -357,7 +360,11 @@ fn body_controls(ui: &mut egui::Ui, portrait: &mut Portrait, profile: &mut Profi
     let before = portrait.stance;
     ui.horizontal(|ui| {
         ui.selectable_value(&mut portrait.stance, None, "Portrait");
-        let whole = portrait.stance.unwrap_or_default();
+        let usual = Stance {
+            clothes: Clothes::usual(profile),
+            pose: Pose::default(),
+        };
+        let whole = portrait.stance.unwrap_or(usual);
         ui.selectable_value(&mut portrait.stance, Some(whole), "Whole body");
     });
     if before.is_some() != portrait.stance.is_some() {
@@ -402,7 +409,7 @@ fn body_controls(ui: &mut egui::Ui, portrait: &mut Portrait, profile: &mut Profi
 }
 
 /// The options that new players have besides the traits, in groups.
-const OPTIONS: [(&str, &[Extra]); 5] = [
+const OPTIONS: [(&str, &[Extra]); 6] = [
     (
         "Hair and beard",
         &[
@@ -456,6 +463,7 @@ const OPTIONS: [(&str, &[Extra]); 5] = [
             Extra::StreetShoes,
         ],
     ),
+    ("Work", &[Extra::Trade]),
 ];
 
 fn options(ui: &mut egui::Ui, profile: &mut Profile) {
@@ -469,7 +477,10 @@ fn options(ui: &mut egui::Ui, profile: &mut Profile) {
                     let selected = usize::from(profile.extra(item));
                     let active = profile.is_extra_active(item);
                     if let Some(value) = choice(ui, &title(item.key()), &names, selected, active) {
-                        *profile = profile.with_extra(item, value as u8);
+                        *profile = match item {
+                            Extra::Trade => profile.working_as(value as u8),
+                            _ => profile.with_extra(item, value as u8),
+                        };
                     }
                 }
             });
@@ -492,10 +503,16 @@ fn controls(
     images: &mut Assets<Image>,
 ) {
     ui.add_space(6.0);
-    if ui.button("Random face").clicked() {
-        let profile = random_profile(&mut editor.random);
-        editor.open(profile);
-    }
+    ui.horizontal(|ui| {
+        if ui.button("Random player").clicked() {
+            let profile = random_profile(&mut editor.random);
+            editor.open(profile);
+        }
+        if ui.button("Random citizen").clicked() {
+            let profile = Profile::someone(editor.random.next_u32());
+            editor.open(profile);
+        }
+    });
     ui.separator();
     ui.label("Code");
     ui.add(egui::TextEdit::singleline(&mut editor.code).desired_width(f32::INFINITY));
@@ -523,7 +540,7 @@ fn controls(
         ui.label("Age");
         let mut age = profile.age();
         if ui
-            .add(egui::Slider::new(&mut age, MIN_AGE..=MAX_AGE))
+            .add(egui::Slider::new(&mut age, profile.ages()))
             .changed()
         {
             profile = profile.with_age(age);
@@ -646,10 +663,17 @@ fn gallery(
 ) {
     let mut profiles = None;
     ui.horizontal(|ui| {
-        if ui.button("New random faces").clicked() || editor.gallery.is_empty() {
+        if ui.button("New random players").clicked() || editor.gallery.is_empty() {
             profiles = Some(
                 (0..GALLERY)
                     .map(|_| random_profile(&mut editor.random))
+                    .collect(),
+            );
+        }
+        if ui.button("New people of a town").clicked() {
+            profiles = Some(
+                (0..GALLERY)
+                    .map(|_| Profile::someone(editor.random.next_u32()))
                     .collect(),
             );
         }

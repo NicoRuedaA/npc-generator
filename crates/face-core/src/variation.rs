@@ -106,7 +106,7 @@ impl Variation {
             let bell = (random.next_f64() + random.next_f64() + random.next_f64()) / 3.0;
             let rare = random.next_f64().powi(3);
             let feminine = profile.presentation() == Presentation::Feminine;
-            let young = f64::from(30u8.saturating_sub(profile.age())) / 14.0;
+            let young = f64::from(30u8.saturating_sub(profile.age().max(16))) / 14.0;
             let level = match item {
                 // Neighboring shades meet, so every tone in between is as likely.
                 Trait::SkinShade | Trait::EyeShade | Trait::HairShade => random.next_f64(),

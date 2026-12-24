@@ -121,6 +121,41 @@ fn brow_color(profile: &Profile, hair: Vec3, skin: Vec3) -> Vec3 {
     })
 }
 
+/// When the hair of someone turns grey, and how fast. The mean and the spread
+/// are those that give what 4,192 people from 45 to 65 years had: 74 % some grey
+/// hair, 27 % of it on average, men a bit more; 6 to 23 % at least half of it at
+/// 50 (Panhard et al. 2012, *Br J Dermatol* 167:865-73).
+#[derive(Clone, Copy, Debug)]
+struct Greying {
+    /// Age of the first grey hairs.
+    from: f64,
+    /// Share of the hair for each of the first years; later there are more.
+    rate: f64,
+}
+
+impl Greying {
+    fn of(profile: &Profile) -> Self {
+        let mut random = Randomizer::new(hash_seed(&format!("{}:greying", profile.seed())));
+        let bell: f64 = (0..12).map(|_| random.next_f64()).sum::<f64>() - 6.0;
+        let sex = match profile.presentation() {
+            Presentation::Masculine => -1.0,
+            Presentation::Feminine => 1.0,
+            Presentation::Neutral => 0.0,
+        };
+        // Later in people of African origin.
+        let dark = 3.0 * f64::from(profile.get(Feature::Skin).saturating_sub(4)).min(1.0);
+        Self {
+            from: (46.0 + sex + dark + 11.0 * bell).max(22.0),
+            rate: 0.003 + 0.014 * random.next_f64(),
+        }
+    }
+
+    fn at(self, age: f64) -> f64 {
+        let years = (age - self.from).max(0.0);
+        (years * self.rate * (1.0 + 0.06 * years)).min(1.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HairPattern {
     Plain,
@@ -237,7 +272,8 @@ impl HairStyle {
             Presentation::Neutral => (5.0, 4.0),
         };
         let age = ((f64::from(profile.age()) - 22.0) / 25.0).clamp(0.0, 1.0);
-        self.recession = (recession + older * age) * (0.5 + random.next_f64());
+        let grown = 1.0 - 0.7 * profile.childhood().min(1.0);
+        self.recession = (recession + older * age) * (0.5 + random.next_f64()) * grown;
         self.peak = 5.0 * random.next_f64().powi(2);
         self.waviness = random.next_f64();
         if matches!(self.index, 8 | 15) {
@@ -441,10 +477,15 @@ impl Appearance {
         let strip = Strip::of(profile);
         let variation = profile.variation();
         let hair = hair_color(profile);
-        let pigment = |shade: f64, start: f64, years: f64, limit: f64| Pigment {
+        let own_grey = variation.map(|_| Greying::of(profile));
+        // Beards turn grey a little earlier than hair, and brows much later.
+        let pigment = |shade: f64, start: f64, years: f64, limit: f64, later: f64| Pigment {
             base: hair.map(|channel| channel * shade),
             grey: color(GREY_HAIR),
-            grey_fraction: ((age - start) / years).clamp(0.0, limit),
+            grey_fraction: match own_grey {
+                Some(grey) => grey.at(age - later).min(limit + 0.15),
+                None => ((age - start) / years).clamp(0.0, limit),
+            },
         };
         let hair_style = profile.haircut().map(|cut| {
             let mut style = HairStyle::catalog(cut);
@@ -460,6 +501,8 @@ impl Appearance {
         if let Some(variation) = variation {
             brow_style.vary(profile);
             brow_style.fill = fill(variation, Trait::BrowDensity);
+            // Brows fill out in the teens.
+            brow_style.fill *= 1.0 - 0.3 * profile.childhood().min(1.0);
         }
         let feminine = profile.presentation() == Presentation::Feminine;
         let lip = match variation {
@@ -480,9 +523,9 @@ impl Appearance {
                 lerp(rosy, skin[k] * BROWN_LIP[k], brown)
             }),
             iris: iris_color(profile),
-            hair: pigment(1.0, 34.0, 30.0, 0.75),
+            hair: pigment(1.0, 34.0, 30.0, 0.75, 0.0),
             beard: {
-                let beard = pigment(0.86, 30.0, 32.0, 0.8);
+                let beard = pigment(0.86, 30.0, 32.0, 0.8, -4.0);
                 let tone = match profile.extra(Extra::BeardTone) {
                     1 => [1.75, 1.5, 1.3],
                     2 => [0.55, 0.55, 0.58],
@@ -503,9 +546,9 @@ impl Appearance {
             brow: match variation {
                 Some(_) => Pigment {
                     base: brow_color(profile, hair, skin).map(|channel| channel * 0.86),
-                    ..pigment(1.0, 46.0, 30.0, 0.5)
+                    ..pigment(1.0, 46.0, 30.0, 0.5, 12.0)
                 },
-                None => pigment(0.68, 46.0, 30.0, 0.5),
+                None => pigment(0.68, 46.0, 30.0, 0.5, 12.0),
             },
             hair_style,
             beard_style: BeardStyle {
@@ -528,7 +571,7 @@ impl Appearance {
             freckles: get(Feature::Freckles) == 1,
             scar: get(Feature::Scar) == 1,
             glasses: get(Feature::Glasses) == 1,
-            age_shading: ((age - 28.0) / 32.0).clamp(0.0, 1.0)
+            age_shading: profile.years_since(28.0, 32.0)
                 * variation.map_or(1.0, |variation| 2.0 * variation.amount(Trait::Wrinkles)),
             strip,
             kit_primary: color(strip.shirt.0),
@@ -595,7 +638,8 @@ impl LidCrease {
     pub(crate) fn of(profile: &Profile) -> Self {
         let mut random = Randomizer::new(hash_seed(&format!("{}:lid-crease", profile.seed())));
         let mut next = || random.next_f64();
-        let age = ((f64::from(profile.age()) - 25.0) / 35.0).clamp(0.0, 1.0);
+        let age = profile.years_since(25.0, 35.0).min(1.3);
+        let child = profile.childhood().min(1.0);
         let height = 2.4 + 2.8 * (next() + next()) * 0.5;
         // Some lids have a faint fold or none.
         let depth = smoothstep(0.08, 0.4, next()) * (0.6 + 0.4 * next());
@@ -603,7 +647,7 @@ impl LidCrease {
             height: height * (1.0 - 0.2 * age),
             depth,
             inner: 0.35 + 0.6 * next(),
-            hood: (0.7 * next() + 0.4 * age).min(1.0),
+            hood: (0.7 * next() + 0.4 * age).min(1.0) * (1.0 - 0.6 * child),
         }
     }
 }
@@ -621,20 +665,28 @@ impl SkinRegions {
         let (redness, periorbital, beard, oil) = (jitter(), jitter(), jitter(), jitter());
         let mottle_offset = [jitter(), jitter(), jitter()].map(|value| round_to(value * 50.0, 3));
         let beard_shadow = if profile.presentation() == Presentation::Masculine {
-            (0.7 + 0.2 * beard) * if profile.age() < 18 { 0.35 } else { 1.0 }
+            let grown = match profile.age() {
+                ..14 => 0.0,
+                14..18 => 0.35,
+                _ => 1.0,
+            };
+            (0.7 + 0.2 * beard) * grown
         } else {
             0.0
         };
         let level = |value: f64, limit: f64| round_to(value.clamp(0.0, limit), 4);
         let variation = profile.variation();
+        // Children have even skin with small pores; spots come with puberty and
+        // moles one by one.
+        let child = profile.childhood().min(1.0);
         let detail = variation.map(|variation| SkinDetail {
-            pores: variation.amount(Trait::Pores),
+            pores: variation.amount(Trait::Pores) * (1.0 - 0.7 * child),
             person: SkinDetail::person(profile, variation.amount(Trait::Pores)),
-            blemishes: variation.amount(Trait::Blemishes),
-            moles: variation.amount(Trait::Moles),
-            veins: variation.amount(Trait::Redness),
-            age_spots: ((f64::from(profile.age()) - 34.0) / 26.0).clamp(0.0, 1.0),
-            dark_circles: variation.amount(Trait::DarkCircles),
+            blemishes: variation.amount(Trait::Blemishes) * (1.0 - child),
+            moles: variation.amount(Trait::Moles) * (1.0 - 0.5 * child),
+            veins: variation.amount(Trait::Redness) * (1.0 - 0.5 * child),
+            age_spots: profile.years_since(34.0, 26.0),
+            dark_circles: variation.amount(Trait::DarkCircles) * (1.0 - 0.6 * child),
             lid: LidCrease::of(profile),
         });
         let shine = variation.map_or(0.0, |variation| variation.offset(Trait::Shine));
@@ -644,9 +696,12 @@ impl SkinRegions {
                 (0.8 + 0.18 * redness + 0.15 * age) * (0.3 + 0.7 * lightness),
                 1.2,
             ),
-            periorbital: level(0.55 + 0.15 * periorbital + 0.3 * age, 1.0),
+            periorbital: level(0.55 + 0.15 * periorbital + 0.3 * age - 0.25 * child, 1.0),
             beard_shadow: level(beard_shadow, 1.0),
-            oiliness: level(0.55 + 0.3 * oil - 0.2 * age + 0.6 * shine, 1.0),
+            oiliness: level(
+                0.55 + 0.3 * oil - 0.2 * age + 0.6 * shine - 0.2 * child,
+                1.0,
+            ),
             mottle_offset,
             detail,
         }

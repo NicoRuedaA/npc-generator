@@ -4,10 +4,12 @@
 //! 396:1511-24) with the deviations of ANSUR II (Gordon et al. 2014,
 //! NATICK/TR-15/007), whose girths by age also set the usual weight. Newer
 //! players have the build of professional football: a body mass index of 23.3
-//! for men and 21.8 for women (Petri et al. 2024, *Sports* 12(3):69).
+//! for men and 21.8 for women (Petri et al. 2024, *Sports* 12(3):69). People who
+//! are not players follow [`crate::growth`].
 
 use std::ops::RangeInclusive;
 
+use crate::growth;
 use crate::profile::{Edition, Presentation, Profile};
 use crate::random::{Randomizer, hash_seed};
 use crate::variation::Trait;
@@ -15,7 +17,8 @@ use crate::variation::Trait;
 /// One measure of a [`Physique`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Measure {
-    /// Stature in centimeters, without hair and shoes.
+    /// Stature in centimeters, without hair and shoes. Only children have less
+    /// than 140.
     Height,
     /// Lean to heavy.
     Weight,
@@ -55,7 +58,7 @@ impl Measure {
     /// Centimeters for the height; the others are levels with the average at 50.
     pub const fn range(self) -> RangeInclusive<u8> {
         match self {
-            Self::Height => 140..=210,
+            Self::Height => 100..=210,
             _ => 0..=100,
         }
     }
@@ -94,7 +97,7 @@ impl Physique {
         let age = f64::from(profile.age());
         let mut weight = weight + ((age - 25.0) / 20.0).clamp(-0.2, 1.2) * 0.75 - 0.23;
         let mut muscle = deviation(Measure::Muscle);
-        if profile.edition >= Edition::Athletic {
+        if profile.edition == Edition::Athletic {
             let (lean, strong) = match profile.presentation() {
                 Presentation::Masculine => LEAN[0],
                 Presentation::Feminine => LEAN[1],
@@ -106,6 +109,9 @@ impl Physique {
             muscle = strong + 0.6 * muscle;
         }
         let level = |deviations: f64| 50.0 + 20.0 * deviations;
+        if profile.edition == Edition::Citizen {
+            return Self::of_citizen(profile, deviation);
+        }
         Measure::ALL
             .into_iter()
             .fold(Self([50; 6]), |body, measure| {
@@ -115,6 +121,36 @@ impl Physique {
                     Measure::Muscle => level(muscle),
                     _ => level(deviation(measure)),
                 };
+                body.with(measure, value.round().clamp(0.0, 255.0) as u8)
+            })
+    }
+
+    /// The body of someone who is not a player.
+    fn of_citizen(profile: &Profile, deviation: impl Fn(Measure) -> f64) -> Self {
+        let (age, presentation) = (profile.age(), profile.presentation());
+        let (mean, spread) = growth::stature(age, presentation);
+        let height = mean + spread * deviation(Measure::Height);
+        // Full cheeks go with a full body.
+        let own = deviation(Measure::Weight);
+        let cheeks = profile.variation().map_or(own, |variation| {
+            (f64::from(variation.get(Trait::Fullness)) / 100.0 - 0.45) / 0.217
+        });
+        let mass = growth::body_mass(age, presentation, 0.6 * cheeks + 0.8 * own);
+        // Fewer muscles in children and in old people.
+        let grown = growth::maturity(age, presentation);
+        let weaker = 0.7 * ((f64::from(age) - 45.0) / 35.0).clamp(0.0, 1.0);
+        let muscle = 0.7 * deviation(Measure::Muscle) * grown - weaker;
+        let level = |deviations: f64| 50.0 + 20.0 * deviations;
+        let body = [
+            (Measure::Height, height),
+            (Measure::Weight, growth::weight(mass, age, presentation)),
+            (Measure::Muscle, level(muscle)),
+            (Measure::Shoulders, level(deviation(Measure::Shoulders))),
+            (Measure::Waist, level(deviation(Measure::Waist))),
+            (Measure::Legs, level(deviation(Measure::Legs))),
+        ];
+        body.into_iter()
+            .fold(Self([50; 6]), |body, (measure, value)| {
                 body.with(measure, value.round().clamp(0.0, 255.0) as u8)
             })
     }

@@ -25,7 +25,7 @@ struct Shape {
     positions: Vec<Vec3>,
     normals: Vec<Vec3>,
     uvs: Vec<[f64; 2]>,
-    materials: &'static [u8],
+    materials: Vec<u8>,
     indices: Vec<u32>,
 }
 
@@ -45,7 +45,7 @@ fn shapes() -> &'static Shapes {
         };
         let word = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let counts = [word(take(4)), word(take(4))];
-        let [glasses, hats] = counts.map(|count| {
+        let [glasses, hats]: [Vec<Shape>; 2] = counts.map(|count| {
             (0..count)
                 .map(|_| {
                     let numbers = std::array::from_fn(|_| f64::from(f32::from_bits(word(take(4)))));
@@ -53,7 +53,7 @@ fn shapes() -> &'static Shapes {
                     let short = |[a, b]: [u8; 2]| f64::from(i16::from_le_bytes([a, b]));
                     let positions = take(vertices * 6).as_chunks::<2>().0;
                     let normals = take(vertices * 3).as_chunks::<3>().0;
-                    let materials = take(vertices);
+                    let materials = take(vertices).to_vec();
                     let uvs = take(vertices * 4).as_chunks::<2>().0;
                     let indices = take(faces * 6).as_chunks::<2>().0;
                     let unsigned = |bytes: [u8; 2]| u16::from_le_bytes(bytes);
@@ -74,8 +74,78 @@ fn shapes() -> &'static Shapes {
                 })
                 .collect()
         });
+        let mut hats = hats;
+        hats.push(helmet());
         Shapes { glasses, hats }
     })
+}
+
+/// What a vertex of a helmet is made of: hard plastic.
+const SHELL: u8 = 3;
+
+/// A helmet for building sites: a shell with ridges from front to back, a rim
+/// all around and a short peak.
+fn helmet() -> Shape {
+    const COUNT: usize = 96;
+    const WIDE: f64 = 0.086;
+    const DEEP: f64 = 0.106;
+    const HIGH: f64 = 0.098;
+    // Way out (share of the opening) and up (m) of every ring: from inside,
+    // around the rim and over the shell.
+    let mut rings = vec![[0.93, 0.030], [0.95, 0.006], [1.0, -0.001], [1.055, -0.004]];
+    rings.extend([
+        [1.07, -0.0035],
+        [1.072, -0.002],
+        [1.06, -0.0005],
+        [1.022, 0.003],
+    ]);
+    rings.extend((0..=22).map(|k| {
+        let turn = (f64::from(k) / 22.0 * std::f64::consts::FRAC_PI_2).sin_cos();
+        // Steeper on the sides than a ball.
+        [
+            turn.1.powf(0.72),
+            0.008 + (HIGH - 0.008) * turn.0.powf(0.92),
+        ]
+    }));
+    let mut positions = Vec::with_capacity(rings.len() * COUNT);
+    let mut uvs = Vec::with_capacity(rings.len() * COUNT);
+    for (row, &[out, up]) in rings.iter().enumerate() {
+        for k in 0..COUNT {
+            let turn = k as f64 / COUNT as f64;
+            let (sin, cos) = (turn * std::f64::consts::TAU).sin_cos();
+            // The rim gets longer at the front and hangs a little.
+            let peak = smoothstep(0.35, 0.95, cos) * smoothstep(1.0, 1.07, out);
+            let [x, z] = [sin * WIDE * out, cos * (DEEP * out + 0.030 * peak)];
+            // Three ridges on the top.
+            let ridge = |middle: f64, half: f64| {
+                1.0 - smoothstep(half * 0.7, half * 1.3, (x.abs() - middle).abs())
+            };
+            let ridges = ridge(0.0, 0.011).max(0.7 * ridge(0.030, 0.006));
+            let along = smoothstep(0.045, 0.070, up) * f64::from(u8::from(row > 7));
+            let y = up - 0.009 * peak + 0.0042 * ridges * along;
+            positions.push([x, y, z]);
+            uvs.push([turn, row as f64 / rings.len() as f64]);
+        }
+    }
+    let count = COUNT as u32;
+    let mut indices = Vec::new();
+    for row in 0..rings.len() as u32 - 1 {
+        for k in 0..count {
+            let (a, b) = (row * count + k, row * count + (k + 1) % count);
+            indices.extend([a, b, a + count, b, b + count, a + count]);
+        }
+    }
+    let normals = crate::model::smooth_normals(&positions, indices.as_chunks::<3>().0);
+    let mut numbers = [0.0; NUMBERS];
+    numbers[..3].copy_from_slice(&[WIDE, DEEP, HIGH]);
+    Shape {
+        numbers,
+        normals: normals.into_iter().map(wide).collect(),
+        materials: vec![SHELL; positions.len()],
+        positions,
+        uvs,
+        indices,
+    }
 }
 
 /// Head that wears something.
@@ -184,7 +254,7 @@ impl Glasses {
                 }
             }
         }
-        let rim: Vec<Vec3> = (shape.positions.iter().zip(shape.materials))
+        let rim: Vec<Vec3> = (shape.positions.iter().zip(&shape.materials))
             .filter(|(p, material)| p[2] > hz && **material != PAD)
             .map(|(&p, _)| front(p))
             .collect();
@@ -299,7 +369,7 @@ struct Style {
 }
 
 /// In the order of the values of [`crate::Feature::Headwear`], from 1 on.
-static STYLES: [Style; 5] = [
+static STYLES: [Style; 6] = [
     Style {
         shape: 0,
         back: false,
@@ -335,6 +405,23 @@ static STYLES: [Style; 5] = [
         snug: 0.0,
         ribbon: 0.22,
     },
+    Style {
+        shape: HELMET,
+        back: false,
+        over: [0.030, 0.020],
+        snug: 0.0,
+        ribbon: 1.0,
+    },
+];
+
+/// Place of [`helmet`] among the shapes of hats.
+const HELMET: usize = 4;
+/// White, yellow, blue and orange, linear.
+const SHELLS: [Vec3; 4] = [
+    [0.80, 0.80, 0.77],
+    [0.83, 0.50, 0.015],
+    [0.02, 0.12, 0.37],
+    [0.83, 0.14, 0.012],
 ];
 
 /// Muted colors of cloth, linear.
@@ -506,7 +593,7 @@ impl Hat {
         wearer: &Wearer,
         kind: usize,
         random: u32,
-        kit: [Vec3; 2],
+        (kit, own): ([Vec3; 2], Option<Vec3>),
         hairy: bool,
     ) -> (Self, Cover) {
         let style = &STYLES[(kind - 1).min(STYLES.len() - 1)];
@@ -539,6 +626,8 @@ impl Hat {
             }
         }
         let room = if hairy { 0.005 } else { 0.0025 };
+        // A helmet hangs in its straps, away from the head.
+        let room = room + if style.shape == HELMET { 0.004 } else { 0.0 };
         let middle = add(origin, scale(ahead, (near + far) / 2.0));
         let sizes = [
             (wide_x + room) / half_width,
@@ -600,6 +689,8 @@ impl Hat {
         let pick = random as usize % (CLOTHS.len() + 2);
         // Caps and knitted hats also come in the colors of the team.
         let color = match pick.checked_sub(CLOTHS.len()) {
+            _ if own.is_some() => own.unwrap_or_default(),
+            _ if style.shape == HELMET => SHELLS[random as usize % SHELLS.len()],
             Some(index) if style.shape < 2 => kit[index].map(|value| value * 0.8 + 0.004),
             _ => CLOTHS[pick % CLOTHS.len()],
         };
@@ -607,7 +698,8 @@ impl Hat {
             mesh,
             color,
             ribbon: style.ribbon,
-            cloth: style.shape,
+            // The plastic of helmets has no picture.
+            cloth: style.shape % HELMET,
         };
         let band = None;
         (

@@ -63,7 +63,7 @@ features! {
     HairVisible "hairVisible" Appearance 10 1 2 ["hair/hidden", "hair/visible"]
     Glasses "glasses" Appearance 11 1 2 ["glasses/off", "glasses/on"]
     Scar "scar" Appearance 12 1 2 ["scar/off", "scar/on"]
-    Headwear "headwear" Appearance 13 3 1 ["headwear/none", "headwear/cap", "headwear/cap-backwards", "headwear/beanie", "headwear/bucket-hat", "headwear/trilby"]
+    Headwear "headwear" Appearance 13 3 1 ["headwear/none", "headwear/cap", "headwear/cap-backwards", "headwear/beanie", "headwear/bucket-hat", "headwear/trilby", "headwear/helmet"]
 }
 
 impl Feature {

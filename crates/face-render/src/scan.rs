@@ -60,7 +60,9 @@ pub fn micro_layers(age: f64) -> [f64; 4] {
         (1.0, middle, old)
     };
     let share = ((age - from) / (to - from)).clamp(0.0, 1.0);
-    [first, first + 1.0, share, 1.0 / share.hypot(1.0 - share)]
+    // Older people than the last ones have deeper lines.
+    let deeper = 1.0 + 0.9 * ((age - 60.0) / 20.0).clamp(0.0, 1.25);
+    [first, first + 1.0, share, deeper / share.hypot(1.0 - share)]
 }
 
 /// The layer of `micro` with the pores of a person; the gains of those of the

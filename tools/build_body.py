@@ -1,8 +1,12 @@
 """Extract the body of Google's GNM Body v4.0 (Apache-2.0) that goes under the head.
 
-    uv run --with numpy --with scipy python tools/build_body.py <gnm_body.npz> [--poses]
+    uv run --with numpy --with scipy python tools/build_body.py <gnm_body.npz> [--poses | --children]
 
-With --poses only the poses at the end of the file are written again.
+With --poses only the poses at the end of the file are written again. With
+--children it writes the bodies of children, from tools/child-fits.json, to a
+file of their own: "SFCHLB01" and then four shapes like those below (a boy and a
+girl of 10 years, and what makes each of them heavier), for the same joints and
+points.
 
 The file is v4_0/gnm_body.npz of https://huggingface.co/google/gnm-v4. Its head
 is the one of the generator with the vertices in another order; this finds which
@@ -149,6 +153,7 @@ def distances(points, triangles, start):
 
 FITS = json.loads((Path(__file__).resolve().parent / "body-fits.json").read_text())
 BODY = "body-core/data/body.bin"
+CHILDREN = "body-core/data/children.bin"
 POSES = json.loads((Path(__file__).resolve().parent / "body-poses.json").read_text())
 
 
@@ -243,6 +248,49 @@ def body_shapes(model, body, triangles, groups):
             joint = joint + value * model["joint_identity_basis"][k]
         shapes.append((moved, joint))
     return shapes
+
+
+def child_shapes(model):
+    """Movements of vertices and joints from the average body to those of
+    children, and from these to heavier ones."""
+    fits = json.loads((Path(__file__).resolve().parent / "child-fits.json").read_text())
+    names = [str(name) for name in model["identity_names"]]
+    joints = [str(name) for name in model["joint_names"]]
+    first, mirror = names.index("body_000"), model["mirror_indices"]
+    places = model["template_joint_positions"].astype(float)
+    lengths = np.linalg.norm(places - places[model["joint_parent_indices"]], axis=1)
+    spine = [f"spine_{k}" for k in (1, 2, 3)]
+    share = lengths[[joints.index(name) for name in spine]]
+
+    def movement(fit):
+        coefficients = np.array(fit["shapes"])
+        basis = model["vertex_identity_basis"][first : first + len(coefficients)].astype(float)
+        moved = np.tensordot(coefficients, (basis + basis[:, mirror] * [-1, 1, 1]) / 2, 1)
+        joint = np.zeros((len(joints), 3))
+        # The fit cannot tell the bones of the back apart, nor see fingers.
+        back = share @ [fit["bones"][name] for name in spine] / share.sum()
+        for k, name in enumerate(names):
+            if not name.startswith("skel_"):
+                continue
+            bone = name[5:].replace("left_", "").replace("right_", "")
+            value = back if bone in spine else 0 if bone == "head" else fit["bones"]["hand" if "hand_" in bone else bone]
+            moved = moved + value * model["vertex_identity_basis"][k]
+            joint = joint + value * model["joint_identity_basis"][k]
+        return moved, joint
+
+    result = []
+    for sex in ("boy", "girl"):
+        result.append(movement(fits[sex]))
+    for k, sex in enumerate(("boy", "girl")):
+        result.append(tuple(a - b for a, b in zip(movement(fits[f"{sex}_heavy"]), result[k])))
+    return result
+
+
+def packed(moved, joints_moved):
+    """A shape as it is in the files."""
+    step = abs(moved).max() / 32767
+    steps = np.round(moved / step).astype("<i2").tobytes()
+    return struct.pack("<f", step) + joints_moved.astype("<f4").tobytes() + steps + bytes(-len(steps) % 4)
 
 
 def turning_parts(model, points):
@@ -377,7 +425,7 @@ def pose(model, entry):
     return result
 
 
-def main(path):
+def main(path, children=False):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == SHA256, "not the expected GNM Body v4.0"
     model = np.load(path, allow_pickle=False)
     body = model["template_vertex_positions"].astype(float)
@@ -425,6 +473,12 @@ def main(path):
     points_of = np.concatenate([found[active], rest])
     assert (points_of >= 0).all()
 
+    if children:
+        output = b"SFCHLB01" + b"".join(packed(moved[points_of], joint) for moved, joint in child_shapes(model))
+        (DATA / CHILDREN).write_bytes(output)
+        print(f"4 shapes of children, {len(output) / 1e6:.2f} MB")
+        return
+
     shapes = body_shapes(model, body, triangles, groups)
     parts, weights = turning_parts(model, points_of)
     poses = [pose(model, entry | FITS["poses"][name]) for name, entry in POSES.items()]
@@ -440,10 +494,7 @@ def main(path):
     output += model["joint_parent_indices"].astype("<i4").tobytes()
     output += (points - shift).astype("<f4").tobytes()
     for moved, joints_moved in shapes:
-        moved = moved[points_of]
-        step = abs(moved).max() / 32767
-        steps = np.round(moved / step).astype("<i2").tobytes()
-        output += struct.pack("<f", step) + joints_moved.astype("<f4").tobytes() + steps + bytes(-len(steps) % 4)
+        output += packed(moved[points_of], joints_moved)
     output += parts.astype("<u4").tobytes() + weights
     output += np.array(poses).astype("<f4").tobytes()
     file = DATA / BODY
@@ -465,4 +516,7 @@ def write_poses(path):
 
 
 if __name__ == "__main__":
-    (write_poses if "--poses" in sys.argv else main)(Path(sys.argv[1]))
+    if "--poses" in sys.argv:
+        write_poses(Path(sys.argv[1]))
+    else:
+        main(Path(sys.argv[1]), "--children" in sys.argv)

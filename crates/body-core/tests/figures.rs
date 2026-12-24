@@ -17,6 +17,18 @@ fn profiles(count: u32) -> Vec<Profile> {
         .collect()
 }
 
+/// People of every age who are not players.
+fn citizens(count: u32) -> Vec<Profile> {
+    let kinds = [Presentation::Masculine, Presentation::Feminine];
+    let ages = [6, 8, 10, 12, 14, 17, 40, 65, 85];
+    (0..count)
+        .map(|seed| {
+            let age = ages[seed as usize % ages.len()];
+            Profile::citizen(seed * 31 + 2, age, kinds[seed as usize % 2])
+        })
+        .collect()
+}
+
 fn look(profile: &Profile, clothes: Clothes, pose: Pose) -> Look {
     Look {
         expression: Expression::of(profile),
@@ -37,7 +49,7 @@ fn the_neck_joins_the_body() {
     let bodies = BodyGenerator::new(&faces);
     let topology = faces.topology();
     let skin = topology.parts.skin.start as usize..topology.parts.skin.end as usize;
-    for profile in profiles(24) {
+    for profile in profiles(24).into_iter().chain(citizens(18)) {
         let look = look(&profile, Clothes::Kit, Pose::Standing);
         let figure = bodies.generate_with(&faces, &profile, look);
         let plain = faces.generate(&profile, Detail::Reduced);
@@ -94,7 +106,7 @@ fn made_of(figure: &Figure, material: Material) -> impl Iterator<Item = usize> {
 fn all_clothes_and_poses_work() {
     let faces = FaceGenerator::new();
     let bodies = BodyGenerator::new(&faces);
-    let some = profiles(5);
+    let some: Vec<_> = profiles(5).into_iter().chain(citizens(6)).collect();
     for (number, pose) in Pose::ALL.into_iter().enumerate() {
         for clothes in Clothes::ALL {
             let profile = &some[(number + clothes as usize) % some.len()];

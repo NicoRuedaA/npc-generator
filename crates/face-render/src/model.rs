@@ -373,8 +373,9 @@ fn marks(look: &mut Uniforms, face: &Face) {
     let [r, g, b] = casual.map_or([0.0; 3], |casual| shade(casual.color));
     let pattern = casual.map_or(0.0, |casual| f64::from(casual.pattern));
     let [x, y, z] = casual.map_or([0.0; 3], |casual| shade(casual.trim));
+    let print = casual.map_or(0.0, |casual| casual.print as u8 as f64);
     look.set("uGarment", &[r, g, b, pattern])
-        .set("uGarmentTrim", &[x, y, z, 0.0]);
+        .set("uGarmentTrim", &[x, y, z, print]);
     look.set("uScar", &scar.unwrap_or([0.0; 8]))
         .set("uTattoos", &Extra::TATTOOS.map(get))
         .set("uTattooPlaces", &places)
@@ -775,6 +776,7 @@ impl Loader<'_> {
                     };
                     let young = 1.0 - (f64::from(face.profile.age()) - 16.0) / 30.0;
                     let relief = 0.7 + 0.8 * d.pores - 0.25 * young.clamp(0.0, 1.0);
+                    let relief = relief * (1.0 - 0.45 * face.profile.childhood().min(1.0));
                     [side, relief * 0.001, 0.75, 1.0]
                 }),
             )

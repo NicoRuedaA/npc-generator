@@ -383,9 +383,16 @@ impl FaceGenerator {
 
     /// From the chin to the top of the head (m), without the hair.
     pub fn head_height(&self, profile: &Profile) -> f64 {
+        let [chin, top] = self.head_ends(profile);
+        top - chin
+    }
+
+    /// Where (m) the chin and the top of the head are.
+    pub fn head_ends(&self, profile: &Profile) -> [f64; 2] {
         let points = self.model.positions(profile, Expression::Neutral);
         let heights = self.skin.iter().flatten().map(|&v| points[v as usize][1]);
-        heights.fold(f64::MIN, f64::max) - self.model.landmarks(&points)[8][1]
+        let top = heights.fold(f64::MIN, f64::max);
+        [self.model.landmarks(&points)[8][1], top]
     }
 
     /// A face whose neck goes over into that of a body, and how far (m) the
@@ -447,7 +454,9 @@ impl FaceGenerator {
                 let kit = [appearance.kit_primary, appearance.kit_secondary]
                     .map(|color| color.map(crate::math::srgb_to_linear));
                 let hairy = appearance.hair_style.is_some();
-                Hat::wear(&wearer, kind, choice("headwear"), kit, hairy)
+                let own = crate::Casual::of(profile).and_then(|casual| casual.hat_color);
+                let own = own.map(|hat| crate::cloth_color(crate::appearance::color(hat.0)));
+                Hat::wear(&wearer, kind, choice("headwear"), (kit, own), hairy)
             })
             .or_else(|| {
                 // Match clothes: in the color of the shirt, or black.

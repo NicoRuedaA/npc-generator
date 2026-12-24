@@ -14,7 +14,9 @@
 //! App::new().add_plugins((DefaultPlugins, FacePlugin)).add_systems(Startup, show);
 //! ```
 //!
-//! [`Team`] makes a squad with one kit, and [`Profile::with_extra`] sets haircuts,
+//! [`Profile::someone`] is one of the people of a Spanish town, from 6 to 85
+//! years, for the characters of a game; [`Profile::is_minor`] tells who is a
+//! child, and [`Profile::working_as`] puts somebody in a uniform. [`Team`] makes a squad with one kit, and [`Profile::with_extra`] sets haircuts,
 //! tattoos, numbers and the other options of [`Extra`].
 //!
 //! Faces are generated on background threads and drawn with the graphics

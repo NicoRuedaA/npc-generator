@@ -18,6 +18,8 @@ const PAYLOAD: &[u8] = include_bytes!("../data/gnm-player-generator.bin");
 const EXPRESSIONS: &[u8] = include_bytes!("../data/gnm-expressions.bin");
 /// The head shapes after the first ones; see `tools/build_identities.py`.
 const IDENTITIES: &[u8] = include_bytes!("../data/gnm-identities.bin");
+/// How a head differs at 10 years; see `tools/build_childhood.py`.
+const CHILDHOOD: &[u8] = include_bytes!("../data/childhood.bin");
 /// Up to [`THICKEST`], a byte per render vertex; see `tools/build_thickness.py`.
 pub(crate) const THICKNESS: &[u8] = include_bytes!("../data/gnm-thickness.bin");
 pub(crate) const THICKEST: f32 = 0.03;
@@ -237,6 +239,8 @@ pub(crate) struct Model {
     pub head: HeadMesh,
     /// Average head, per model vertex.
     pub template: Vec<[f32; 3]>,
+    /// What takes every vertex from a head at 25 to one at 10 years (m).
+    childhood: Vec<Vec3>,
 }
 
 fn number(value: &Value) -> f64 {
@@ -431,6 +435,16 @@ impl Model {
             },
             head,
             template,
+            childhood: {
+                assert_eq!(&CHILDHOOD[..8], b"SFCHLD01", "childhood format");
+                assert_eq!(CHILDHOOD.len(), 16 + vertex_count * 6, "childhood size");
+                let step = f32::from_le_bytes([12, 13, 14, 15].map(|k| CHILDHOOD[k]));
+                let steps = words(&CHILDHOOD[16..], i16::from_le_bytes);
+                let steps = steps.as_chunks::<3>().0.iter();
+                steps
+                    .map(|by| by.map(|by| f64::from(by) * f64::from(step)))
+                    .collect()
+            },
         }
     }
 
@@ -562,15 +576,17 @@ impl Model {
             let labels = global.into_iter().chain(local).map(|trait_| {
                 let value = profile.get(trait_);
                 let source = format!("{}:{value}", trait_.key());
-                (source, label_targets(trait_, value))
+                (source, label_targets(trait_, value), 1.0)
             });
             let presentation = profile.variation().map(|_| {
                 let presentation = profile.presentation();
                 let source = format!("presentation:{presentation:?}");
-                (source, presentation_targets(presentation))
+                let grown = profile.maturity();
+                (source, presentation_targets(presentation), grown)
             });
-            for (source, targets_) in labels.chain(presentation) {
+            for (source, targets_, share) in labels.chain(presentation) {
                 for &(feature, z) in targets_ {
+                    let z = z * share;
                     if let Some(target) = targets.iter_mut().find(|t| t.feature == feature) {
                         target.value = (target.value + z).clamp(-TARGET_LIMIT, TARGET_LIMIT);
                         target.sources = format!("{},{source}", target.sources);
@@ -641,6 +657,24 @@ impl Model {
         positions
     }
 
+    /// The head of a child in the place of that of the adult it will be.
+    fn grow_younger(&self, profile: &Profile, positions: &mut [Vec3]) {
+        let amount = profile.childhood();
+        if amount == 0.0 {
+            return;
+        }
+        // What tells people apart grows with them.
+        let own = 1.0 - 0.35 * amount.min(1.0);
+        for ((position, &usual), change) in
+            (positions.iter_mut().zip(&self.template)).zip(&self.childhood)
+        {
+            for axis in 0..3 {
+                let middle = f64::from(usual[axis]);
+                position[axis] = middle + (position[axis] - middle) * own + amount * change[axis];
+            }
+        }
+    }
+
     /// Head vertices in meters, per model vertex.
     pub fn positions(&self, profile: &Profile, expression: Expression) -> Vec<Vec3> {
         let (identity, local) = self.identities(profile);
@@ -658,6 +692,7 @@ impl Model {
                 }
             }
         }
+        self.grow_younger(profile, &mut positions);
         let still = self.landmarks(&positions);
         for &(preset, weight) in expression.presets(profile.variation().is_some()) {
             self.add_vector(&mut positions, self.presets[preset], weight);
@@ -674,7 +709,7 @@ impl Model {
             crate::aging::raise_cheeks(expression.cheeks(), &landmarks, &template, &mut positions);
             crate::aging::settle(
                 expression,
-                profile.age(),
+                (profile.age(), profile.childhood()),
                 &moved,
                 |points| self.landmarks(points),
                 ["right_eye", "left_eye"].map(|name| self.pupil(name)),

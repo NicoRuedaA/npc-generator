@@ -30,6 +30,14 @@ pub enum Clothes {
 impl Clothes {
     pub const ALL: [Self; 2] = [Self::Kit, Self::Street];
 
+    /// Those of a match for players, and those for the street for everybody else.
+    pub fn usual(profile: &Profile) -> Self {
+        match profile.is_citizen() {
+            true => Self::Street,
+            false => Self::Kit,
+        }
+    }
+
     /// Stable textual key.
     pub const fn key(self) -> &'static str {
         match self {
@@ -2001,7 +2009,7 @@ impl Wearer<'_> {
             &wardrobe.forearms
         };
         layers.push(self.bare(arms, masks));
-        let shirt = self.top(top, &support, (color, material), folds);
+        let mut shirt = self.top(top, &support, (color, material), folds);
         layers.push(match casual.top {
             CasualTop::TShirt | CasualTop::Dress => self.collar(&shirt, 0.0090, 0.0019),
             CasualTop::Sweatshirt => self.collar(&shirt, 0.0105, 0.0026),
@@ -2009,6 +2017,18 @@ impl Wearer<'_> {
             CasualTop::Shirt | CasualTop::Polo => self.sewn_collar(&shirt, Collar::Folded),
             CasualTop::TrackJacket => self.sewn_collar(&shirt, Collar::Standing),
         });
+        if let Some(color) = casual.apron {
+            let trousers = layers
+                .iter()
+                .filter(|layer| layer.material == Material::Twill);
+            let clothes: Vec<&Layer> = trousers.chain([&shirt]).collect();
+            let mut apron = self.apron(linear(color), &clothes);
+            let trousers = layers.iter_mut();
+            let trousers = trousers.filter(|layer| layer.material == Material::Twill);
+            let mut clothes: Vec<&mut Layer> = [&mut shirt].into_iter().chain(trousers).collect();
+            Self::tie(&mut apron, &mut clothes);
+            layers.push(apron);
+        }
         layers.push(shirt);
     }
 

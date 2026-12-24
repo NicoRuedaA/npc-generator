@@ -6,8 +6,8 @@ mod files;
 
 use std::process::ExitCode;
 
-use bevy_face::face_core::{MAX_AGE, MIN_AGE};
-use bevy_face::{Camera, Expression, Gaze, Kit, Lighting, Presentation, Rgb};
+use bevy_face::face_core::{ADULT, CITIZEN_AGES, MAX_AGE, MIN_AGE};
+use bevy_face::{Camera, Expression, Extra, Gaze, Kit, Lighting, Presentation, Rgb};
 use body_core::{Clothes, Pose};
 
 const HELP: &str = "\
@@ -18,9 +18,15 @@ Usage:
 Batch options:
   --count <number>   random faces to make (100)
   --seed <number>    same number, same faces (1)
+  --town <yes|no>    people of a Spanish town from 6 to 85 years, in clothes for
+                     the street, instead of players (no)
+  --trade <trade>    all of them in a uniform, with --town yes: police, nurse,
+                     paramedic, builder, waiter, courier, street-cleaner,
+                     mechanic, cook or guard
   --team <players>   one squad with the same kit instead, up to 40 players
   --presentation <p> masculine, feminine or neutral (any)
-  --age <years>      one age or a range, such as 18-35 (mostly young)
+  --age <years>      one age or a range, such as 18-35, from 16 to 60 for
+                     players (mostly young) and from 6 to 85 for a town
   --skin <tones>     from 1, the fairest, to 8, or a range such as 1-4 (any)
   --hair <cut>       beginning of the name of the haircut, such as short or
                      box-braids-01, or shaved (any)
@@ -34,7 +40,7 @@ Batch options:
   --zoom <factor>    0.6 to 1.4 (1)
   --lens <factor>    0.5 is a close wide lens, 2 a telephoto lens (1)
   --body <yes|no>    the whole player instead of a portrait (no)
-  --clothes <which>  kit or street, with --body yes (kit)
+  --clothes <which>  kit or street, with --body yes (kit; street for a town)
   --pose <pose>      standing, ready, waving, celebrating, talking, walking,
                      running, sprinting, jumping or guarding, with --body yes (standing)
   --output <folder>  where to save them (portraits)";
@@ -50,6 +56,14 @@ where
             Ok((first, last))
         }
         _ => Err(format!("{name}: not from {least} to {most}: {text}")),
+    }
+}
+
+fn yes(name: &str, text: &str) -> Result<bool, String> {
+    match text {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err(format!("{name}: neither yes nor no: {text}")),
     }
 }
 
@@ -74,7 +88,7 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
         expression: None,
         gaze: None,
         body: false,
-        clothes: Clothes::default(),
+        clothes: None,
         pose: Pose::default(),
     };
     for pair in arguments.chunks(2) {
@@ -110,7 +124,18 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
                     _ => return Err(format!("unknown presentation {value}")),
                 });
             }
-            "--age" => options.wanted.ages = Some(range(name, value, (MIN_AGE, MAX_AGE))?),
+            "--age" => {
+                let most = (*CITIZEN_AGES.start(), *CITIZEN_AGES.end());
+                options.wanted.ages = Some(range(name, value, most)?);
+            }
+            "--town" => options.wanted.town = yes(name, value)?,
+            "--trade" => {
+                let trades = 1..Extra::Trade.count();
+                let found = trades
+                    .into_iter()
+                    .find(|&k| Extra::Trade.label(k) == *value);
+                options.wanted.trade = Some(found.ok_or(format!("unknown trade {value}"))?);
+            }
             "--skin" => options.wanted.skin = Some(range(name, value, (1, 8))?),
             "--hair" => options.wanted.hair = Some(value.clone()),
             "--colors" => {
@@ -134,16 +159,10 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
             "--turn" => options.camera.yaw = decimal()?.to_radians(),
             "--zoom" => options.camera.distance = 1.0 / decimal()?,
             "--lens" => options.camera.lens = decimal()?,
-            "--body" => {
-                options.body = match value.as_str() {
-                    "yes" => true,
-                    "no" => false,
-                    _ => return Err(format!("--body: neither yes nor no: {value}")),
-                }
-            }
+            "--body" => options.body = yes(name, value)?,
             "--clothes" => {
                 let found = Clothes::ALL.into_iter().find(|c| c.key() == value);
-                options.clothes = found.ok_or(format!("unknown clothes {value}"))?;
+                options.clothes = Some(found.ok_or(format!("unknown clothes {value}"))?);
             }
             "--pose" => {
                 let found = Pose::ALL.into_iter().find(|pose| pose.key() == value);
@@ -152,6 +171,22 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
             "--output" => options.output = value.into(),
             _ => return Err(format!("unknown option {name}")),
         }
+    }
+    let wanted = &options.wanted;
+    if !wanted.town {
+        let players = MIN_AGE..=MAX_AGE;
+        if (wanted.ages).is_some_and(|(a, b)| !players.contains(&a) || !players.contains(&b)) {
+            return Err(format!(
+                "--age: players are from {MIN_AGE} to {MAX_AGE}; others need --town yes"
+            ));
+        }
+        if wanted.trade.is_some() {
+            return Err("--trade needs --town yes".into());
+        }
+    } else if options.team.is_some() {
+        return Err("--team is of players, not of a town".into());
+    } else if wanted.trade.is_some() && wanted.ages.is_some_and(|(_, oldest)| oldest < ADULT) {
+        return Err("--trade: nobody under 18 has one".into());
     }
     if !(16..=4096).contains(&options.size) {
         return Err("--size must be between 16 and 4096".into());
@@ -164,6 +199,10 @@ fn main() -> ExitCode {
     match arguments.first().map(String::as_str) {
         None => {
             editor::run();
+            ExitCode::SUCCESS
+        }
+        Some("batch") if arguments[1..].iter().any(|a| a == "--help" || a == "-h") => {
+            println!("{HELP}");
             ExitCode::SUCCESS
         }
         Some("batch") => {
@@ -214,6 +253,14 @@ mod tests {
     }
 
     #[test]
+    fn people_of_a_town_can_be_children() {
+        let options = options("--town yes --age 6-15").unwrap();
+        assert!(options.wanted.town);
+        assert_eq!(options.wanted.ages, Some((6, 15)));
+        assert_eq!(options.clothes, None);
+    }
+
+    #[test]
     fn wrong_filters_are_explained() {
         for line in [
             "--age 35-18",
@@ -224,6 +271,13 @@ mod tests {
             "--colors +d4ed8,facc15",
             "--team 0",
             "--presentation other",
+            "--age 6-15",
+            "--town yes --age 5",
+            "--town yes --team 11",
+            "--town maybe",
+            "--trade police",
+            "--town yes --trade pirate",
+            "--town yes --trade police --age 8-15",
         ] {
             assert!(options(line).is_err(), "{line}");
         }

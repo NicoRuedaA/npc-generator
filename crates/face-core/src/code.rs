@@ -1,11 +1,14 @@
-//! Text codes: `SF7` for faces with any [`crate::Extra`], `SF6` for those without,
-//! `SF5` for faces with a chosen body, `SF4` with an average build, `SF3` with fewer head shapes, `SF2` for classic faces, and the older `SF1` (read only).
+//! Text codes: `SF8` for people who are not players, `SF6` for players, `SF7` for
+//! any of them with an [`crate::Extra`] (it says inside which one it is), `SF5`
+//! for a chosen body in front of the others, `SF4` with an average build, `SF3`
+//! with fewer head shapes, `SF2` for classic faces, and the older `SF1` (read only).
 
 use std::fmt;
 use std::str::FromStr;
 
 use crate::extras::Extras;
 use crate::feature::Feature;
+use crate::growth::CITIZEN_AGES;
 use crate::physique::Physique;
 use crate::profile::{
     Edition, Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb, random_appearance, random_identity,
@@ -18,7 +21,7 @@ pub const STYLE: &str = "sports/default-v2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeError {
-    /// Not one of the codes SF1 to SF7.
+    /// Not one of the codes SF1 to SF8.
     Unrecognized,
     /// The checksum does not match: mistyped or truncated.
     Damaged,
@@ -90,6 +93,8 @@ impl FromStr for Profile {
             parse_varied(code, Edition::Broad)
         } else if code.starts_with("SF6~") {
             parse_varied(code, Edition::Athletic)
+        } else if code.starts_with("SF8~") {
+            parse_varied(code, Edition::Citizen)
         } else if code.starts_with("SF2~") {
             if code.split('~').count() != 10 {
                 return Err(CodeError::Unrecognized);
@@ -113,7 +118,7 @@ fn parse_with_body(code: &str) -> Result<Profile, CodeError> {
     verify_checksum(code, '~')?;
     let version = body
         .get(..1)
-        .filter(|version| ["2", "3", "4", "6", "7"].contains(version));
+        .filter(|version| ["2", "3", "4", "6", "7", "8"].contains(version));
     let version = version.ok_or(CodeError::InvalidField("body"))?;
     let physique = Physique::decode(&body[1..]).ok_or(CodeError::InvalidField("body"))?;
     let face = format!("SF{version}{}", &face[3..]);
@@ -131,7 +136,7 @@ fn parse_with_extras(code: &str) -> Result<Profile, CodeError> {
     verify_checksum(code, '~')?;
     let made = extras
         .get(..1)
-        .filter(|made| ["3", "4", "6"].contains(made));
+        .filter(|made| ["3", "4", "6", "8"].contains(made));
     let made = made.ok_or(WRONG)?;
     let extras = Extras::decode(&extras[1..]).ok_or(WRONG)?;
     let face = format!("SF{made}{}", &face[3..]);
@@ -180,7 +185,7 @@ fn parse_fields(
         identity: parse_u32(identity, "identity")?,
         appearance: parse_u32(appearance, "appearance")?,
         seed: parse_u32(seed, "seed")?,
-        age: parse_age(age)?,
+        age: parse_age(age, edition)?,
         presentation: match presentation {
             "m" => Presentation::Masculine,
             "f" => Presentation::Feminine,
@@ -204,7 +209,7 @@ fn parse_v1(code: &str) -> Result<Profile, CodeError> {
     verify_checksum(code, '-')?;
     let face = parse_u32(face, "face")?;
     let seed = parse_u32(seed, "seed")?;
-    let age = parse_age(age)?;
+    let age = parse_age(age, Edition::First)?;
     let presentation = match presentation {
         "m" => Presentation::Masculine,
         "f" => Presentation::Feminine,
@@ -281,10 +286,14 @@ fn parse_u32(text: &str, field: &'static str) -> Result<u32, CodeError> {
     u32::from_str_radix(text, 36).map_err(|_| CodeError::InvalidField(field))
 }
 
-fn parse_age(text: &str) -> Result<u8, CodeError> {
+fn parse_age(text: &str, edition: Edition) -> Result<u8, CodeError> {
+    let ages = match edition {
+        Edition::Citizen => CITIZEN_AGES,
+        _ => MIN_AGE..=MAX_AGE,
+    };
     u8::try_from(parse_u32(text, "age")?)
         .ok()
-        .filter(|age| (MIN_AGE..=MAX_AGE).contains(age))
+        .filter(|age| ages.contains(age))
         .ok_or(CodeError::InvalidField("age"))
 }
 

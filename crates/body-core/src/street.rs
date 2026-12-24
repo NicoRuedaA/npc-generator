@@ -438,6 +438,120 @@ impl Wearer<'_> {
 
     /// A tube of cloth that hangs from the waist.
     pub(crate) fn skirt(&self, cut: Skirt, color: [f64; 3], material: Material) -> Layer {
+        self.hanging(cut, color, material, None)
+    }
+
+    /// An apron over other clothes: the front of a skirt, and a band around the
+    /// waist.
+    pub(crate) fn apron(&self, color: [f64; 3], clothes: &[&Layer]) -> Layer {
+        let cut = Skirt {
+            waist: 0.985,
+            hem: 0.50,
+            flare: 0.05,
+        };
+        let mut support = self.support(|[along, height]| along < 0.0 && height > 0.3);
+        for cloth in clothes {
+            let around = smooth_normals(&cloth.points, &cloth.triangles);
+            let sources = cloth.points.iter().zip(around).zip(&cloth.places);
+            for ((&point, normal), &[along, height]) in sources {
+                if along < -0.02 && height > 0.3 {
+                    support.add(point, normal.map(f64::from), part::TRUNK);
+                }
+            }
+        }
+        let mut apron = self.hanging(cut, color, Material::Skirt, Some(&support));
+        // Cut along a line of the coarse mesh, which all rows have.
+        let front = |v: u32| apron.pieces[v as usize] < 14.75 / 72.0;
+        let band = |v: u32| apron.places[v as usize][1] > cut.waist - 0.041;
+        let kept = |triangle: &[u32; 3]| {
+            triangle.iter().all(|&v| front(v)) || triangle.iter().all(|&v| band(v))
+        };
+        let triangles = apron
+            .triangles
+            .iter()
+            .filter(|t| kept(t))
+            .copied()
+            .collect();
+        apron.triangles = triangles;
+        apron.smooth_edges();
+        apron
+    }
+
+    /// Tie the band of an apron over other clothes, the first one outside: it is
+    /// round, and gathers their folds under it.
+    pub(crate) fn tie(apron: &mut Layer, clothes: &mut [&mut Layer]) {
+        const AROUND: usize = 48;
+        const BAND: f64 = 0.045;
+        let waist = apron.places.iter().map(|p| p[1]).fold(f64::MIN, f64::max);
+        let ring = || {
+            let points = apron.points.iter().zip(&apron.places);
+            points.filter(|(_, place)| place[1] > waist - 0.012)
+        };
+        let count = ring().count() as f64;
+        let middle = ring().fold([0.0; 3], |sum, (&point, _)| add(sum, point));
+        let middle = scale(middle, 1.0 / count);
+        // Share of the way around, distance to the middle and height over it.
+        let around = |point: Vec3| {
+            let [x, y, z] = sub(point, middle);
+            (
+                (x.atan2(z) / std::f64::consts::TAU).rem_euclid(1.0),
+                x.hypot(z),
+                y,
+            )
+        };
+        let mut wide = [0.0f64; AROUND];
+        for (&point, _) in ring() {
+            let (turn, far, _) = around(point);
+            let own = &mut wide[(turn * AROUND as f64) as usize % AROUND];
+            *own = own.max(far);
+        }
+        for _ in 0..6 {
+            let own = wide;
+            for (k, value) in wide.iter_mut().enumerate() {
+                let beside = own[(k + 1) % AROUND] + own[(k + AROUND - 1) % AROUND];
+                *value = own[k] * 0.5 + beside * 0.25;
+            }
+        }
+        let wide = |turn: f64| {
+            let place = (turn * AROUND as f64 - 0.5).rem_euclid(AROUND as f64);
+            let k = place as usize % AROUND;
+            wide[k] + (wide[(k + 1) % AROUND] - wide[k]) * place.fract()
+        };
+        let put = |point: &mut Vec3, far: f64, wanted: f64| {
+            for axis in [0, 2] {
+                point[axis] = middle[axis] + (point[axis] - middle[axis]) * wanted / far;
+            }
+        };
+        for (point, place) in apron.points.iter_mut().zip(&apron.places) {
+            let (turn, far, _) = around(*point);
+            let share = 1.0 - smoothstep(0.4 * BAND, 1.6 * BAND, waist - place[1]);
+            put(point, far, far + (wide(turn) - far) * share);
+        }
+        for (under, cloth) in clothes.iter_mut().enumerate() {
+            for (point, place) in cloth.points.iter_mut().zip(&cloth.places) {
+                let (turn, far, over) = around(*point);
+                if place[0] >= 0.0 || !(-0.2..0.1).contains(&over) {
+                    continue;
+                }
+                // Below, as far as the band is round; above, the shirt comes
+                // out over it little by little.
+                let loose = 0.8 * (over - 0.004).max(0.0) + 0.7 * (-over - 0.5 * BAND).max(0.0);
+                let limit = wide(turn) - 0.005 - 0.004 * under as f64 + loose;
+                if far > limit {
+                    put(point, far, limit);
+                }
+            }
+        }
+    }
+
+    /// Cloth that hangs from the waist over the body, or over what it wears.
+    fn hanging(
+        &self,
+        cut: Skirt,
+        color: [f64; 3],
+        material: Material,
+        worn: Option<&Support>,
+    ) -> Layer {
         const AROUND: usize = 72;
         const STEP: f64 = 0.020;
         use std::f64::consts::TAU;
@@ -542,11 +656,23 @@ impl Wearer<'_> {
         }
         let piece = Piece::free(pattern.len(), triangles);
 
-        let start = self.around_the_legs(&pattern, AROUND, cut);
+        let mut start = self.around_the_legs(&pattern, AROUND, cut);
+        if let Some(worn) = worn {
+            for point in &mut start[..AROUND] {
+                *point = worn.outside(*point, part::TRUNK, 0.005);
+            }
+        }
         let free: Vec<f64> = (0..pattern.len())
             .map(|v| if v < AROUND { 0.0 } else { 1.0 })
             .collect();
-        let support = self.support(|[along, _]| along < 0.0);
+        let own_support;
+        let support = match worn {
+            Some(worn) => worn,
+            None => {
+                own_support = self.support(|[along, _]| along < 0.0);
+                &own_support
+            }
+        };
         let touches = vec![part::TRUNK | part::LEFT_LEG | part::RIGHT_LEG; pattern.len()];
         let fabric = Fabric {
             thickness: 0.006,
@@ -567,8 +693,8 @@ impl Wearer<'_> {
             free.clone(),
             touches.clone(),
         );
-        cloth.take_out(&normals, &support, fabric.thickness);
-        cloth.settle(&support, fabric);
+        cloth.take_out(&normals, support, fabric.thickness);
+        cloth.settle(support, fabric);
         let mut points = piece.refined(&cloth.points);
         if self.fine {
             let half = |a: f64, b: f64| (a + b) / 2.0;
@@ -581,13 +707,13 @@ impl Wearer<'_> {
             let touches = piece.spread(&touches, |a, b| a | b);
             let mut cloth = Cloth::new(&piece.fine, &finer, points, free, touches);
             cloth.settle(
-                &support,
+                support,
                 Fabric {
                     steps: 72,
                     ..fabric
                 },
             );
-            cloth.clear(&support, fabric.thickness * 0.75);
+            cloth.clear(support, fabric.thickness * 0.75);
             points = cloth.points;
         }
         // From here on heights are those of the standard body.
@@ -612,6 +738,47 @@ impl Wearer<'_> {
 }
 
 impl Layer {
+    /// Straighten the edges, where nothing holds the cloth on one side.
+    fn smooth_edges(&mut self) {
+        let mut sides = std::collections::HashMap::new();
+        for &[a, b, c] in &self.triangles {
+            for (from, to) in [(a, b), (b, c), (c, a)] {
+                *sides.entry((from.min(to), from.max(to))).or_insert(0) += 1;
+            }
+        }
+        let mut beside: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+        for ((a, b), _) in sides.into_iter().filter(|&(_, count)| count == 1) {
+            beside.entry(a).or_default().push(b);
+            beside.entry(b).or_default().push(a);
+        }
+        // Corners stay: the way there and the way on are not the same.
+        beside.retain(|&v, others| {
+            others.sort_unstable();
+            let &mut [a, b] = &mut others[..] else {
+                return false;
+            };
+            let way = |v: u32| {
+                let [turn, height] = self.places[v as usize];
+                [turn, height, self.pieces[v as usize]]
+            };
+            let [here, a, b] = [way(v), way(a), way(b)];
+            let [to, from] = [sub(here, a), sub(b, here)];
+            dot(to, from) > 0.5 * length(to) * length(from)
+        });
+        for _ in 0..10 {
+            let moved: Vec<(u32, Vec3)> = (beside.iter())
+                .map(|(&v, others)| {
+                    let [a, b] = [others[0], others[1]].map(|v| self.points[v as usize]);
+                    let middle = scale(add(a, b), 0.5);
+                    (v, scale(add(self.points[v as usize], middle), 0.5))
+                })
+                .collect();
+            for (v, point) in moved {
+                self.points[v as usize] = point;
+            }
+        }
+    }
+
     /// Turn the triangles around if the first ones look inside.
     fn outside_out(&mut self, out: &Vec3) {
         let normals = smooth_normals(&self.points, &self.triangles);

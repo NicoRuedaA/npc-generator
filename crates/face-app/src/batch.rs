@@ -32,13 +32,18 @@ pub struct Options {
     pub gaze: Option<Gaze>,
     /// The whole player instead of head and shoulders.
     pub body: bool,
-    pub clothes: Clothes,
+    /// The usual ones of each person without this.
+    pub clothes: Option<Clothes>,
     pub pose: Pose,
 }
 
 /// What random players have to be like.
 #[derive(Clone, Debug, Default)]
 pub struct Wanted {
+    /// People of a Spanish town instead of players.
+    pub town: bool,
+    /// All of them in the uniform of this trade, a value of `Extra::Trade`.
+    pub trade: Option<u8>,
     pub presentation: Option<Presentation>,
     /// Youngest and oldest.
     pub ages: Option<(u8, u8)>,
@@ -64,6 +69,9 @@ impl Wanted {
     fn player(&self, random: &mut Randomizer) -> Option<Profile> {
         /// The rarest haircut on one skin tone is one in some thousands.
         const TRIES: usize = 200_000;
+        if self.town {
+            return (0..TRIES).find_map(|_| self.citizen(random.next_u32()));
+        }
         (0..TRIES).find_map(|_| {
             let mut profile = random_profile(random);
             if let Some(presentation) = self.presentation {
@@ -80,6 +88,26 @@ impl Wanted {
             }
             self.suits(&profile).then_some(profile)
         })
+    }
+
+    /// The person of a seed, if it is like that.
+    fn citizen(&self, seed: u32) -> Option<Profile> {
+        let mut person = Profile::someone(seed);
+        let (youngest, oldest) = self.ages.unwrap_or((0, u8::MAX));
+        let presentation = self.presentation.unwrap_or(person.presentation());
+        if !(youngest..=oldest).contains(&person.age())
+            || presentation != person.presentation()
+            || self.trade.is_some() && person.is_minor()
+        {
+            return None;
+        }
+        if let Some(trade) = self.trade {
+            person = person.working_as(trade);
+        }
+        if let Some(kit) = self.kit {
+            person = person.with_kit(kit);
+        }
+        self.suits(&person).then_some(person)
     }
 
     fn team(&self, seed: u32, players: usize) -> Team {
@@ -129,7 +157,7 @@ fn profiles(options: &Options) -> Result<Vec<Profile>, Box<dyn Error>> {
             }
         };
         let profiles: Option<_> = profiles;
-        return Ok(profiles.ok_or("no player is like that: change --skin or --hair")?);
+        return Ok(profiles.ok_or("nobody is like that: change the filters")?);
     };
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
@@ -198,7 +226,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                             let look = Look {
                                 expression,
                                 gaze,
-                                clothes: options.clothes,
+                                clothes: options.clothes.unwrap_or(Clothes::usual(profile)),
                                 pose: options.pose,
                                 detail,
                             };
@@ -270,6 +298,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_face::Extra;
 
     #[test]
     fn players_are_as_wanted() {
@@ -278,7 +307,7 @@ mod tests {
             ages: Some((18, 35)),
             skin: Some((6, 8)),
             hair: Some("box-braids".into()),
-            kit: None,
+            ..Wanted::default()
         };
         let mut random = Randomizer::new(5);
         for _ in 0..20 {
@@ -293,6 +322,29 @@ mod tests {
             ..Wanted::default()
         };
         assert!(nobody.player(&mut random).is_none());
+    }
+
+    #[test]
+    fn people_of_a_town_are_as_wanted() {
+        let children = Wanted {
+            town: true,
+            ages: Some((6, 12)),
+            ..Wanted::default()
+        };
+        let guards = Wanted {
+            town: true,
+            presentation: Some(Presentation::Feminine),
+            trade: Some(10),
+            ..Wanted::default()
+        };
+        let mut random = Randomizer::new(5);
+        for _ in 0..20 {
+            let child = children.player(&mut random).unwrap();
+            assert!((6..=12).contains(&child.age()) && child.is_citizen());
+            let guard = guards.player(&mut random).unwrap();
+            assert_eq!(guard.extra(Extra::Trade), 10);
+            assert!(!guard.is_minor());
+        }
     }
 
     #[test]

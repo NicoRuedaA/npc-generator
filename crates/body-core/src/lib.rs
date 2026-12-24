@@ -263,7 +263,7 @@ impl BodyGenerator {
 
     /// The shape of a player in a pose, before the clothes.
     fn bare(&self, faces: &FaceGenerator, profile: &Profile, look: Look) -> Bare {
-        let anatomy = Anatomy::of(&self.data, profile, faces.head_height(profile));
+        let anatomy = Anatomy::of(&self.data, profile, faces.head_ends(profile));
         let pose = anatomy.pose(&self.data, look.pose, profile);
         let posed: Vec<Vec3> = anatomy
             .points
@@ -487,43 +487,108 @@ mod tests {
         (count, out, farthest)
     }
 
+    struct Build {
+        /// Height (m) from the soles to the top of the head.
+        height: f64,
+        /// How many heads that is.
+        heads: f64,
+        /// Body mass index (kg/m²).
+        mass: f64,
+        /// Breadth of the shoulders over the deltoids (m).
+        shoulders: f64,
+    }
+
+    fn build(bodies: &BodyGenerator, faces: &FaceGenerator, profile: &Profile) -> Build {
+        let look = Look {
+            expression: Expression::Neutral,
+            gaze: Gaze::Ahead,
+            clothes: Clothes::Kit,
+            pose: Pose::Standing,
+            detail: Detail::Reduced,
+        };
+        let skin = &faces.topology().parts.skin;
+        let skin = &faces.topology().indices[skin.start as usize..skin.end as usize];
+        let Bare {
+            anatomy,
+            face,
+            points,
+            ..
+        } = bodies.bare(faces, profile, look);
+        let base = points[bodies.triangles[0][0] as usize];
+        let volume = bodies.triangles.iter().map(|triangle| {
+            let [a, b, c] = triangle.map(|v| math::sub(points[v as usize], base));
+            math::dot(a, math::cross(b, c)) / 6.0
+        });
+        // A person weighs about as much as the water in the same space.
+        let mass = volume.sum::<f64>() * anatomy.unit.powi(3) * 1000.0;
+        let top = skin.iter().map(|&v| face.positions[v as usize][1]);
+        let top = f64::from(top.fold(f32::MIN, f32::max));
+        let sole = points.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+        let stated = f64::from(profile.physique().get(Measure::Height)) / 100.0;
+        let across = (points.iter().zip(&bodies.data.places))
+            .filter(|(_, [_, height])| (1.32..1.42).contains(height))
+            .map(|(point, _)| point[0]);
+        let ends = across.fold((f64::MAX, f64::MIN), |(low, high), x| {
+            (low.min(x), high.max(x))
+        });
+        Build {
+            height: (top - sole) * anatomy.unit,
+            heads: stated / ((top - face.landmarks[8][1]) * anatomy.unit),
+            mass: mass / (stated * stated),
+            shoulders: (ends.1 - ends.0) * anatomy.unit,
+        }
+    }
+
+    #[test]
+    #[ignore = "prints the figures that the levels of weight come from"]
+    fn weigh() {
+        let faces = FaceGenerator::new();
+        let bodies = BodyGenerator::new(&faces);
+        std::thread::scope(|scope| {
+            for part in 0..5 {
+                let (faces, bodies) = (&faces, &bodies);
+                scope.spawn(move || {
+                    let ages = [6, 8, 10, 12, 14, 16, 18, 35, 60, 80];
+                    for age in ages.into_iter().skip(part).step_by(5) {
+                        for kind in [Presentation::Masculine, Presentation::Feminine] {
+                            let profile = Profile::citizen(7, age, kind);
+                            let usual = profile.usual_height().round() as u8;
+                            let muscle = 50.0 - 14.0 * ((f64::from(age) - 45.0) / 35.0).clamp(0.0, 1.0);
+                            let body = (profile.physique())
+                                .with(Measure::Height, usual)
+                                .with(Measure::Muscle, muscle as u8)
+                                .with(Measure::Shoulders, 50)
+                                .with(Measure::Waist, 50)
+                                .with(Measure::Legs, 50);
+                            let own = [0, 25, 50, 75, 100].map(|weight| {
+                                let body = body.with(Measure::Weight, weight);
+                                build(bodies, faces, &profile.with_physique(body))
+                            });
+                            println!(
+                                "{age} {kind:?} {usual} cm: {:.3} m, {:.2} heads, shoulders {:.3?}, mass {:.1?}",
+                                own[2].height,
+                                own[2].heads,
+                                own.each_ref().map(|own| own.shoulders),
+                                own.each_ref().map(|own| own.mass),
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     /// Proportions and body mass index of new players, against ANSUR II and
     /// professional football players (Petri et al. 2024).
     #[test]
     fn players_have_the_proportions_of_athletes() {
         let faces = FaceGenerator::new();
         let bodies = BodyGenerator::new(&faces);
-        let skin = &faces.topology().parts.skin;
-        let skin = &faces.topology().indices[skin.start as usize..skin.end as usize];
-        // Heights of the body in heads, and body mass index.
         let measure = |seed: u32| {
             let kind = [Presentation::Masculine, Presentation::Feminine][seed as usize % 2];
             let profile = Profile::new(seed * 13 + 5, 18 + (seed % 18) as u8, kind);
-            let look = Look {
-                expression: Expression::Neutral,
-                gaze: Gaze::Ahead,
-                clothes: Clothes::Kit,
-                pose: Pose::Standing,
-                detail: Detail::Reduced,
-            };
-            let Bare {
-                anatomy,
-                face,
-                points,
-                ..
-            } = bodies.bare(&faces, &profile, look);
-            let height = f64::from(profile.physique().get(Measure::Height)) / 100.0;
-            let base = points[bodies.triangles[0][0] as usize];
-            let volume = bodies.triangles.iter().map(|triangle| {
-                let [a, b, c] = triangle.map(|v| math::sub(points[v as usize], base));
-                math::dot(a, math::cross(b, c)) / 6.0
-            });
-            // A person weighs about as much as the water in the same space.
-            let mass = volume.sum::<f64>() * anatomy.unit.powi(3) * 1000.0;
-            let top = skin.iter().map(|&v| face.positions[v as usize][1]);
-            let top = f64::from(top.fold(f32::MIN, f32::max));
-            let head = top - face.landmarks[8][1];
-            [height / (head * anatomy.unit), mass / (height * height)]
+            let own = build(&bodies, &faces, &profile);
+            [own.heads, own.mass]
         };
         let players: Vec<[f64; 2]> = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..4)
@@ -566,6 +631,97 @@ mod tests {
             }
         }
         assert!(faults.is_empty(), "{faults:?}");
+    }
+
+    /// Height against what the code says, and body mass index of adults against
+    /// the survey that they come from (INE 2023).
+    #[test]
+    fn citizens_measure_and_weigh_as_people_do() {
+        let faces = FaceGenerator::new();
+        let bodies = BodyGenerator::new(&faces);
+        let kinds = [Presentation::Masculine, Presentation::Feminine];
+        let mut people = Vec::new();
+        for seed in 0..32u32 {
+            for age in [30, 40, 50, 60, 70] {
+                let seed = seed * 97 + u32::from(age) * 1009;
+                people.extend(kinds.map(|kind| Profile::citizen(seed, age, kind)));
+            }
+        }
+        for age in 6..18 {
+            people.extend(kinds.map(|kind| Profile::citizen(u32::from(age) * 5, age, kind)));
+        }
+        let built: Vec<(Profile, Build)> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (people.chunks(people.len().div_ceil(6)))
+                .map(|people| {
+                    let one = |&profile: &Profile| (profile, build(&bodies, &faces, &profile));
+                    scope.spawn(move || people.iter().map(one).collect::<Vec<_>>())
+                })
+                .collect();
+            let parts = threads.into_iter().map(|thread| thread.join().unwrap());
+            parts.flatten().collect()
+        });
+        let mean = |values: Vec<f64>| values.iter().sum::<f64>() / values.len() as f64;
+        for (kind, wanted) in kinds.into_iter().zip([26.5, 25.3]) {
+            let own = |minor: bool| {
+                let own = built.iter();
+                own.filter(move |(p, _)| p.presentation() == kind && p.is_minor() == minor)
+            };
+            let short = |minor: bool| {
+                let stated = |p: &Profile| f64::from(p.physique().get(Measure::Height)) / 100.0;
+                mean(own(minor).map(|(p, own)| stated(p) - own.height).collect())
+            };
+            let mass = mean(own(false).map(|(_, own)| own.mass).collect());
+            let [adults, minors] = [false, true].map(short);
+            println!("{kind:?}: {mass:.2} kg/m2, {adults:.4} and {minors:.4} m shorter");
+            assert!((mass - wanted).abs() < 0.7, "{kind:?}: {mass:.2} kg/m2");
+            assert!(
+                adults.abs() < 0.015 && minors.abs() < 0.015,
+                "{adults} {minors}"
+            );
+        }
+    }
+
+    /// Children and old people in all clothes, and every uniform.
+    #[test]
+    fn clothes_stay_outside_of_all_citizens() {
+        let faces = FaceGenerator::new();
+        let bodies = BodyGenerator::new(&faces);
+        let mut cases = Vec::new();
+        let kinds = [Presentation::Masculine, Presentation::Feminine];
+        for (row, age) in [6, 7, 9, 11, 13, 15, 78].into_iter().enumerate() {
+            for bottom in 1..8u8 {
+                let turn = row + usize::from(bottom);
+                let person = Profile::citizen(turn as u32 * 13 + 1, age, kinds[turn % 2])
+                    .with_extra(Extra::StreetTop, (turn % 6 + 1) as u8)
+                    .with_extra(Extra::StreetBottom, bottom);
+                let pose = match turn % 4 {
+                    0 => Pose::ALL[turn % Pose::ALL.len()],
+                    _ => Pose::Standing,
+                };
+                cases.push((person, Clothes::Street, pose));
+            }
+        }
+        for trade in 1..Extra::Trade.count() {
+            let seed = u32::from(trade);
+            let person = Profile::citizen(seed * 7, 35, kinds[usize::from(trade % 2)]);
+            cases.push((person.working_as(trade), Clothes::Street, Pose::Standing));
+        }
+        let results = measured(&bodies, &faces, &cases);
+        for ((profile, _, pose), result) in cases.iter().zip(&results) {
+            let (count, under, deepest) = total(result.0);
+            if under * 2000 > count {
+                println!("{} {profile}: {under} of {count}, {deepest:.4}", pose.key());
+            }
+        }
+        let parts = [
+            total(results.iter().map(|r| total(r.0))),
+            total(results.iter().map(|r| r.1)),
+        ];
+        for ((count, wrong, _), name) in parts.into_iter().zip(["cloth", "shoes"]) {
+            let share = wrong as f64 / count as f64;
+            println!("{name}: {wrong} of {count}, {:.4} %", share * 100.0);
+            assert!(share < 0.0005, "{name}: {wrong} of {count} points");
+        }
     }
 
     fn measured(

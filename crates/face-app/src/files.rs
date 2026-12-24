@@ -75,6 +75,12 @@ mod tests {
         }
         longest = longest.with_physique(longest.physique());
         assert!(file_name(&longest).len() <= 255);
+        let mut longest = Profile::citizen(u32::MAX, 60, Presentation::Neutral);
+        for &item in Extra::ALL {
+            longest = longest.with_extra(item, u8::MAX);
+        }
+        longest = longest.with_physique(longest.physique());
+        assert!(file_name(&longest).len() <= 255);
     }
 
     #[test]

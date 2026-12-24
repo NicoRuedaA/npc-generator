@@ -50,9 +50,13 @@ impl Build {
             Presentation::Feminine => 0.188,
             Presentation::Neutral => 0.205,
         };
+        let half_width = 0.205 + (half_width - 0.205) * profile.maturity();
+        // Shoulders grow more than heads (Snyder et al. 1977): compared with
+        // the head, at 10 years they are 0.84 times as broad as at 18.
+        let small = 1.0 - 0.165 * profile.childhood();
         Self {
-            half_width: half_width + 0.02 * full,
-            half_depth: 0.112 + 0.03 * full,
+            half_width: (half_width + 0.02 * full) * small,
+            half_depth: (0.112 + 0.03 * full) * small,
             squareness: 2.15,
             shoulder_drop: 0.034,
             // `shirt` has it already.

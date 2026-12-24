@@ -302,7 +302,7 @@ fn corners(points: &[Vec3]) -> f64 {
 /// points of the eyeballs in front of the pupils.
 pub(crate) fn settle(
     expression: Expression,
-    age: u8,
+    (age, childhood): (u8, f64),
     moved: &[Vec3],
     measure: impl Fn(&[Vec3]) -> Vec<Vec3>,
     pupils: [usize; 2],
@@ -320,6 +320,8 @@ pub(crate) fn settle(
     let own = [0, 1].map(|eye| upper[eye] + lower[eye]);
     let mean = (own[0] + own[1]) / 2.0;
     let usual = (8.9 - 0.8 * years + 0.5 * (mean - 8.0)).clamp(7.4, 10.3);
+    // Eyes open as far in a smaller head.
+    let usual = usual + 0.8 * childhood.min(1.3);
     let open = own.map(|one| usual + 0.4 * (one - mean));
     let [up, down] = expression.lids();
     let wanted = [
@@ -481,8 +483,11 @@ pub(crate) fn reshape(
     let Some(variation) = profile.variation() else {
         return;
     };
-    let years = ((f64::from(profile.age()) - 24.0) / 36.0).clamp(0.0, 1.0);
-    let sag = years * lerp(0.3, 1.5, variation.amount(Trait::Sagging));
+    let years = profile.years_since(24.0, 36.0);
+    // After 60 nobody is spared, the cheeks sink in and the lips get thinner.
+    let late = ((f64::from(profile.age()) - 60.0) / 20.0).clamp(0.0, 1.25);
+    let least = 0.3 + 0.45 * late;
+    let sag = years * lerp(least, 1.5 + 0.25 * late, variation.amount(Trait::Sagging));
     let bags = sag * 0.8 + variation.amount(Trait::DarkCircles) * 0.35;
     let full = variation.offset(Trait::Fullness);
     let under_chin = 0.55 * sag + full.max(0.0);
@@ -490,7 +495,7 @@ pub(crate) fn reshape(
         Presentation::Masculine => 1.0,
         Presentation::Feminine => -1.0,
         Presentation::Neutral => 0.0,
-    };
+    } * profile.maturity();
     let mut neck_width = 1.0 + 0.055 * sex + 0.05 * full.max(0.0);
     if profile.edition >= Edition::Broad {
         // Half the width of the neck, compared with the average one.
@@ -502,6 +507,12 @@ pub(crate) fn reshape(
         let own = half(positions) / half(template).max(1e-6);
         neck_width *= (0.95 / own.max(0.5)).max(1.0);
     }
+    // The girth of the neck grows more than the head (Snyder et al. 1977), the
+    // nose gets longer and cheeks lose their fat.
+    let child = profile.childhood();
+    neck_width *= 1.0 - 0.14 * child.powf(0.75);
+    let full = full + 0.35 * child.min(1.2) - 0.22 * late;
+    let short_nose = 1.7 * child.min(1.6);
     let neck_z = landmarks[0][2] - 0.004;
     let uneven = Asymmetry::of(profile.seed(), variation.amount(Trait::Asymmetry));
 
@@ -524,10 +535,11 @@ pub(crate) fn reshape(
         let throat = bump(point, throat, millimeters([30.0, 15.0, 26.0]));
         moved = add(moved, scale([0.0, -6.5, 1.5], throat * under_chin));
         let tip = bump(point, nose, millimeters([16.0, 18.0, 24.0]));
-        let nose = [uneven.nose[0], uneven.nose[1] - 1.3 * sag, 0.0];
-        moved = add(moved, scale(nose, tip));
+        let up = uneven.nose[1] - 1.3 * sag + short_nose;
+        moved = add(moved, scale([uneven.nose[0], up, 0.0], tip));
         let lips = bump(point, mouth, millimeters([30.0, 16.0, 30.0]));
-        moved = add(moved, scale([uneven.mouth, 0.0, 0.0], lips));
+        let thinner = -0.22 * late * (point[1] - mouth[1]) / MM;
+        moved = add(moved, scale([uneven.mouth, thinner, -0.6 * late], lips));
         let chin = bump(point, chin, millimeters([24.0, 20.0, 34.0]));
         moved = add(moved, scale([uneven.chin, 0.0, 0.0], chin));
         *position = add(*position, millimeters(moved));
