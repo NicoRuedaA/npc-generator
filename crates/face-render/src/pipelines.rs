@@ -335,7 +335,7 @@ impl Pipelines {
                 &[
                     nearest, linear, compare, plain, shadow, plain, shadow, smooth, smooth, smooth,
                     smooth, linear, smooth, smooth, layered, linear, layered, smooth, layered,
-                    layered, smooth,
+                    layered, smooth, layered,
                 ],
             ),
             shadow: bindings(device, "face shadows", true, &[]),

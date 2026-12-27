@@ -10,7 +10,9 @@ use bevy_face::face_core::{Detail, FaceGenerator, Randomizer};
 use bevy_face::face_render::{Camera, Framing, Renderer, View, headless};
 use bevy_face::{Expression, Gaze, Lighting, Presentation, Profile};
 use bevy_face::{Feature, Kit, Team};
-use body_core::{BodyGenerator, Clothes, Look, Pose};
+use body_core::{BodyGenerator, Clothes, Garment, Look, Pose};
+
+use closet::Closet;
 
 use crate::files::{file_name, parse_codes, save_png};
 
@@ -35,6 +37,8 @@ pub struct Options {
     /// The usual ones of each person without this.
     pub clothes: Option<Clothes>,
     pub pose: Pose,
+    /// Names of garments that everybody has on, whom they are made for.
+    pub wear: Vec<String>,
 }
 
 /// What random players have to be like.
@@ -175,6 +179,13 @@ const MOST_WORKERS: usize = 4;
 /// Generate on a few cores, draw on this thread, save on two more.
 pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let profiles = profiles(options)?;
+    let closet = match options.wear.is_empty() {
+        true => Closet::default(),
+        false => Closet::open()?,
+    };
+    let garments: Vec<&Garment> = (options.wear.iter())
+        .map(|id| closet.find(id))
+        .collect::<Result<_, _>>()?;
     std::fs::create_dir_all(&options.output)?;
     let (device, queue) = headless()?;
     let generator = FaceGenerator::new();
@@ -230,8 +241,13 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                                 pose: options.pose,
                                 detail,
                             };
-                            let figure = bodies.generate_with(&generator, profile, look);
-                            (figure.face, Some((figure.body, figure.scale)))
+                            let own: Vec<&Garment> = (garments.iter().copied())
+                                .filter(|garment| garment.suits(profile))
+                                .collect();
+                            let figure = bodies.wearing(&generator, profile, look, &own);
+                            let sheets: Vec<_> =
+                                figure.worn.into_iter().map(|worn| worn.sheet).collect();
+                            (figure.face, Some((figure.body, figure.scale, sheets)))
                         }
                         None => {
                             let face = generator.generate_with(profile, expression, gaze, detail);
@@ -264,7 +280,10 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         let faces = faces;
         for (done, (index, (face, body))) in faces.iter().enumerate() {
             let model = match &body {
-                Some((body, scale)) => renderer.load_figure(&face, body, *scale),
+                Some((body, scale, sheets)) => {
+                    let sheets: Vec<_> = sheets.iter().map(|sheet| &**sheet).collect();
+                    renderer.load_wearing(&face, body, *scale, &sheets)
+                }
                 None => renderer.load(&face),
             };
             drop((face, body));

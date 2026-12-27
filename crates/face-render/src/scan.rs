@@ -3,6 +3,7 @@
 //! Derived from "Infinite, 3D Head Scan" by Lee Perry-Smith (CC BY 3.0); see
 //! `data/LICENSE-SCAN.txt` and `tools/build_skin_scan.py`.
 
+use face_core::Sheet;
 use wgpu::{TextureFormat, TextureUsages, TextureView, TextureViewDimension};
 
 const RELIEF: &[u8] = include_bytes!("../data/skin-relief.png");
@@ -48,6 +49,31 @@ pub struct SkinScan {
     pub wrinkles: TextureView,
     pub fabrics: TextureView,
     pub marks: TextureView,
+    /// For figures without garments of their own.
+    pub no_garments: TextureView,
+}
+
+/// The pictures on some garments: two layers for each.
+pub fn garments(device: &wgpu::Device, queue: &wgpu::Queue, sheets: &[&Sheet]) -> TextureView {
+    let side = sheets.iter().map(|sheet| sheet.side).max().unwrap_or(1);
+    let layers = sheets.iter().flat_map(|sheet| {
+        let sheet = sheet.sized(side);
+        [sheet.color, sheet.relief].map(|data| Pixels {
+            side: side as usize,
+            channels: 4,
+            data,
+        })
+    });
+    let mut layers: Vec<_> = layers.collect();
+    if layers.is_empty() {
+        layers.push(Pixels {
+            side: 1,
+            channels: 4,
+            data: vec![128; 4],
+        });
+    }
+    let format = TextureFormat::Rgba8Unorm;
+    Pixels::upload_layers(layers, device, queue, format, TextureViewDimension::D2Array)
 }
 
 /// The two layers of `micro` next to an age, the share of the second and the
@@ -222,6 +248,7 @@ impl Pixels {
 impl SkinScan {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         Self {
+            no_garments: garments(device, queue, &[]),
             relief: Pixels::decode(RELIEF).upload(device, queue, TextureFormat::R8Unorm),
             tone: Pixels::decode(TONE)
                 .opaque()

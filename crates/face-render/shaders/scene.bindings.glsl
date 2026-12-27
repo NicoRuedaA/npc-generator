@@ -24,6 +24,10 @@ layout(set = 0, binding = 19) uniform texture2DArray tFabrics;
 // Numbers, crests and tattoos.
 layout(set = 0, binding = 20) uniform texture2DArray tMarks;
 layout(set = 0, binding = 21) uniform texture2D tMoreIrises;
+// Garments that were made elsewhere: color and roughness, then slope and
+// metal of each.
+layout(set = 0, binding = 22) uniform texture2DArray tGarments;
+#define uGarments sampler2DArray(tGarments, sTiles)
 #define uMarks sampler2DArray(tMarks, sLinear)
 #define uMoreIrises sampler2D(tMoreIrises, sAround)
 #define uWrinkleMap sampler2D(tWrinkles, sLinear)

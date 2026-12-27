@@ -9,6 +9,7 @@ use face_core::{
 use crate::anatomy::Anatomy;
 use crate::cloth::{Cloth, Fabric, Pattern, Support, part};
 use crate::data::{Data, joint};
+use crate::garment::{Fitted, Garment, GarmentKind, Worn, cover, slim};
 use crate::math::{
     Transform, Vec3, add, cross, dot, length, lerp, normalize, scale, smoothstep, sub,
 };
@@ -79,6 +80,8 @@ pub enum Material {
     Dress,
     HighTop,
     AnkleBoot,
+    /// Garments that were made elsewhere, with pictures of their own.
+    Made,
 }
 
 impl Material {
@@ -153,11 +156,15 @@ pub struct Wardrobe {
     /// Skin that shows with short and long sleeves, and between shorts and socks.
     forearms: Piece,
     hands: Piece,
+    /// Arms and trunk, for tops that leave the shoulders bare.
+    trunk: Piece,
     gloves: Piece,
     /// Arms from inside of a short sleeve to the wrist.
     arms: Piece,
     knees: Piece,
     shins: Piece,
+    /// Feet and shins without shoes, up to the knees.
+    soles: Piece,
 }
 
 /// Marks ribbed collars, cuffs and tops of socks. Must match `mesh.frag`.
@@ -336,10 +343,12 @@ impl Wardrobe {
             ankles: feet(0.18),
             forearms: cut(&|along, _| along - 0.03),
             hands: cut(&|along, _| along - 0.44),
+            trunk: cut(&|along, height| if along > 0.0 { 1.0 } else { height - 0.90 }),
             gloves: cut(&|along, _| along - 0.462),
             arms: cut(&|along, _| (along - 0.12).min(0.488 - along)),
             knees: leg(0.40, 0.66),
             shins: leg(0.12, 0.62),
+            soles: leg(-1.0, 0.16),
         }
     }
 }
@@ -356,6 +365,10 @@ pub struct Wearer<'a> {
     pub pose: &'a [Transform],
     /// The posed surface of head and body.
     pub points: &'a [Vec3],
+    /// Joints in the pose.
+    pub joints: &'a [Vec3],
+    /// What was made elsewhere, one for each place, from the inside out.
+    pub garments: &'a [&'a Garment],
     pub normals: &'a [[f32; 3]],
     /// Normals of the anatomy, standing.
     pub rest_normals: &'a [Vec3],
@@ -679,6 +692,8 @@ pub(crate) struct Layer {
     pub pieces: Vec<f64>,
     pub color: [f64; 3],
     pub material: Material,
+    /// Whether its hems are done.
+    pub rolled: bool,
 }
 
 impl Wearer<'_> {
@@ -1013,6 +1028,7 @@ impl Wearer<'_> {
             pieces: Vec::new(),
             color,
             material,
+            rolled: false,
         }
     }
 
@@ -1306,6 +1322,7 @@ impl Wearer<'_> {
             pieces: piece.spread(&seams, |a, b| (a + b) / 2.0),
             color,
             material,
+            rolled: false,
         }
     }
 
@@ -1683,6 +1700,7 @@ impl Wearer<'_> {
             pieces: Vec::new(),
             color,
             material,
+            rolled: false,
         }
     }
 
@@ -1762,12 +1780,18 @@ impl Wearer<'_> {
     }
 
     /// Everything the player has on and the skin that shows.
-    pub fn dress(&self, wardrobe: &Wardrobe, profile: &Profile, clothes: Clothes) -> Mesh {
+    pub fn dress(
+        &self,
+        wardrobe: &Wardrobe,
+        profile: &Profile,
+        clothes: Clothes,
+    ) -> (Mesh, Vec<Worn>) {
         let mut random = Randomizer::new(hash_seed(&format!("{}:clothes", profile.seed())));
         let strip = Strip::of(profile);
         let mut layers = Vec::new();
         let masks = self.skin_masks();
         let folds = Folds::of(profile);
+        let mut made = Vec::new();
         match clothes {
             Clothes::Kit => {
                 let boots = pick(
@@ -1845,7 +1869,7 @@ impl Wearer<'_> {
                 layers.push(jersey);
             }
             Clothes::Street if let Some(casual) = Casual::of(profile) => {
-                self.casual(wardrobe, &casual, (&masks, &folds), &mut layers);
+                made = self.casual(wardrobe, &casual, (&masks, &folds), &mut layers);
             }
             Clothes::Street => {
                 let warm = random.chance(0.5);
@@ -1909,7 +1933,12 @@ impl Wearer<'_> {
                 layers.push(shirt);
             }
         }
-        self.join(layers)
+        let mut mesh = self.join(layers);
+        let worn = made.iter().enumerate();
+        let worn = worn
+            .map(|(k, garment)| garment.put_on(&mut mesh, k))
+            .collect();
+        (mesh, worn)
     }
 
     /// Long trousers over shoes; returns what a shirt goes over.
@@ -1941,7 +1970,9 @@ impl Wearer<'_> {
         casual: &Casual,
         (masks, folds): (&[[f64; 3]], &Folds),
         layers: &mut Vec<Layer>,
-    ) {
+    ) -> Vec<Fitted<'_>> {
+        let made = |kind| self.garments.iter().find(|garment| garment.kind == kind);
+        let mut fitted: Vec<Fitted> = Vec::new();
         let (last, material) = match casual.shoes {
             CasualShoes::Court => (Last::COURT, Material::Sneaker),
             CasualShoes::Runner => (Last::RUNNER, Material::Runner),
@@ -1949,8 +1980,15 @@ impl Wearer<'_> {
             CasualShoes::HighTop => (Last::HIGH, Material::HighTop),
         };
         let shoes = self.shoes(wardrobe, last, linear(casual.shoe_color), material);
-        let sock = linear(Rgb(0xdedcd6));
-        layers.push(self.tight(&wardrobe.short_socks, 0.003, sock, Material::Sock));
+        // Under a dress of its own nothing else than shorts.
+        let gown = made(GarmentKind::Dress);
+        let own_shoes = made(GarmentKind::Shoes);
+        if own_shoes.is_some_and(|garment| garment.fit.heel > 0.02) {
+            layers.push(self.bare(&wardrobe.soles, masks));
+        } else {
+            let sock = linear(Rgb(0xdedcd6));
+            layers.push(self.tight(&wardrobe.short_socks, 0.003, sock, Material::Sock));
+        }
 
         let (color, below) = (linear(casual.color), linear(casual.bottom_color));
         let (bottom, material) = match casual.bottom {
@@ -1961,16 +1999,29 @@ impl Wearer<'_> {
             CasualBottom::Joggers => (Some(&wardrobe.joggers), Material::Joggers),
             CasualBottom::Skirt => (None, Material::Skirt),
         };
+        let bottom = bottom.filter(|_| gown.is_none());
         if bottom.is_none_or(|bottom| bottom.hem > 0.3) {
             layers.push(self.bare(&wardrobe.shins, masks));
         }
         let dress = casual.top == CasualTop::Dress;
         let support = match bottom {
+            _ if let Some(garment) = made(GarmentKind::Bottom) => {
+                let mut trousers = self.fit(garment);
+                trousers.tighten(&self.support(|[along, _]| along < 0.0));
+                let support = self.over(garment.fit.hem, &trousers.layer());
+                fitted.push(trousers);
+                support
+            }
             Some(bottom) => self.trousers(bottom, &shoes, (below, material), layers),
             None => {
                 // Never without shorts under it.
                 let dark = linear(Rgb(0x17181b));
                 layers.push(self.tight(&wardrobe.shorts.piece, 0.003, dark, Material::Tights));
+                if let Some(garment) = gown {
+                    layers.push(self.bare(&wardrobe.trunk, masks));
+                    fitted.push(self.fit(garment));
+                    return self.over_all(fitted, shoes, layers);
+                }
                 let (cut, color, material) = if dress {
                     (Skirt::DRESS, color, Material::Dress)
                 } else {
@@ -1992,8 +2043,11 @@ impl Wearer<'_> {
                 support
             }
         };
-        layers.push(shoes);
-
+        if let Some(garment) = made(GarmentKind::Top) {
+            layers.push(self.bare(&wardrobe.trunk, masks));
+            fitted.push(self.fit(garment));
+            return self.over_all(fitted, shoes, layers);
+        }
         let (top, material) = match casual.top {
             CasualTop::TShirt => (&wardrobe.shirt, Material::TShirt),
             CasualTop::Sweatshirt => (&wardrobe.sweater, Material::Sweatshirt),
@@ -2030,6 +2084,71 @@ impl Wearer<'_> {
             layers.push(apron);
         }
         layers.push(shirt);
+        self.over_all(fitted, shoes, layers)
+    }
+
+    /// Jackets, belts and bags; and what they hide goes.
+    fn over_all<'a>(
+        &'a self,
+        mut fitted: Vec<Fitted<'a>>,
+        shoes: Layer,
+        layers: &mut Vec<Layer>,
+    ) -> Vec<Fitted<'a>> {
+        let mut shoes = Some(shoes);
+        for garment in self.garments {
+            match garment.kind {
+                GarmentKind::Shoes => {
+                    shoes = None;
+                    fitted.push(self.shoe(garment));
+                }
+                GarmentKind::Waist | GarmentKind::Back => {
+                    let cloth: Vec<Layer> = fitted.iter().map(Fitted::layer).collect();
+                    let own = layers
+                        .iter()
+                        .filter(|layer| layer.material != Material::Skin);
+                    let under: Vec<&Layer> = own.chain(&cloth).collect();
+                    fitted.push(self.hang_on(garment, &under));
+                }
+                GarmentKind::Jacket => fitted.push(self.fit(garment)),
+                GarmentKind::Hand => fitted.push(self.carry(garment)),
+                _ => {}
+            }
+        }
+        layers.extend(shoes);
+        let skin = self.support(|_| true);
+        for garment in &fitted {
+            let shell = garment.shell();
+            for layer in layers.iter_mut().filter(|layer| !layer.material.is_shoe()) {
+                layer.finish();
+                let bare = layer.material == Material::Skin;
+                if !garment.hides(bare) {
+                    continue;
+                }
+                // Shirts over trousers, and both over the skin.
+                let trousers = layer.places.iter().any(|place| place[1] < 0.7);
+                if garment.garment.kind == GarmentKind::Jacket && !bare {
+                    slim(layer, &skin, garment.sleeve(), trousers);
+                }
+                let feet = garment.garment.kind == GarmentKind::Shoes;
+                if feet && trousers && !bare && layer.material != Material::Sock {
+                    continue;
+                }
+                let under = match (bare, trousers) {
+                    _ if feet => [0.003, -1.0],
+                    (true, _) => [0.0, 0.0],
+                    (_, true) => [0.007, 0.0015],
+                    _ => [0.0035, 0.0035],
+                };
+                cover(
+                    &mut layer.points,
+                    &mut layer.triangles,
+                    &shell,
+                    &skin,
+                    under,
+                );
+            }
+        }
+        fitted
     }
 
     /// Hems go around the laces and the tongue, which are too fine for the
@@ -2144,8 +2263,15 @@ impl Wearer<'_> {
         let mut support =
             self.support(|[along, height]| along > 0.0 || height > WAISTBAND || height < hem);
         let around = smooth_normals(&cloth.points, &cloth.triangles);
+        let skin = support.clone();
         for (&point, normal) in cloth.points.iter().zip(around) {
-            support.add(point, normal.map(f64::from), part::TRUNK);
+            let normal = normal.map(f64::from);
+            // Linings look the other way.
+            let made = cloth.material == Material::Made;
+            if made && (skin.below(point, !0)).is_some_and(|(_, out)| dot(out, normal) < 0.2) {
+                continue;
+            }
+            support.add(point, normal, part::TRUNK);
         }
         support
     }
@@ -2153,11 +2279,7 @@ impl Wearer<'_> {
     fn join(&self, layers: Vec<Layer>) -> Mesh {
         let mut mesh = Mesh::default();
         for mut layer in layers {
-            let shoe = layer.material.is_shoe();
-            let band = layer.pieces.first().is_some_and(|&piece| piece <= BAND);
-            if layer.material != Material::Skin && !shoe && !band {
-                layer.roll_hems();
-            }
+            layer.finish();
             let first = mesh.positions.len() as u32;
             let normals = smooth_normals(&layer.points, &layer.triangles);
             let trim = match layer.material {
@@ -2207,7 +2329,18 @@ impl Layer {
             pieces: Vec::new(),
             color: [0.0; 3],
             material,
+            rolled: false,
         }
+    }
+
+    /// Do the hems of cloth, once.
+    fn finish(&mut self) {
+        let band = self.pieces.first().is_some_and(|&piece| piece <= BAND);
+        let cloth = self.material != Material::Skin && !self.material.is_shoe() && !band;
+        if cloth && !self.rolled {
+            self.roll_hems();
+        }
+        self.rolled = true;
     }
 
     /// The closed lines on a cloth where the values are 0, in even steps and

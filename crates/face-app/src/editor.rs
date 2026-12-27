@@ -5,11 +5,14 @@ use std::path::PathBuf;
 use bevy::prelude::*;
 use bevy::tasks::{IoTaskPool, Task, block_on, poll_once};
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, EguiTextureHandle, egui};
+use bevy_face::body_core::{Garment, GarmentKind};
 use bevy_face::face_core::{MAX_AGE, MIN_AGE, Randomizer};
 use bevy_face::{
-    Camera as Viewpoint, Clothes, Expression, Extra, FacePlugin, Feature, Gaze, Kit, Lighting,
-    Measure, Portrait, Portraits, Pose, Presentation, Profile, Rgb, Stance, Team, Trait,
+    Camera as Viewpoint, Clothes, Expression, Extra, FacePlugin, Feature, Garments, Gaze, Kit,
+    Lighting, Measure, Portrait, Portraits, Pose, Presentation, Profile, Rgb, Stance, Team, Trait,
 };
+
+use closet::Closet;
 
 use crate::batch::random_profile;
 use crate::files::{file_name, parse_codes, save_png};
@@ -36,9 +39,13 @@ pub fn run() {
         .add_plugins((EguiPlugin::default(), FacePlugin))
         .insert_resource(ClearColor(Color::srgb(0.1, 0.1, 0.11)))
         .init_resource::<Editor>()
-        .add_systems(Startup, |mut commands: Commands| {
-            commands.spawn(Camera2d);
-        })
+        .add_systems(
+            Startup,
+            |mut commands: Commands, mut portraits: ResMut<Portraits>, editor: Res<Editor>| {
+                commands.spawn(Camera2d);
+                portraits.stock(editor.closet.garments().iter().cloned());
+            },
+        )
         .add_systems(Update, (keep_preview, save_pictures))
         .add_systems(EguiPrimaryContextPass, show)
         .run();
@@ -60,6 +67,8 @@ enum Saving {
 #[derive(Resource)]
 struct Editor {
     page: Page,
+    /// Garments made elsewhere, in the order that the portraits know them.
+    closet: Closet,
     random: Randomizer,
     portrait: Portrait,
     preview: Option<Handle<Image>>,
@@ -88,8 +97,14 @@ impl Default for Editor {
             .map_or(1, |time| time.as_millis() as u32);
         let mut random = Randomizer::new(seed);
         let profile = random_profile(&mut random);
+        // One broken sheet is no reason not to open.
+        let (closet, message) = match Closet::open() {
+            Ok(closet) => (closet, String::new()),
+            Err(error) => (Closet::default(), format!("No garments: {error}")),
+        };
         Self {
             page: Page::Editor,
+            closet,
             random,
             portrait: Portrait::new(profile).sized(PREVIEW, PREVIEW),
             preview: None,
@@ -103,7 +118,7 @@ impl Default for Editor {
             save_size: 1024,
             folder: "portraits".into(),
             saving: Vec::new(),
-            message: String::new(),
+            message,
         }
     }
 }
@@ -356,13 +371,19 @@ fn choice(
 }
 
 /// Portrait or whole player, and what only shows on the latter.
-fn body_controls(ui: &mut egui::Ui, portrait: &mut Portrait, profile: &mut Profile) {
+fn body_controls(
+    ui: &mut egui::Ui,
+    portrait: &mut Portrait,
+    profile: &mut Profile,
+    closet: &Closet,
+) {
     let before = portrait.stance;
     ui.horizontal(|ui| {
         ui.selectable_value(&mut portrait.stance, None, "Portrait");
         let usual = Stance {
             clothes: Clothes::usual(profile),
             pose: Pose::default(),
+            garments: Garments::default(),
         };
         let whole = portrait.stance.unwrap_or(usual);
         ui.selectable_value(&mut portrait.stance, Some(whole), "Whole body");
@@ -371,7 +392,12 @@ fn body_controls(ui: &mut egui::Ui, portrait: &mut Portrait, profile: &mut Profi
         // A zoom for one is too near or too far for the other.
         portrait.camera.distance = Viewpoint::default().distance;
     }
-    let Some(Stance { clothes, pose }) = &mut portrait.stance else {
+    let Some(Stance {
+        clothes,
+        pose,
+        garments,
+    }) = &mut portrait.stance
+    else {
         return;
     };
     egui::Grid::new("body").num_columns(2).show(ui, |ui| {
@@ -382,6 +408,9 @@ fn body_controls(ui: &mut egui::Ui, portrait: &mut Portrait, profile: &mut Profi
         let names = Pose::ALL.map(|value| title(value.key()));
         if let Some(index) = choice(ui, "Pose", &names, *pose as usize, true) {
             *pose = Pose::ALL[index];
+        }
+        if *clothes == Clothes::Street {
+            garment_controls(ui, garments, profile, closet);
         }
         let physique = profile.physique();
         for measure in Measure::ALL {
@@ -405,6 +434,36 @@ fn body_controls(ui: &mut egui::Ui, portrait: &mut Portrait, profile: &mut Profi
         .clicked()
     {
         *profile = profile.with_usual_physique();
+    }
+}
+
+/// One choice for every place where a garment made elsewhere can go.
+fn garment_controls(ui: &mut egui::Ui, worn: &mut Garments, profile: &Profile, closet: &Closet) {
+    for kind in GarmentKind::ALL {
+        let all = closet.garments().iter().enumerate();
+        let fitting: Vec<(usize, &Garment)> = all
+            .filter(|(_, garment)| garment.kind == kind && garment.suits(profile))
+            .collect();
+        if fitting.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = std::iter::once("None".to_owned())
+            .chain(fitting.iter().map(|(_, garment)| garment.name.clone()))
+            .collect();
+        let current = fitting.iter().position(|(index, _)| worn.has(*index));
+        let label = title(kind.key());
+        let selected = current.map_or(0, |place| place + 1);
+        if let Some(wanted) = choice(ui, &label, &names, selected, true) {
+            for (index, garment) in closet.garments().iter().enumerate() {
+                let place = wanted > 0 && garment.kind.excludes(kind);
+                if garment.kind == kind || place {
+                    *worn = worn.without(index);
+                }
+            }
+            if let Some((index, _)) = wanted.checked_sub(1).map(|place| fitting[place]) {
+                *worn = worn.with(index);
+            }
+        }
     }
 }
 
@@ -527,7 +586,10 @@ fn controls(
     ui.separator();
 
     let mut profile = editor.portrait.profile;
-    body_controls(ui, &mut editor.portrait, &mut profile);
+    let Editor {
+        portrait, closet, ..
+    } = editor;
+    body_controls(ui, portrait, &mut profile, closet);
     ui.separator();
     egui::Grid::new("traits").num_columns(2).show(ui, |ui| {
         let names = PRESENTATIONS.map(|(_, name)| name.to_owned());

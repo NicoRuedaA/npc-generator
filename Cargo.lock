@@ -1798,6 +1798,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "closet"
+version = "0.1.0"
+dependencies = [
+ "body-core",
+ "face-core",
+ "serde_json",
+ "toml",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2273,6 +2284,7 @@ dependencies = [
  "bevy_egui",
  "bevy_face",
  "body-core",
+ "closet",
  "png",
 ]
 

@@ -30,8 +30,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
-use body_core::BodyGenerator;
-use face_core::{Detail, Face, FaceGenerator, Mesh};
+use body_core::{BodyGenerator, Garment};
+use face_core::{Detail, Face, FaceGenerator, Mesh, Sheet};
 use face_render::{FaceModel, Framing, Readback, Renderer, View};
 
 pub use body_core::{self, Clothes, Pose};
@@ -60,6 +60,30 @@ impl Plugin for FacePlugin {
 pub struct Stance {
     pub clothes: Clothes,
     pub pose: Pose,
+    /// Made elsewhere, over the street clothes.
+    pub garments: Garments,
+}
+
+/// Which of the garments given to [`Portraits::stock`] somebody wears, by their
+/// place in that list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Garments(u64);
+
+impl Garments {
+    /// Only the first 64 garments can be worn.
+    #[must_use]
+    pub fn with(self, index: usize) -> Self {
+        Self(self.0 | 1u64.checked_shl(index as u32).unwrap_or(0))
+    }
+
+    #[must_use]
+    pub fn without(self, index: usize) -> Self {
+        Self(self.0 & !1u64.checked_shl(index as u32).unwrap_or(0))
+    }
+
+    pub fn has(self, index: usize) -> bool {
+        self != self.without(index)
+    }
 }
 
 /// How to take a portrait.
@@ -124,7 +148,11 @@ impl Portrait {
     /// Show the whole player. Pictures twice as high as wide fit most poses.
     #[must_use]
     pub fn standing(self, clothes: Clothes, pose: Pose) -> Self {
-        let stance = Some(Stance { clothes, pose });
+        let stance = Some(Stance {
+            clothes,
+            pose,
+            garments: Garments::default(),
+        });
         Self { stance, ..self }
     }
 
@@ -152,15 +180,26 @@ struct Shape {
     detail: Detail,
 }
 
-/// A face, and the body of a whole player with its scale.
+/// A face, and the body of a whole player with its scale and the pictures of
+/// what they wear.
 struct Player {
     face: Face,
-    body: Option<(Mesh, f64)>,
+    body: Option<(Mesh, f64, Vec<Arc<Sheet>>)>,
 }
 
 impl Shape {
-    fn generate(&self, faces: &FaceGenerator, bodies: &OnceLock<BodyGenerator>) -> Player {
-        let Some(Stance { clothes, pose }) = self.stance else {
+    fn generate(
+        &self,
+        faces: &FaceGenerator,
+        bodies: &OnceLock<BodyGenerator>,
+        stock: &[Garment],
+    ) -> Player {
+        let Some(Stance {
+            clothes,
+            pose,
+            garments,
+        }) = self.stance
+        else {
             let face = faces.generate_with(&self.profile, self.expression, self.gaze, self.detail);
             return Player { face, body: None };
         };
@@ -172,10 +211,15 @@ impl Shape {
             detail: self.detail,
         };
         let bodies = bodies.get_or_init(|| BodyGenerator::new(faces));
-        let figure = bodies.generate_with(faces, &self.profile, look);
+        let own: Vec<&Garment> = (stock.iter().enumerate())
+            .filter(|(index, garment)| garments.has(*index) && garment.suits(&self.profile))
+            .map(|(_, garment)| garment)
+            .collect();
+        let figure = bodies.wearing(faces, &self.profile, look, &own);
+        let sheets = figure.worn.into_iter().map(|worn| worn.sheet).collect();
         Player {
             face: figure.face,
-            body: Some((figure.body, figure.scale)),
+            body: Some((figure.body, figure.scale, sheets)),
         }
     }
 }
@@ -204,6 +248,7 @@ pub struct Portraits {
     generator: Arc<FaceGenerator>,
     /// Made for the first whole player.
     bodies: Arc<OnceLock<BodyGenerator>>,
+    stock: Arc<[Garment]>,
     renderer: Option<Renderer>,
     jobs: Vec<Job>,
 }
@@ -213,6 +258,7 @@ impl Default for Portraits {
         Self {
             generator: Arc::new(FaceGenerator::new()),
             bodies: Arc::default(),
+            stock: Arc::default(),
             renderer: None,
             jobs: Vec::new(),
         }
@@ -220,6 +266,12 @@ impl Default for Portraits {
 }
 
 impl Portraits {
+    /// The garments that people can wear, for [`Stance::garments`]. Give them
+    /// before asking for portraits: those already taken stay as they are.
+    pub fn stock(&mut self, garments: impl IntoIterator<Item = Garment>) {
+        self.stock = garments.into_iter().collect();
+    }
+
     /// Take one portrait. The image is transparent until it is ready.
     pub fn request(&mut self, images: &mut Assets<Image>, portrait: Portrait) -> Handle<Image> {
         self.add(images, portrait, false)
@@ -309,7 +361,10 @@ impl Job {
         {
             let (shape, _) = self.generation.take().expect("a face was being generated");
             let model = match &player.body {
-                Some((body, scale)) => renderer.load_figure(&player.face, body, *scale),
+                Some((body, scale, sheets)) => {
+                    let sheets: Vec<_> = sheets.iter().map(|sheet| &**sheet).collect();
+                    renderer.load_wearing(&player.face, body, *scale, &sheets)
+                }
                 None => renderer.load(&player.face),
             };
             self.model = Some((shape, model));
@@ -385,6 +440,7 @@ fn advance(
     let Portraits {
         generator,
         bodies,
+        stock,
         renderer,
         jobs,
     } = &mut *portraits;
@@ -416,8 +472,9 @@ fn advance(
         let loaded = job.model.as_ref().is_some_and(|(model, _)| *model == shape);
         if !loaded && job.generation.is_none() && generating < PARALLEL {
             let (generator, bodies) = (generator.clone(), bodies.clone());
+            let stock = stock.clone();
             let task = AsyncComputeTaskPool::get()
-                .spawn(async move { shape.generate(&generator, &bodies) });
+                .spawn(async move { shape.generate(&generator, &bodies, &stock) });
             job.generation = Some((shape, task));
             generating += 1;
         }

@@ -27,7 +27,7 @@ pub mod part {
 }
 
 /// The surface that cloth lies on.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Support {
     points: Vec<Vec3>,
     normals: Vec<Vec3>,
@@ -98,6 +98,22 @@ impl Support {
             .filter(|&(_, own)| own & parts != 0)
             .map(|(&point, _)| point)
             .collect()
+    }
+
+    /// The point next to a place, and the way out of the body there.
+    pub fn below(&self, place: Vec3, parts: u8) -> Option<(Vec3, Vec3)> {
+        let n = self.nearest(place, parts, REACH, None)? as usize;
+        Some((self.points[n], self.normals[n]))
+    }
+
+    /// How much (m) a place lacks to be so far outside of the body.
+    pub fn lacks(&self, place: Vec3, parts: u8, thickness: f64) -> f64 {
+        let Some(n) = self.nearest(place, parts, REACH, None) else {
+            return 0.0;
+        };
+        let way = sub(place, self.points[n as usize]);
+        let deep = thickness - dot(way, self.normals[n as usize]);
+        if deep < REACH { deep.max(0.0) } else { 0.0 }
     }
 
     /// A place, or the next one that is so far (m) outside of the body.

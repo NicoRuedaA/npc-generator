@@ -1807,6 +1807,35 @@ void main() {
     float relief = 0.0; // height of the surface (m)
     float threadsOfSkin = 0.0;
     float sewn = 0.0;
+#ifdef STYLED
+    if (material == 23) {
+      // A garment with pictures of its own, which vUv are the places on.
+      float sheet = 2.0 * floor(vSurface.y + 0.5);
+      vec4 dyed = texture(uGarments, vec3(vUv, sheet));
+      vec4 worked = texture(uGarments, vec3(vUv, sheet + 1.0));
+      albedo = mix(dyed.rgb / 12.92, pow((dyed.rgb + 0.055) / 1.055, vec3(2.4)), step(0.04045, dyed.rgb));
+      metal = worked.b;
+      metalColor = albedo;
+      roughness = clamp(dyed.a, 0.08, 1.0);
+      f0 = 0.04;
+      specularWeight = mix(0.75, 1.0, metal);
+      wrap = 0.12;
+      clothSheen = vec2(0.3 * smoothstep(0.6, 0.9, roughness), 0.45);
+      // Its slope, along the ways in which the places grow.
+      vec3 px = dFdx(vViewPosition), py = dFdy(vViewPosition);
+      vec2 ux = dFdx(vUv), uy = dFdy(vUv);
+      vec3 rx = cross(py, normal), ry = cross(normal, px);
+      float turned = dot(px, rx) < 0.0 ? -1.0 : 1.0;
+      vec3 right = (rx * ux.x + ry * uy.x) * turned;
+      vec3 down = (rx * ux.y + ry * uy.y) * turned;
+      float longest = max(dot(right, right), dot(down, down));
+      if (longest > 1e-20) {
+        vec2 slope = (worked.xy * 255.0 - 128.0) / 127.0;
+        vec3 bent = (right * slope.x - down * slope.y) * inversesqrt(longest);
+        normal = safeNormalize(normal * sqrt(max(1.0 - dot(slope, slope), 0.04)) + bent, normal);
+      }
+    } else
+#endif
     if (bareBody) {
       // The tones that the neck has as well.
       albedo *= vec3(0.93, 0.965, 0.975) * mix(0.84, 1.0, uSkinLightness);

@@ -41,6 +41,8 @@ Batch options:
   --lens <factor>    0.5 is a close wide lens, 2 a telephoto lens (1)
   --body <yes|no>    the whole player instead of a portrait (no)
   --clothes <which>  kit or street, with --body yes (kit; street for a town)
+  --wear <names>     garments of the closet, as leather-handbag,tailored-blazer, with
+                     --body yes --clothes street, on those they are made for
   --pose <pose>      standing, ready, waving, celebrating, talking, walking,
                      running, sprinting, jumping or guarding, with --body yes (standing)
   --output <folder>  where to save them (portraits)";
@@ -90,6 +92,7 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
         body: false,
         clothes: None,
         pose: Pose::default(),
+        wear: Vec::new(),
     };
     for pair in arguments.chunks(2) {
         let [name, value] = pair else {
@@ -164,6 +167,7 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
                 let found = Clothes::ALL.into_iter().find(|c| c.key() == value);
                 options.clothes = Some(found.ok_or(format!("unknown clothes {value}"))?);
             }
+            "--wear" => options.wear = value.split(',').map(str::to_owned).collect(),
             "--pose" => {
                 let found = Pose::ALL.into_iter().find(|pose| pose.key() == value);
                 options.pose = found.ok_or(format!("unknown pose {value}"))?;

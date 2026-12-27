@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use face_core::{Face, HeadTopology, Mesh};
+use face_core::{Face, HeadTopology, Mesh, Sheet};
 use glam::{DMat4, DVec3};
 use wgpu::{BindingResource, Color, LoadOp, StoreOp, TextureFormat, TextureUsages, TextureView};
 
@@ -18,7 +18,7 @@ use crate::occlusion::{color_pass, depth_attachment, shadow_pass};
 use crate::pipelines::{DEPTH_FORMAT, DISTANCE_FORMAT, Pipelines, SAMPLES, SCENE_FORMAT};
 use crate::places::Place;
 use crate::readback::Readback;
-use crate::scan::SkinScan;
+use crate::scan::{self, SkinScan};
 use crate::shaders::{Program, Programs};
 use crate::uniforms::{Arena, Uniforms};
 
@@ -189,6 +189,8 @@ pub struct Renderer {
 pub struct FaceModel {
     pub(crate) face: FaceData,
     pub(crate) occlusion: TextureView,
+    /// Pictures on its garments, if it has any.
+    pub(crate) garments: Option<TextureView>,
 }
 
 /// Focus distance, blur strength and lash visibility for one view.
@@ -318,6 +320,22 @@ impl Renderer {
         self.load_with(face, Some((body, scale)))
     }
 
+    /// The same with garments that were made elsewhere: their pictures, in the
+    /// order of the figure's list.
+    pub fn load_wearing(
+        &self,
+        face: &Face,
+        body: &Mesh,
+        scale: f64,
+        sheets: &[&Sheet],
+    ) -> FaceModel {
+        let mut model = self.load_figure(face, body, scale);
+        if !sheets.is_empty() {
+            model.garments = Some(scan::garments(&self.device, &self.queue, sheets));
+        }
+        model
+    }
+
     fn load_with(&self, face: &Face, body: Option<(&Mesh, f64)>) -> FaceModel {
         let loader = Loader {
             device: &self.device,
@@ -327,7 +345,11 @@ impl Renderer {
         };
         let face = loader.load(face, body);
         let occlusion = self.bake_occlusion(&face);
-        FaceModel { face, occlusion }
+        FaceModel {
+            face,
+            occlusion,
+            garments: None,
+        }
     }
 
     /// Bind group with uniforms at binding 0 and `others` after them.
@@ -390,7 +412,12 @@ impl Renderer {
     }
 
     fn draw_into(&self, model: &FaceModel, view: View, targets: &Targets) -> wgpu::Texture {
-        let FaceModel { face, occlusion } = model;
+        let FaceModel {
+            face,
+            occlusion,
+            garments,
+        } = model;
+        let garments = garments.as_ref().unwrap_or(&self.skin_scan.no_garments);
         let standing = face.standing.as_ref();
         let (programs, pipelines) = match (face.varied, face.styled) {
             (true, true) => (&self.programs.styled, &self.pipelines.styled),
@@ -680,6 +707,7 @@ impl Renderer {
             view_of(&self.skin_scan.fabrics),
             view_of(&self.skin_scan.marks),
             view_of(&self.skin_scan.more_irises),
+            view_of(garments),
         ];
         let [mesh_bindings, hair_bindings, paper_bindings] =
             [&programs.mesh, &programs.hair, &programs.background]

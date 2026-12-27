@@ -11,6 +11,7 @@ use crate::model::{MeshVertex, head_vertices, index_buffer, solid_vertices};
 use crate::pipelines::{DEPTH_FORMAT, SCENE_FORMAT};
 use crate::places::Place;
 use crate::portrait::{FaceModel, Renderer, Surroundings, texture};
+use crate::retrace::{Bits, Garment};
 use crate::uniforms::{Arena, Uniforms};
 
 /// What a part is made of; the numbers are those of the shader.
@@ -73,7 +74,9 @@ impl Renderer {
         let FaceModel {
             face: data,
             occlusion,
+            garments,
         } = model;
+        let garments = garments.as_ref().unwrap_or(&self.skin_scan.no_garments);
         let device = &self.device;
         let program = &self.programs.bake;
         let lighting = Lighting::default();
@@ -135,13 +138,47 @@ impl Renderer {
                     Component::Body => (Some(of(Some(body))), blocks.bust),
                 };
                 let all: &[MeshVertex] = own.as_deref().unwrap_or(&head);
-                let vertices: Vec<MeshVertex> =
+                let mut vertices: Vec<MeshVertex> =
                     part.vertices.iter().map(|&v| all[v as usize]).collect();
-                let more: Vec<[f32; 8]> = (part.vertices.iter())
+                let mut more: Vec<[f32; 8]> = (part.vertices.iter())
                     .zip(part.places)
                     .zip(part.tangents)
                     .map(|((&v, &[x, y]), &[a, b, c, d])| [x, y, v as f32, 0.0, a, b, c, d])
                     .collect();
+                // Garments with pictures of their own, in small bits.
+                let first_vertex = part.vertices[part.indices[0] as usize];
+                let garment = (part.component == Component::Body)
+                    .then(|| Garment::number(all, first_vertex))
+                    .flatten();
+                let mut indices = std::borrow::Cow::Borrowed(part.indices);
+                if let Some(number) = garment {
+                    let garment = Garment::new(all, body, number);
+                    let triangles = part.indices.as_chunks::<3>().0;
+                    let trace = &|triangles: &[[u32; 3]]| {
+                        let mut bits = Bits::default();
+                        for triangle in triangles {
+                            let corners = triangle.map(|v| {
+                                let v = v as usize;
+                                (part.vertices[v], part.places[v], part.tangents[v])
+                            });
+                            garment.trace(corners, &mut bits);
+                        }
+                        bits
+                    };
+                    let mut bits = Bits::default();
+                    std::thread::scope(|scope| {
+                        let work: Vec<_> = (triangles.chunks(triangles.len().div_ceil(4)))
+                            .map(|own| scope.spawn(move || trace(own)))
+                            .collect();
+                        for own in work {
+                            let own = own.join().expect("bits of a garment");
+                            bits.vertices.extend(own.vertices);
+                            bits.more.extend(own.more);
+                        }
+                    });
+                    indices = (0..bits.vertices.len() as u32).collect();
+                    (vertices, more) = (bits.vertices, bits.more);
+                }
                 let buffer = |contents| {
                     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("face atlas"),
@@ -155,8 +192,8 @@ impl Renderer {
                 (
                     buffer(bytemuck::cast_slice(&vertices)),
                     buffer(bytemuck::cast_slice(&more)),
-                    index_buffer(device, part.indices),
-                    part.indices.len() as u32,
+                    index_buffer(device, &indices),
+                    indices.len() as u32,
                     arena.push(&look),
                 )
             })
@@ -195,6 +232,7 @@ impl Renderer {
             view_of(&self.skin_scan.fabrics),
             view_of(&self.skin_scan.marks),
             view_of(&self.skin_scan.more_irises),
+            view_of(garments),
         ];
         let bindings = self.bind(&self.pipelines.layouts.scene, program, &uniforms, &inputs);
         let images =

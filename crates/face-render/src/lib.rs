@@ -27,6 +27,7 @@ mod pipelines;
 mod places;
 mod portrait;
 mod readback;
+mod retrace;
 mod scan;
 mod shaders;
 mod uniforms;
@@ -77,7 +78,14 @@ pub fn headless() -> Result<(wgpu::Device, wgpu::Queue), HeadlessError> {
             .await
             .map_err(HeadlessError::Adapter)?;
         adapter
-            .request_device(&Default::default())
+            .request_device(&wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits {
+                    // One more than what every card has.
+                    max_sampled_textures_per_shader_stage: 17,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
             .await
             .map_err(HeadlessError::Device)
     })

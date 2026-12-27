@@ -5,7 +5,8 @@ use face_core::{Measure, Presentation, Profile, Randomizer, hash_seed};
 use crate::Pose;
 use crate::data::{Data, GROUND, STATURE, Shape, joint};
 use crate::math::{
-    Transform, Vec3, add, dot, length, lerp, scale, smoothstep, sub, times, turn_around, turned,
+    Transform, Vec3, add, dot, length, lerp, normalize, scale, smoothstep, sub, times, turn_about,
+    turn_around, turned,
 };
 use crate::stance::Stance;
 
@@ -44,6 +45,10 @@ pub struct Anatomy {
     /// Meters for each unit of the points: the head of the model stays as it
     /// is, so the unit is larger for those who have a larger head.
     pub unit: f64,
+    /// Half the thickness (m) of what the left hand carries, if it does.
+    pub load: Option<f64>,
+    /// How steep (radians) the feet stand on their heels.
+    pub heel: f64,
 }
 
 /// Size of a head compared with that of the model. Heads grow less than the
@@ -194,17 +199,20 @@ impl Anatomy {
             joints,
             size,
             unit,
+            load: None,
+            heel: 0.0,
         }
     }
 
     /// Transform of every point into a pose. The head stays where it is.
-    pub fn pose(&self, data: &Data, pose: Pose, profile: &Profile) -> Vec<Transform> {
+    pub fn pose(&self, data: &Data, pose: Pose, profile: &Profile) -> (Vec<Transform>, Vec<Vec3>) {
         let turns = self.at_ease(data, pose, profile);
         let mut turns = raise_shoulders(data, &self.joints, self.with_room(data, &turns));
         if pose == Pose::Standing {
             self.rest_arms(data, profile, &mut turns, Stance::of(profile));
         }
-        self.posed(data, &turns).0
+        let turns = pitched(data, &self.joints, self.carrying(data, turns), self.heel);
+        self.posed(data, &turns)
     }
 
     /// Straight and with hanging arms, the same for everybody: what a skeleton
@@ -212,11 +220,48 @@ impl Anatomy {
     pub fn neutral(&self, data: &Data) -> (Vec<Transform>, Vec<[f32; 4]>, Vec<Vec3>) {
         let turns = &data.poses[Pose::Standing as usize];
         let turns = raise_shoulders(data, &self.joints, self.with_room(data, turns));
-        let (points, places) = self.posed(data, &turns);
+        // Without heels in the turns: moves are made for flat feet.
+        let turns = self.carrying(data, turns);
+        let on_heels = pitched(data, &self.joints, turns.clone(), self.heel);
+        let (points, places) = self.posed(data, &on_heels);
         (points, turns, places)
     }
 
-    fn posed(&self, data: &Data, turns: &[[f32; 4]]) -> (Vec<Transform>, Vec<Vec3>) {
+    /// The left arm away from the leg, and its fingers around a handle.
+    fn carrying(&self, data: &Data, mut turns: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+        let Some(load) = self.load else {
+            return turns;
+        };
+        let [shoulder, _, wrist] = joint::ARMS[1];
+        let mut turn = |from: usize, to: usize, by: [f64; 4]| {
+            for (own, &joint) in turns.iter_mut().zip(&data.parts) {
+                if (from..to).contains(&joint) {
+                    *own = times(by, own.map(f64::from)).map(|value| value as f32);
+                }
+            }
+        };
+        let long = length(sub(self.joints[wrist], self.joints[shoulder]));
+        let aside = ((load + 0.01) / long).clamp(0.0, 0.17).asin();
+        turn(shoulder, wrist + 21, turn_around(2, aside));
+        let places = self.places(data, &turns);
+        // First and last knuckle, on the way to the thumb.
+        let [first, last] = [wrist + 5, wrist + 17];
+        let across = normalize(sub(places[first], places[last]));
+        for finger in 0..4 {
+            let knuckle = first + 4 * finger;
+            for (from, angle) in [(0, 0.45), (1, 0.75), (2, 0.45)] {
+                let by = turn_about(scale(across, -1.0), angle);
+                for (own, &joint) in turns.iter_mut().zip(&data.parts) {
+                    if (knuckle + from..knuckle + 4).contains(&joint) {
+                        *own = times(by, own.map(f64::from)).map(|value| value as f32);
+                    }
+                }
+            }
+        }
+        turns
+    }
+
+    pub fn posed(&self, data: &Data, turns: &[[f32; 4]]) -> (Vec<Transform>, Vec<Vec3>) {
         let places = self.places(data, turns);
         let back = sub(self.joints[joint::HEAD], places[joint::HEAD]);
         let parts: Vec<Transform> = data
@@ -526,4 +571,28 @@ impl Anatomy {
         }
         turns
     }
+}
+
+/// Feet that stand on heels: they turn around the ankle and the toes stay flat.
+pub fn pitched<T: Copy + Into<f64>>(
+    data: &Data,
+    joints: &[[T; 3]],
+    mut turns: Vec<[f32; 4]>,
+    angle: f64,
+) -> Vec<[f32; 4]> {
+    if angle == 0.0 {
+        return turns;
+    }
+    for side in 0..2 {
+        let ankle = joint::LEGS[side][2];
+        let [from, to] = [ankle, joint::TOES[side]].map(|joint| joints[joint].map(Into::into));
+        let ahead = normalize([to[0] - from[0], 0.0, to[2] - from[2]]);
+        let by = turn_about([ahead[2], 0.0, -ahead[0]], angle);
+        for (own, &joint) in turns.iter_mut().zip(&data.parts) {
+            if joint == ankle {
+                *own = times(own.map(f64::from), by).map(|value| value as f32);
+            }
+        }
+    }
+    turns
 }

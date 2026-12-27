@@ -100,6 +100,16 @@ Limits: ANSUR II measured US Army personnel, so it does not represent other popu
 5. T.-Y. Kim et al., "Long Range Attachments", SCA 2012.
 6. C. Petri et al., *Sports* 12(3):69 (2024), [table 1](https://pmc.ncbi.nlm.nih.gov/articles/PMC10975034): 184 men and 173 women.
 
+## Garments made elsewhere
+
+Models from another program can be worn too: jackets, dresses, shoes, handbags, backpacks. Each one is a folder in `garments/` with a sheet (`garment.toml`) and a light model that `tools/import_garment.py` makes from an FBX. They are laid on the average body and taken from there to any build and pose, and adults wear them with `BodyGenerator::wearing` or `--wear`:
+
+```sh
+cargo run -p face-app -- batch --town yes --body yes --clothes street --age 25-60 --wear tailored-blazer,leather-handbag
+```
+
+`garments-local/` works the same and stays out of git, for those with real brands. `docs/prendas.md`, in Spanish, tells how to add one without programming.
+
 ## Kits and teams
 
 A shirt has one of twelve designs (`Extra::Design`), short sleeves, long sleeves or an undershirt, a number from 1 to 99 and a crest. Here from the front and from behind:
@@ -198,6 +208,7 @@ let atlas = renderer.bake(faces.topology(), &model, &figure.face, &figure.body, 
 |---|---|
 | `face-core` | Codes, editing, and geometry; knows no engine |
 | `body-core` | Whole bodies under those heads, their clothes and poses; knows no engine |
+| `closet` | Garments made elsewhere: reads their sheets and models |
 | `face-render` | Draws portraits on any wgpu device |
 | `bevy_face` | The plugin |
 | `face-app` | The program |
@@ -232,6 +243,7 @@ Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that proje
 - Glasses and hats: models by Elvaerwyn, punkduck and Mindfront for MakeHuman, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified, and others that are CC0. Keep this credit too; details in `crates/face-core/data/LICENSE-ACCESSORIES.txt`.
 - Patterns of the irises: photographs by Thomas Tolkien, Iskra22, Lizapopova143, Cristian Ibarra Santillan and Matt Ming, [CC BY 2.0](https://creativecommons.org/licenses/by/2.0/) and [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified. Keep this credit too; details in `crates/face-render/data/LICENSE-IRISES.txt`.
 - Finest pores of several fictional people and lines of the lips: estimated from pictures made with an image generator (Google Gemini); see `crates/face-render/data/LICENSE-MICRO.txt`.
+- Garments in `garments/`: made with [Meshy](https://www.meshy.ai) by the author of the project, and made lighter with `tools/import_garment.py`.
 - Photographs of places: [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/places/LICENSE.txt`.
 - Cloth and leather: photographs from [Poly Haven](https://polyhaven.com), CC0; see `crates/face-render/data/LICENSE-FABRICS.txt`.
 - Folds of the expressions, shoes, street clothes, uniforms, helmet, numbers, crests and tattoos: own work. Thickness of the head: derived from Google GNM Head, Apache-2.0.

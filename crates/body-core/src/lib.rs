@@ -17,6 +17,7 @@
 mod anatomy;
 mod cloth;
 mod data;
+mod garment;
 mod math;
 mod piece;
 mod shoes;
@@ -25,7 +26,7 @@ mod street;
 mod wardrobe;
 
 use face_core::{
-    Detail, Expression, Face, FaceGenerator, Gaze, Mesh, Neck, Profile, smooth_normals,
+    Detail, Expression, Extra, Face, FaceGenerator, Gaze, Mesh, Neck, Profile, smooth_normals,
 };
 
 use anatomy::Anatomy;
@@ -34,6 +35,7 @@ use math::{Transform, Vec3};
 use stance::Stance;
 use wardrobe::{Wardrobe, Wearer};
 
+pub use garment::{Fit, Garment, GarmentKind, Worn};
 pub use wardrobe::{Clothes, Material};
 
 /// How a player stands. Read off animations by `tools/fit_body.py`.
@@ -118,6 +120,10 @@ pub struct Figure {
     /// average body; on shoes, the height over their sole. The first value of
     /// the surface is the [`Material`].
     pub body: Mesh,
+    /// What was made elsewhere, at the end of the mesh: its triangles have the
+    /// material [`Material::Made`], and as second value of the surface their
+    /// number in this list.
+    pub worn: Vec<Worn>,
     /// Height of the ground: the head stays in its place.
     pub ground: f64,
     /// Meters for each unit of the positions. Heads always have the size of the
@@ -217,18 +223,43 @@ impl BodyGenerator {
     }
 
     pub fn generate_with(&self, faces: &FaceGenerator, profile: &Profile, look: Look) -> Figure {
-        self.dressed(faces, profile, look, false).0
+        self.dressed(faces, profile, look, &[], false).0
+    }
+
+    /// With garments that were made elsewhere over or instead of its own street
+    /// clothes. Minors wear none, and no player on the pitch does. The first of
+    /// two that go to the same place stays.
+    pub fn wearing(
+        &self,
+        faces: &FaceGenerator,
+        profile: &Profile,
+        look: Look,
+        garments: &[&Garment],
+    ) -> Figure {
+        self.dressed(faces, profile, look, garments, false).0
     }
 
     /// A figure in a straight pose that is the same for everybody, and what it
     /// takes to move it. The pose of the look is not used.
     pub fn rigged(&self, faces: &FaceGenerator, profile: &Profile, look: Look) -> (Figure, Rig) {
+        self.rigged_wearing(faces, profile, look, &[])
+    }
+
+    /// The same with garments, as [`Self::wearing`].
+    pub fn rigged_wearing(
+        &self,
+        faces: &FaceGenerator,
+        profile: &Profile,
+        look: Look,
+        garments: &[&Garment],
+    ) -> (Figure, Rig) {
         let look = Look {
             pose: Pose::Standing,
             ..look
         };
-        let (figure, points, _) = self.dressed(faces, profile, look, true);
-        let Bare { anatomy, shift, .. } = self.bare(faces, profile, look, true);
+        let (figure, points, _) = self.dressed(faces, profile, look, garments, true);
+        let (profile, garments) = Self::outfit(profile, look, garments);
+        let Bare { anatomy, shift, .. } = self.bare(faces, &profile, look, &garments, true);
         let (_, turns, places) = anatomy.neutral(&self.data);
         let mut own = vec![[0.0, 0.0, 0.0, 1.0]; places.len()];
         for (&joint, &turn) in self.data.parts.iter().zip(&turns) {
@@ -262,6 +293,40 @@ impl BodyGenerator {
         (figure, rig)
     }
 
+    /// What somebody really wears of some garments, and the clothes that go with
+    /// them.
+    fn outfit<'a>(
+        profile: &Profile,
+        look: Look,
+        garments: &[&'a Garment],
+    ) -> (Profile, Vec<&'a Garment>) {
+        let mut profile = *profile;
+        let mut own: Vec<&Garment> = Vec::new();
+        if look.clothes == Clothes::Street && !profile.is_minor() {
+            for &garment in garments {
+                if !own.iter().any(|other| other.kind.excludes(garment.kind)) {
+                    own.push(garment);
+                }
+            }
+        }
+        own.sort_by_key(|garment| garment.kind);
+        for garment in &own {
+            for (item, with) in [
+                (Extra::StreetTop, &garment.tops),
+                (Extra::StreetBottom, &garment.bottoms),
+            ] {
+                // Also gives the options for street clothes to who has none.
+                let now = profile.extra(item);
+                let next = match with.first() {
+                    Some(&first) if !with.contains(&now) => first,
+                    _ => now,
+                };
+                profile = profile.with_extra(item, next);
+            }
+        }
+        (profile, own)
+    }
+
     /// A player, and the points of the skin under the clothes with their
     /// normals.
     fn dressed(
@@ -269,8 +334,11 @@ impl BodyGenerator {
         faces: &FaceGenerator,
         profile: &Profile,
         look: Look,
+        garments: &[&Garment],
         neutral: bool,
     ) -> (Figure, Vec<Vec3>, Vec<[f32; 3]>) {
+        let (profile, garments) = Self::outfit(profile, look, garments);
+        let profile = &profile;
         let on_the_pitch;
         let profile = if look.clothes == Clothes::Kit {
             on_the_pitch = profile.on_the_pitch();
@@ -283,8 +351,9 @@ impl BodyGenerator {
             pose,
             face,
             points,
+            joints,
             ..
-        } = self.bare(faces, profile, look, neutral);
+        } = self.bare(faces, profile, look, &garments, neutral);
         let normals = smooth_normals(&points, &self.triangles);
 
         // The normals of the standing body, for all of its points.
@@ -310,6 +379,8 @@ impl BodyGenerator {
             numbers: &self.numbers,
             pose: &pose,
             points: &points,
+            joints: &joints,
+            garments: &garments,
             normals: &normals,
             rest_normals: &rest_normals,
             above_collar: &|point| face.bust.above_collar(point),
@@ -317,22 +388,39 @@ impl BodyGenerator {
             printed: profile.has_extras(),
             raised: matches!(look.pose, Pose::Sprinting | Pose::Jumping | Pose::Guarding),
         };
-        let body = wearer.dress(&self.wardrobe, profile, look.clothes);
+        let (body, worn) = wearer.dress(&self.wardrobe, profile, look.clothes);
         let ground = body.positions.iter().map(|point| f64::from(point[1]));
         let figure = Figure {
             ground: ground.fold(f64::INFINITY, f64::min) - look.pose.lift() / anatomy.unit,
             scale: anatomy.unit,
             face,
             body,
+            worn,
         };
         (figure, points, normals)
     }
 
     /// The shape of a player in a pose, before the clothes.
-    fn bare(&self, faces: &FaceGenerator, profile: &Profile, look: Look, neutral: bool) -> Bare {
-        let anatomy = Anatomy::of(&self.data, profile, faces.head_ends(profile));
-        let pose = match neutral {
-            true => anatomy.neutral(&self.data).0,
+    fn bare(
+        &self,
+        faces: &FaceGenerator,
+        profile: &Profile,
+        look: Look,
+        garments: &[&Garment],
+        neutral: bool,
+    ) -> Bare {
+        let mut anatomy = Anatomy::of(&self.data, profile, faces.head_ends(profile));
+        let load = garments.iter().find(|g| g.kind == GarmentKind::Hand);
+        anatomy.load = load.map(|garment| garment.thickness() / anatomy.unit);
+        // From the heel to the ball of the foot there are 16 cm.
+        let heel = garments.iter().find(|g| g.kind == GarmentKind::Shoes);
+        let heel = heel.map_or(0.0, |garment| garment.fit.heel / 0.16);
+        anatomy.heel = heel.clamp(0.0, 0.8).asin();
+        let (pose, joints) = match neutral {
+            true => {
+                let (pose, _, joints) = anatomy.neutral(&self.data);
+                (pose, joints)
+            }
             false => anatomy.pose(&self.data, look.pose, profile),
         };
         let posed: Vec<Vec3> = anatomy
@@ -358,6 +446,7 @@ impl BodyGenerator {
         let body = body.map(|&point| math::add(point, shift));
         Bare {
             points: head.chain(body).collect(),
+            joints: joints.iter().map(|&at| math::add(at, shift)).collect(),
             anatomy,
             pose,
             face,
@@ -373,6 +462,7 @@ struct Bare {
     face: Face,
     /// All points of the skin, in the pose.
     points: Vec<Vec3>,
+    joints: Vec<Vec3>,
     /// How far the body moved to meet the neck.
     shift: Vec3,
 }
@@ -449,7 +539,7 @@ mod tests {
         profile: &Profile,
         look: Look,
     ) -> ([Sunk; 24], Sunk) {
-        let (figure, points, normals) = generator.dressed(faces, profile, look, false);
+        let (figure, points, normals) = generator.dressed(faces, profile, look, &[], false);
         let shoes = through(&figure.body);
         let trunk = Trunk::new(generator, &points);
         let cell = |p: Vec3| p.map(|value| (value / 0.03).floor() as i32);
@@ -586,7 +676,7 @@ mod tests {
             face,
             points,
             ..
-        } = bodies.bare(faces, profile, look, false);
+        } = bodies.bare(faces, profile, look, &[], false);
         let base = points[bodies.triangles[0][0] as usize];
         let volume = bodies.triangles.iter().map(|triangle| {
             let [a, b, c] = triangle.map(|v| math::sub(points[v as usize], base));
