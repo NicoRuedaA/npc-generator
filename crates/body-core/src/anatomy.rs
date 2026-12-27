@@ -204,7 +204,19 @@ impl Anatomy {
         if pose == Pose::Standing {
             self.rest_arms(data, profile, &mut turns, Stance::of(profile));
         }
-        let turns = &turns;
+        self.posed(data, &turns).0
+    }
+
+    /// Straight and with hanging arms, the same for everybody: what a skeleton
+    /// is tied to. Also the turn of every joint, and where the joints are.
+    pub fn neutral(&self, data: &Data) -> (Vec<Transform>, Vec<[f32; 4]>, Vec<Vec3>) {
+        let turns = &data.poses[Pose::Standing as usize];
+        let turns = raise_shoulders(data, &self.joints, self.with_room(data, turns));
+        let (points, places) = self.posed(data, &turns);
+        (points, turns, places)
+    }
+
+    fn posed(&self, data: &Data, turns: &[[f32; 4]]) -> (Vec<Transform>, Vec<Vec3>) {
         let places = self.places(data, turns);
         let back = sub(self.joints[joint::HEAD], places[joint::HEAD]);
         let parts: Vec<Transform> = data
@@ -241,7 +253,10 @@ impl Anatomy {
                 transform.0[1][3] += 0.8 * near;
             }
         }
-        result
+        (
+            result,
+            places.iter().map(|&place| add(place, back)).collect(),
+        )
     }
 
     /// Whoever moves is seen at one of three moments of a step, which is longer

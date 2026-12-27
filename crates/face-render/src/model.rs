@@ -102,6 +102,20 @@ pub fn index_buffer(device: &wgpu::Device, indices: &[u32]) -> wgpu::Buffer {
     )
 }
 
+pub fn solid_vertices(mesh: &Mesh) -> Vec<MeshVertex> {
+    (0..mesh.positions.len())
+        .map(|vertex| MeshVertex {
+            position: mesh.positions[vertex],
+            normal: mesh.normals[vertex],
+            uv: mesh.uvs[vertex],
+            surface: mesh.surface.get(vertex).copied().unwrap_or_default(),
+            template: mesh.colors.get(vertex).copied().unwrap_or_default(),
+            root: mesh.roots.get(vertex).map_or(0.0, |&root| root as f32),
+            ..Default::default()
+        })
+        .collect()
+}
+
 /// Mesh ready to draw.
 pub struct Solid {
     pub vertices: wgpu::Buffer,
@@ -112,17 +126,7 @@ pub struct Solid {
 
 impl Solid {
     fn new(device: &wgpu::Device, mesh: &Mesh) -> Self {
-        let vertices: Vec<MeshVertex> = (0..mesh.positions.len())
-            .map(|vertex| MeshVertex {
-                position: mesh.positions[vertex],
-                normal: mesh.normals[vertex],
-                uv: mesh.uvs[vertex],
-                surface: mesh.surface.get(vertex).copied().unwrap_or_default(),
-                template: mesh.colors.get(vertex).copied().unwrap_or_default(),
-                root: mesh.roots.get(vertex).map_or(0.0, |&root| root as f32),
-                ..Default::default()
-            })
-            .collect();
+        let vertices = solid_vertices(mesh);
         Self {
             vertices: vertex_buffer(device, &vertices),
             indices: index_buffer(device, &mesh.indices),
@@ -394,6 +398,25 @@ fn shade(color: Rgb) -> [f64; 3] {
     color.channels().map(|channel| f64::from(channel) / 255.0)
 }
 
+pub fn head_vertices(topology: &HeadTopology, face: &Face) -> Vec<MeshVertex> {
+    (0..topology.vertex_count)
+        .map(|vertex| {
+            let ([crease, curvature], [lash, wet]) =
+                (face.surface[vertex], topology.eye_masks[vertex]);
+            MeshVertex {
+                position: face.positions[vertex],
+                normal: face.normals[vertex],
+                uv: topology.uvs[vertex],
+                fields: topology.fields[vertex],
+                surface: [crease, curvature, lash, wet],
+                template: topology.template[vertex],
+                root: topology.thickness[vertex],
+                facial_density: face.facial_density[vertex],
+            }
+        })
+        .collect()
+}
+
 /// Static inputs shared by every face.
 pub struct Loader<'a> {
     pub device: &'a wgpu::Device,
@@ -526,23 +549,7 @@ impl Loader<'_> {
     }
 
     fn head(&self, face: &Face) -> Vec<MeshVertex> {
-        let topology = self.topology;
-        (0..topology.vertex_count)
-            .map(|vertex| {
-                let ([crease, curvature], [lash, wet]) =
-                    (face.surface[vertex], topology.eye_masks[vertex]);
-                MeshVertex {
-                    position: face.positions[vertex],
-                    normal: face.normals[vertex],
-                    uv: topology.uvs[vertex],
-                    fields: topology.fields[vertex],
-                    surface: [crease, curvature, lash, wet],
-                    template: topology.template[vertex],
-                    root: topology.thickness[vertex],
-                    facial_density: face.facial_density[vertex],
-                }
-            })
-            .collect()
+        head_vertices(self.topology, face)
     }
 
     fn strands(&self, mesh: &StrandMesh, pigment: &Pigment, style: StrandStyle) -> Strands {

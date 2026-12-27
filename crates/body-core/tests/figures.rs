@@ -237,3 +237,56 @@ fn builds_change_the_girth() {
     assert!(width(Measure::Weight, 100) > width(Measure::Weight, 0) + 0.07);
     assert!(width(Measure::Waist, 100) > width(Measure::Waist, 0));
 }
+
+#[test]
+fn rigs_fit_their_figures() {
+    let faces = FaceGenerator::new();
+    let bodies = BodyGenerator::new(&faces);
+    let topology = faces.topology();
+    let gap = |a: [f64; 3], b: [f64; 3]| {
+        let sum: f64 = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum();
+        sum.sqrt()
+    };
+    for profile in profiles(6).into_iter().chain(citizens(9)) {
+        let walking = look(&profile, Clothes::Street, Pose::Walking);
+        let standing = look(&profile, Clothes::Street, Pose::Standing);
+        let (figure, rig) = bodies.rigged(&faces, &profile, walking);
+        // The pose of the look does not matter.
+        let (other, _) = bodies.rigged(&faces, &profile, standing);
+        assert_eq!(figure.body.positions, other.body.positions, "{profile}");
+
+        let joints = rig.parents.len();
+        assert_eq!(rig.rest.len(), joints);
+        assert_eq!(rig.joints.len(), joints);
+        assert_eq!(rig.turns.len(), joints);
+        assert_eq!(rig.points.len(), rig.follows.len());
+        assert_eq!(rig.points.len(), rig.places.len());
+        assert_eq!(rig.share.len(), topology.points.len());
+        // Bones turn, but keep their length.
+        for (joint, parent) in rig.parents.iter().enumerate() {
+            if let Some(parent) = *parent {
+                let before = gap(rig.rest[joint], rig.rest[parent]);
+                let after = gap(rig.joints[joint], rig.joints[parent]);
+                assert!((before - after).abs() < 1e-6, "bone {joint}: {profile}");
+            }
+        }
+        for turn in &rig.turns {
+            let size: f32 = turn.iter().map(|k| k * k).sum();
+            assert!((size - 1.0).abs() < 1e-3, "{profile}");
+        }
+        for (point, follows) in rig.follows.iter().enumerate() {
+            assert!(follows.iter().all(|&(joint, _)| joint < joints));
+            let sum: f32 = follows.iter().map(|(_, share)| share).sum();
+            // Only the head has points without a joint.
+            assert!(
+                (sum - 1.0).abs() < 0.02 || (follows.is_empty() && point < rig.share.len()),
+                "point {point} follows {sum}: {profile}"
+            );
+        }
+        // The points of the head are those of the face.
+        for (&vertex, &point) in topology.points.iter().zip(&rig.points) {
+            let own = figure.face.positions[vertex as usize].map(f64::from);
+            assert!(gap(own, point) < 1e-6, "{profile}");
+        }
+    }
+}

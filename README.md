@@ -175,6 +175,23 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 
 `request_live` and `update` change a portrait that is already on screen. `PortraitReady` tells when a picture has arrived. Try `cargo run -p bevy_face --example window`.
 
+## As models for a game
+
+A portrait is a picture. To make 3D models that a game moves and lights itself, there are two more functions, without Bevy:
+
+```rust
+// Standing straight with hanging arms, and what it takes to move the figure.
+let (figure, rig) = bodies.rigged(&faces, &profile, look);
+
+// Color, normals, roughness and shade of any part, on a texture of your own.
+let model = renderer.load_figure(&figure.face, &figure.body, figure.scale);
+let atlas = renderer.bake(faces.topology(), &model, &figure.face, &figure.body, 2048, &parts);
+```
+
+- `Rig` has the joints, their parents and turns, and which joints every point of the skin follows. Clothes and hair have no joints of their own: take those of the closest skin.
+- `AtlasPart` says which triangles to paint and where on the texture. Hair is not painted; it comes as strands in `Face`.
+- Unfolding, simplifying, animations and files are up to the game. The tool `tools/npcs` of Open City does all of it, from a profile to a GLB with three levels of detail.
+
 ## Parts
 
 | Crate | Job |
@@ -188,11 +205,11 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
 ## Pending
 
 - Phase 8: portraits cached between requests and runs, tried in a test game.
-- Phase 9: heads inside a 3D world, with the game's lights and simpler versions for the distance.
+- Phase 9: whole people inside a 3D world from the plugin itself, with simpler versions for the distance. The base is there (see "As models for a game").
 
 ## Checks
 
-- `cargo test` compares identity, geometry, and pictures of classic faces with recordings of the original, and checks the codes and extremes of the finer traits, the expressions, and the gazes. The picture test needs a graphics card. If its driver is not certified for Vulkan, as on Apple computers with Linux, set `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`.
+- `cargo test` compares identity, geometry, and pictures of classic faces with recordings of the original, and checks the codes and extremes of the finer traits, the expressions, and the gazes. The tests of pictures and atlases need a graphics card. If its driver is not certified for Vulkan, as on Apple computers with Linux, set `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`.
 - `node reference/generate.mjs` and `node reference/meshes.mjs` record identity and geometry again.
 - `uv run reference/capture.py` takes the 50 pictures in `reference/images` again (about 4 minutes; `--part 1/10` takes five).
 

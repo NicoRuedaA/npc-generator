@@ -124,6 +124,16 @@ const NEIGHBORS: VertexBufferLayout = VertexBufferLayout {
     ],
 };
 
+/// Place on an atlas and number of the vertex, and the tangent.
+const ATLAS: VertexBufferLayout = VertexBufferLayout {
+    array_stride: 32,
+    step_mode: VertexStepMode::Vertex,
+    attributes: &[
+        attribute(12, VertexFormat::Float32x4, 0),
+        attribute(13, VertexFormat::Float32x4, 16),
+    ],
+};
+
 /// Depth-only pipelines for one kind of shadow map.
 pub struct ShadowPipelines {
     pub mesh: wgpu::RenderPipeline,
@@ -163,6 +173,7 @@ pub struct Pipelines {
     pub smooth: wgpu::RenderPipeline,
     pub depth_copy: wgpu::RenderPipeline,
     pub add: wgpu::RenderPipeline,
+    pub bake: wgpu::RenderPipeline,
     pub scatter: wgpu::RenderPipeline,
     pub scatter_finish: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
@@ -177,6 +188,7 @@ struct Setup<'a> {
     vertex: (&'a wgpu::ShaderModule, &'a str),
     fragment: (&'a wgpu::ShaderModule, &'a str),
     buffer: Option<VertexBufferLayout<'a>>,
+    more: Option<VertexBufferLayout<'a>>,
     topology: PrimitiveTopology,
     color: Option<TextureFormat>,
     /// A second image of the same format.
@@ -197,6 +209,7 @@ impl<'a> Setup<'a> {
             vertex: (&program.vertex, "main"),
             fragment: (&program.fragment, "main"),
             buffer: None,
+            more: None,
             topology: PrimitiveTopology::TriangleList,
             color: None,
             pair: false,
@@ -228,7 +241,9 @@ impl<'a> Setup<'a> {
                 module: self.vertex.0,
                 entry_point: Some(self.vertex.1),
                 compilation_options: Default::default(),
-                buffers: self.buffer.map(Some).as_slice(),
+                buffers: &(self.buffer.into_iter().chain(self.more))
+                    .map(Some)
+                    .collect::<Vec<_>>(),
             },
             primitive: wgpu::PrimitiveState {
                 topology: self.topology,
@@ -469,6 +484,14 @@ impl Pipelines {
                 pair: true,
                 blend: sum(BlendFactor::Constant),
                 ..Setup::new("face takes", &programs.blur, &layouts.add)
+            }
+            .build(device),
+            bake: Setup {
+                buffer: Some(MESH_VERTEX),
+                more: Some(ATLAS),
+                color: Some(SCENE_FORMAT),
+                pair: true,
+                ..Setup::new("face atlas", &programs.bake, &layouts.scene)
             }
             .build(device),
             scatter: screen("face scattering", &programs.scatter, SCENE_FORMAT),

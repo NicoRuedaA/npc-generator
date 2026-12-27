@@ -126,6 +126,29 @@ pub struct Figure {
     pub scale: f64,
 }
 
+/// What moves a figure: for programs that animate it. Distances are in the
+/// units of the mesh, as in [`Figure`].
+#[derive(Clone, Debug)]
+pub struct Rig {
+    /// Joint above each one.
+    pub parents: Vec<Option<usize>>,
+    /// Place of the joints before the pose, and in it.
+    pub rest: Vec<[f64; 3]>,
+    pub joints: Vec<[f64; 3]>,
+    /// Turn of the joints from the rest to the pose (quaternion x, y, z, w).
+    pub turns: Vec<[f32; 4]>,
+    /// Points of the skin in the pose: those of the head, then the body.
+    pub points: Vec<[f64; 3]>,
+    /// Distance along the arm and height over the ground on the average body.
+    pub places: Vec<[f32; 2]>,
+    /// Joints that every point follows, and how much. Empty from the jaw up,
+    /// where all goes with the head.
+    pub follows: Vec<Vec<(usize, f32)>>,
+    /// How much the points of the head go with it; the rest of the way they go
+    /// with `follows`.
+    pub share: Vec<f32>,
+}
+
 /// Makes bodies. Building one takes a moment, so share it.
 pub struct BodyGenerator {
     data: Data,
@@ -194,7 +217,49 @@ impl BodyGenerator {
     }
 
     pub fn generate_with(&self, faces: &FaceGenerator, profile: &Profile, look: Look) -> Figure {
-        self.dressed(faces, profile, look).0
+        self.dressed(faces, profile, look, false).0
+    }
+
+    /// A figure in a straight pose that is the same for everybody, and what it
+    /// takes to move it. The pose of the look is not used.
+    pub fn rigged(&self, faces: &FaceGenerator, profile: &Profile, look: Look) -> (Figure, Rig) {
+        let look = Look {
+            pose: Pose::Standing,
+            ..look
+        };
+        let (figure, points, _) = self.dressed(faces, profile, look, true);
+        let Bare { anatomy, shift, .. } = self.bare(faces, profile, look, true);
+        let (_, turns, places) = anatomy.neutral(&self.data);
+        let mut own = vec![[0.0, 0.0, 0.0, 1.0]; places.len()];
+        for (&joint, &turn) in self.data.parts.iter().zip(&turns) {
+            // Some joints have a second part, for the twist.
+            if own[joint] == [0.0, 0.0, 0.0, 1.0] {
+                own[joint] = turn;
+            }
+        }
+        let follows = self.numbers.iter().map(|&number| {
+            let Some((parts, shares)) = self.data.follows.get(number as usize) else {
+                return Vec::new();
+            };
+            (parts.iter().zip(shares))
+                .filter(|(_, share)| **share > 0)
+                .map(|(&part, &share)| (self.data.parts[part as usize], f32::from(share) / 255.0))
+                .collect()
+        });
+        let rig = Rig {
+            parents: self.data.parents.clone(),
+            rest: anatomy.joints.clone(),
+            joints: places
+                .iter()
+                .map(|&place| math::add(place, shift))
+                .collect(),
+            turns: own,
+            points,
+            places: self.data.places.clone(),
+            follows: follows.collect(),
+            share: self.data.share.clone(),
+        };
+        (figure, rig)
     }
 
     /// A player, and the points of the skin under the clothes with their
@@ -204,6 +269,7 @@ impl BodyGenerator {
         faces: &FaceGenerator,
         profile: &Profile,
         look: Look,
+        neutral: bool,
     ) -> (Figure, Vec<Vec3>, Vec<[f32; 3]>) {
         let on_the_pitch;
         let profile = if look.clothes == Clothes::Kit {
@@ -217,7 +283,8 @@ impl BodyGenerator {
             pose,
             face,
             points,
-        } = self.bare(faces, profile, look);
+            ..
+        } = self.bare(faces, profile, look, neutral);
         let normals = smooth_normals(&points, &self.triangles);
 
         // The normals of the standing body, for all of its points.
@@ -235,7 +302,7 @@ impl BodyGenerator {
             }
         }
 
-        let stance = (look.pose == Pose::Standing).then(|| Stance::of(profile));
+        let stance = (look.pose == Pose::Standing && !neutral).then(|| Stance::of(profile));
         let wearer = Wearer {
             touching: [0, 1].map(|side| stance.is_some_and(|stance| stance.touches(side))),
             data: &self.data,
@@ -262,9 +329,12 @@ impl BodyGenerator {
     }
 
     /// The shape of a player in a pose, before the clothes.
-    fn bare(&self, faces: &FaceGenerator, profile: &Profile, look: Look) -> Bare {
+    fn bare(&self, faces: &FaceGenerator, profile: &Profile, look: Look, neutral: bool) -> Bare {
         let anatomy = Anatomy::of(&self.data, profile, faces.head_ends(profile));
-        let pose = anatomy.pose(&self.data, look.pose, profile);
+        let pose = match neutral {
+            true => anatomy.neutral(&self.data).0,
+            false => anatomy.pose(&self.data, look.pose, profile),
+        };
         let posed: Vec<Vec3> = anatomy
             .points
             .iter()
@@ -291,6 +361,7 @@ impl BodyGenerator {
             anatomy,
             pose,
             face,
+            shift,
         }
     }
 }
@@ -302,6 +373,8 @@ struct Bare {
     face: Face,
     /// All points of the skin, in the pose.
     points: Vec<Vec3>,
+    /// How far the body moved to meet the neck.
+    shift: Vec3,
 }
 
 #[cfg(test)]
@@ -376,7 +449,7 @@ mod tests {
         profile: &Profile,
         look: Look,
     ) -> ([Sunk; 24], Sunk) {
-        let (figure, points, normals) = generator.dressed(faces, profile, look);
+        let (figure, points, normals) = generator.dressed(faces, profile, look, false);
         let shoes = through(&figure.body);
         let trunk = Trunk::new(generator, &points);
         let cell = |p: Vec3| p.map(|value| (value / 0.03).floor() as i32);
@@ -513,7 +586,7 @@ mod tests {
             face,
             points,
             ..
-        } = bodies.bare(faces, profile, look);
+        } = bodies.bare(faces, profile, look, false);
         let base = points[bodies.triangles[0][0] as usize];
         let volume = bodies.triangles.iter().map(|triangle| {
             let [a, b, c] = triangle.map(|v| math::sub(points[v as usize], base));

@@ -68,10 +68,10 @@ pub(crate) struct Samplers {
 }
 
 /// A photographed place with its light.
-struct Surroundings {
-    place: Place,
-    diffuse: [f64; 27],
-    brightness: f64,
+pub(crate) struct Surroundings {
+    pub(crate) place: Place,
+    pub(crate) diffuse: [f64; 27],
+    pub(crate) brightness: f64,
 }
 
 /// Images whose size depends on the portrait.
@@ -97,7 +97,7 @@ struct Targets {
     glow: [wgpu::Texture; 2],
 }
 
-fn texture(
+pub(crate) fn texture(
     device: &wgpu::Device,
     [width, height]: [u32; 2],
     format: TextureFormat,
@@ -175,20 +175,20 @@ pub struct Renderer {
     pub(crate) head_indices: wgpu::Buffer,
     pub(crate) head_neighbors: wgpu::Buffer,
     pub(crate) occlusion_depths: [wgpu::Texture; 2],
-    skin_table: TextureView,
+    pub(crate) skin_table: TextureView,
     scatter_kernel: Vec<f64>,
-    skin_scan: SkinScan,
+    pub(crate) skin_scan: SkinScan,
     /// Diffuse surroundings of every [`Lighting`].
-    diffuse: [[f64; 27]; Lighting::ALL.len()],
+    pub(crate) diffuse: [[f64; 27]; Lighting::ALL.len()],
     /// Loaded when a portrait is first taken there.
-    surroundings: [OnceLock<Surroundings>; Lighting::ALL.len()],
+    pub(crate) surroundings: [OnceLock<Surroundings>; Lighting::ALL.len()],
     targets: Option<Targets>,
 }
 
 /// A face in graphics memory, ready to be drawn from any side.
 pub struct FaceModel {
-    face: FaceData,
-    occlusion: TextureView,
+    pub(crate) face: FaceData,
+    pub(crate) occlusion: TextureView,
 }
 
 /// Focus distance, blur strength and lash visibility for one view.

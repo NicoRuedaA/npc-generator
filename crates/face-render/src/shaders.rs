@@ -70,6 +70,8 @@ pub struct Programs {
     pub real: LookPrograms,
     pub styled: LookPrograms,
     pub depth: Program,
+    /// Writes colors down on an atlas instead of taking a picture.
+    pub bake: Program,
     pub occlusion: Program,
     pub smooth: Program,
     pub blur: Program,
@@ -132,6 +134,19 @@ impl Programs {
             classic: look!("classic/", ""),
             real: look!("", ""),
             styled: look!("", "#define STYLED\n"),
+            bake: program(
+                "face atlas",
+                [
+                    source!("scene.bindings.glsl"),
+                    source!("mesh.uniforms.glsl"),
+                ],
+                concat!("#define BAKE\n", include_str!("../shaders/mesh.vert")),
+                &[
+                    "#define BAKE\n#define WHOLE_BODY\n#define STYLED\n",
+                    source!("studio.glsl"),
+                    source!("mesh.frag"),
+                ],
+            ),
             depth: program(
                 "face shadows",
                 ["", source!("depth.uniforms.glsl")],

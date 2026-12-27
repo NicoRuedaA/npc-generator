@@ -36,6 +36,12 @@ float bakedOcclusion(int index) {
   int width = textureSize(uAoTexture, 0).x;
   return texelFetch(uAoTexture, ivec2(index % width, index / width), 0).r;
 }
+#ifdef BAKE
+// Place on the atlas; number of the vertex, for the shade; tangent.
+layout(location = 12) in vec4 aBake;
+layout(location = 13) in vec4 aTangent;
+layout(location = 14) out vec4 vTangent;
+#endif
 void main() {
   vec3 position = aPosition;
   float coverage = 1.0;
@@ -57,8 +63,13 @@ void main() {
   vWorldNormal = aNormal;
   vTemplate = aTemplate;
   float occlusion = 1.0;
+#ifdef BAKE
+  occlusion = bakedOcclusion(uAo.x + int(aBake.z + 0.5));
+  vTangent = aTangent;
+#else
   if (uAo.y == 1 && uAo.x >= 0) occlusion = bakedOcclusion(uAo.x + int(gl_VertexIndex));
   else if (uAo.y == 1 && uAo.x == -1) occlusion = bakedOcclusion(int(aAoIndex + 0.5)) * mix(uStrandRootFactor, 1.0, aUv.y);
+#endif
   vSurface = uStrand == 1 ? vec4(aSurface.z, 0.0, occlusion, 0.0) : vec4(aSurface.xy, occlusion, aAoIndex);
   vEyeMask = uStrand == 1 ? vec2(coverage, aSurface.y) : aSurface.zw;
   vFacialHair = aFacialHair;
@@ -70,4 +81,7 @@ void main() {
   vE = mix(uFieldMin[4], uFieldMax[4], aFieldE);
   gl_Position = uProjection * view;
   gl_Position = targetClip(gl_Position);
+#ifdef BAKE
+  gl_Position = vec4(aBake.x * 2.0 - 1.0, 1.0 - aBake.y * 2.0, 0.5, 1.0);
+#endif
 }

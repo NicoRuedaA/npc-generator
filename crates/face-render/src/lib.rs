@@ -17,6 +17,7 @@
 //! let rgba = renderer.read(&texture).wait(&device).unwrap();
 //! ```
 
+mod bake;
 mod camera;
 mod casters;
 mod lighting;
@@ -30,6 +31,7 @@ mod scan;
 mod shaders;
 mod uniforms;
 
+pub use bake::{Atlas, AtlasPart, Component};
 pub use camera::{Camera, Framing, View};
 pub use lighting::Lighting;
 pub use portrait::{FaceModel, Renderer};

@@ -1,10 +1,10 @@
-//! Compares portraits with pictures taken with the original program. Needs a
-//! graphics card.
+//! Compares portraits with pictures taken with the original program, and checks
+//! the atlases. Needs a graphics card.
 
 use std::path::Path;
 
-use face_core::{Detail, FaceGenerator, Profile};
-use face_render::{Renderer, View, headless};
+use face_core::{Detail, FaceGenerator, Feature, Mesh, Presentation, Profile};
+use face_render::{Atlas, AtlasPart, Component, Renderer, View, headless};
 
 const SIZE: u32 = 512;
 /// Mean difference per channel, of 255. Graphics cards differ in where single
@@ -58,4 +58,64 @@ fn portraits_match_the_original() {
         worst.1,
         worst.0
     );
+}
+
+#[test]
+fn atlases_hold_the_look_of_the_skin() {
+    const SIDE: u32 = 256;
+    let (device, queue) = headless().unwrap();
+    let generator = FaceGenerator::new();
+    let topology = generator.topology();
+    let renderer = Renderer::new(&device, &queue, topology);
+    let vertices: Vec<u32> = (0..topology.vertex_count as u32).collect();
+    let skin = topology.parts.skin.start as usize..topology.parts.skin.end as usize;
+    // On the left half only, so that the rest must stay empty.
+    let places: Vec<[f32; 2]> = (topology.uvs.iter())
+        .map(|&[x, y]| [x.rem_euclid(1.0) * 0.5, y.rem_euclid(1.0)])
+        .collect();
+    let bake = |tone: u32| {
+        let profile = Profile::citizen(7, 30, Presentation::Feminine).with(Feature::Skin, tone);
+        let face = generator.generate(&profile, Detail::Reduced);
+        let tangents: Vec<[f32; 4]> = (face.normals.iter())
+            .map(|&[x, _, z]| {
+                let size = x.hypot(z).max(1e-6);
+                [z / size, 0.0, -x / size, 1.0]
+            })
+            .collect();
+        let part = AtlasPart {
+            component: Component::Skin,
+            vertices: &vertices,
+            places: &places,
+            tangents: &tangents,
+            indices: &topology.indices[skin.clone()],
+        };
+        let model = renderer.load(&face);
+        renderer.bake(topology, &model, &face, &Mesh::default(), SIDE, &[part])
+    };
+    let light = |atlas: &Atlas| {
+        let covered: Vec<_> = atlas.color.iter().filter(|own| own[3] > 0.0).collect();
+        let sum: f32 = covered.iter().map(|own| own[0] + own[1] + own[2]).sum();
+        sum / (covered.len() * 3) as f32
+    };
+    let [pale, dark] = [0, 7].map(bake);
+    for atlas in [&pale, &dark] {
+        assert_eq!(atlas.color.len(), (SIDE * SIDE) as usize);
+        assert_eq!(atlas.relief.len(), (SIDE * SIDE) as usize);
+        let mut covered = 0;
+        for (k, (own, relief)) in atlas.color.iter().zip(&atlas.relief).enumerate() {
+            if own[3] == 0.0 {
+                continue;
+            }
+            covered += 1;
+            assert!(k as u32 % SIDE <= SIDE / 2, "color outside of its place");
+            assert!((1.0..=2.0).contains(&own[3]));
+            assert!(own[..3].iter().all(|value| (0.0..=1.0).contains(value)));
+            let [x, y, roughness, shade] = *relief;
+            assert!(x.hypot(y) <= 1.001);
+            assert!((0.0..=1.0).contains(&roughness) && (0.0..=1.0).contains(&shade));
+        }
+        assert!(covered > SIDE * SIDE / 8, "only {covered} pixels");
+    }
+    println!("mean color: {:.3} and {:.3}", light(&pale), light(&dark));
+    assert!(light(&pale) > light(&dark) * 1.5);
 }

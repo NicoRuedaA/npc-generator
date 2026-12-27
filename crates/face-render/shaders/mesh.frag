@@ -15,6 +15,9 @@ layout(location = 13) in vec2 vFacialHair; // skin: beard and brow root density 
 layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 scattered; // light on the skin times the luminance of its color, and that luminance
 
+#ifdef BAKE
+layout(location = 14) in vec4 vTangent;
+#endif
 const float PI = 3.14159265;
 // Scatter scale: the physical profile is very narrow at portrait scale, so its
 // distances are scaled (Penner's curvature scale); the result stays subtle.
@@ -1036,7 +1039,12 @@ float softbox(vec3 direction, vec3 axis, vec2 halfSize) {
 }
 void main() {
   scattered = vec4(0.0);
+#ifdef BAKE
+  // Every place is seen straight on, from right before it.
+  vec3 viewDirection = safeNormalize(vViewNormal, vec3(0.0, 0.0, 1.0));
+#else
   vec3 viewDirection = safeNormalize(-vViewPosition, vec3(0.0, 0.0, 1.0));
+#endif
   vec3 normal = safeNormalize(vViewNormal, viewDirection);
   float facing = dot(normal, viewDirection) > 0.0 ? 1.0 : -1.0;
   normal = faceforward(normal, -viewDirection, normal);
@@ -1097,7 +1105,9 @@ void main() {
     return;
   }
   if (uComponent == 0) {
+#ifndef BAKE
     if (overCollar(vObject) < (uSkinDetail2.z > 0.5 ? -0.004 : -0.001)) discard;
+#endif
     float variation = noise3(vObject * 900.0) * 0.6 + noise3(vObject * 180.0) * 0.4;
     // Subpixel pore detail fades out rather than sparkling in gallery thumbnails.
     float footprint = max(length(dFdx(vObject)), length(dFdy(vObject)));
@@ -1286,7 +1296,9 @@ void main() {
     if (wet > 0.0 || vB.w > 0.25) {
       int eye = nearestEye(vObject);
       float gap = eyeEnvelopeGap(eye, vObject);
+#ifndef BAKE
       if (gap < 0.00008) discard;
+#endif
       // In the concave lid/eye corner the tear meniscus fills the crevice:
       // near the eyeball the lining takes the meniscus orientation (out of
       // the eye opening) instead of its rolled, light-facing-away normal,
@@ -1785,7 +1797,9 @@ void main() {
     // vSurface.y where sleeves or legs end (the way to the side on shoes),
     // vEyeMask.x the distance to the collar, vTemplate the color.
     // Raised arms go above the collar.
+#ifndef BAKE
     if (vUv.x < 0.0 && vEyeMask.x > -0.5 && overCollar(vObject) > 0.0) discard;
+#endif
     int material = int(vSurface.x + 0.5);
     float along = vUv.x, height = vUv.y;
     bareBody = material == 0;
@@ -2313,6 +2327,22 @@ void main() {
     normal = safeNormalize(mix(normal, open, turned), normal);
     geometricNormal = safeNormalize(mix(geometricNormal, open, turned), geometricNormal);
   }
+#ifdef BAKE
+  // Always so: the compiler wants a way to the rest.
+  if (uComponent >= 0) {
+    vec3 own = mix(albedo, metalColor, metal) * occlusion;
+    if (any(isnan(own)) || any(isinf(own))) own = uSkin;
+    vec3 across = cross(vViewNormal, vTangent.xyz) * vTangent.w;
+    vec3 turned = vec3(dot(normal, vTangent.xyz), dot(normal, across), dot(normal, vViewNormal));
+    if (any(isnan(turned)) || any(isinf(turned))) turned = vec3(0.0, 0.0, 1.0);
+    turned = safeNormalize(turned, vec3(0.0, 0.0, 1.0));
+    float shade = clamp(max(vSurface.z, aoFloor), 0.0, 1.0) * (1.0 - cavity * 0.4);
+    // Covered places have an alpha from one on.
+    color = vec4(clamp(own, 0.0, 1.0), 1.0 + clamp(metal, 0.0, 1.0));
+    scattered = vec4(turned.xy, clamp(roughness, 0.03, 1.0), shade);
+    return;
+  }
+#endif
   vec3 mirrorNormal = safeNormalize(normal - pits * 0.5, normal);
   float nv = max(dot(normal, viewDirection), 1e-3);
   float bakedOcclusion = mix(max(clamp(vSurface.z, 0.0, 1.0), aoFloor), 0.6, lipInside);
