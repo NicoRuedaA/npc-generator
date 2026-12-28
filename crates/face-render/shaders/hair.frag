@@ -96,6 +96,22 @@ float rimVisibility(vec3 position, vec3 normal) {
   if (coord.x < 0.002 || coord.y < 0.002 || coord.x > 0.998 || coord.y > 0.998 || coord.z >= 1.0) return 1.0;
   return texture(uRimShadowMap, vec3(coord.xy, coord.z - texel * 3.0));
 }
+// Beards of new faces.
+bool beard() { return uStrandReal < 0.1 && uStrandDither > 0.0; }
+float cellHash(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yzx + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+float softNoise(vec3 p) {
+  vec3 cell = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  vec4 low = vec4(cellHash(cell), cellHash(cell + vec3(1, 0, 0)), cellHash(cell + vec3(0, 1, 0)), cellHash(cell + vec3(1, 1, 0)));
+  vec4 high = vec4(cellHash(cell + vec3(0, 0, 1)), cellHash(cell + vec3(1, 0, 1)), cellHash(cell + vec3(0, 1, 1)), cellHash(cell + vec3(1, 1, 1)));
+  vec4 deep = mix(low, high, f.z);
+  vec2 across = mix(deep.xz, deep.yw, f.x);
+  return mix(across.x, across.y, f.y);
+}
 void main() {
   scattered = vec4(0.0);
   float t = clamp(vStrand.x, 0.0, 1.0);
@@ -147,6 +163,27 @@ void main() {
   sigma *= 0.72 + 0.56 * fract(random * 3.71 + 0.5);
   sigma *= mix(1.3, 1.0, smoothstep(0.0, 0.3, t));
   sigma *= mix(1.0, 0.5, uHairFibre.x * (1.0 - greyShare) * smoothstep(0.4, 1.0, t));
+  float locks = 0.5;
+  if (beard()) {
+    // Locks of a few millimeters, long the way the hair hangs; single hairs
+    // differ more than on the head, and fair beards are redder than the hair.
+    vec3 hangs = transpose(mat3(uView)) * tangent;
+    // Under the chin they lie backwards.
+    float back = smoothstep(0.45, 0.8, abs(hangs.z));
+    vec3 down = vec3(330.0, 70.0, 330.0), away = vec3(330.0, 330.0, 70.0);
+    float wide = mix(softNoise(vObject * down + 7.0), softNoise(vObject * away + 7.0), back);
+    float narrow = mix(softNoise(vObject * down * 2.3), softNoise(vObject * away * 2.3), back);
+    locks = 0.6 * wide + 0.4 * narrow;
+    locks = smoothstep(0.25, 0.75, locks);
+    float fair = 1.0 - smoothstep(0.05, 0.6, sigma.g);
+    sigma *= mix(vec3(1.0), vec3(0.62, 0.95, 1.12), fair * (1.0 - greyShare));
+    // The hair of a beard is coarser than that of the head and holds more
+    // pigment, also a red one: fair beards are ginger or dark blond.
+    vec3 ginger = vec3(0.115, 0.27, 0.62) * (0.75 + 0.6 * fract(random * 2.37 + 0.4));
+    sigma = mix(sigma, max(sigma, ginger), fair * (1.0 - greyShare));
+    sigma.r = mix(sigma.r, min(sigma.r, 0.6 * sigma.g), 1.0 - greyShare);
+    sigma *= 0.7 + 0.75 * fract(random * 5.13 + 0.2);
+  }
   vec3 pigment = clamp(reflectance(sigma), vec3(0.002), vec3(0.95));
   // Once through the few fibres of a strand (TT) and twice (TRT): black hair
   // never glows grey in the rim or through thin frizz.
@@ -175,6 +212,11 @@ void main() {
   // lip, but hairs that stand out of it still see the room.
   if (brow()) pigment *= 0.75 + 0.7 * fract(random * 11.7);
   float ambient = uStrandDither > 0.0 && uStrandReal < 0.5 ? mix(vAmbient, 1.0, 0.35) : vAmbient;
+  if (beard()) {
+    // The gaps between the locks lie in their shade.
+    keyLit *= mix(0.5, 1.18, locks);
+    ambient *= mix(0.55, 1.12, locks);
+  }
   float rimLit = dot(volumeView, uRimDirection) < -0.6 ? 0.0 : rimVisibility(vObject, volumeWorld);
   vec3 radiance = uKeyColor * keyLit * hairFibre(tangent, viewDirection, uKeyDirection, pigment, tt, trt, volumeView, shift, roughness)
     + uRimColor * rimLit * hairFibre(tangent, viewDirection, uRimDirection, pigment, tt, trt, volumeView, shift, roughness);

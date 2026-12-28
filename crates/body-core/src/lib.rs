@@ -19,6 +19,7 @@ mod cloth;
 mod data;
 mod garment;
 mod math;
+mod motion;
 mod piece;
 mod shoes;
 mod stance;
@@ -36,6 +37,7 @@ use stance::Stance;
 use wardrobe::{Wardrobe, Wearer};
 
 pub use garment::{Fit, Garment, GarmentKind, Worn};
+pub use motion::{Clip, FRAMES_PER_SECOND, Frame, Mimic, Motion};
 pub use wardrobe::{Clothes, Material};
 
 /// How a player stands. Read off animations by `tools/fit_body.py`.

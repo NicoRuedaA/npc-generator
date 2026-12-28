@@ -70,7 +70,7 @@ float hairCoverage(float scalp, float front) {
     float upward = noise3(p * vec3(1700.0, 130.0, 130.0)), backward = noise3(p * vec3(400.0, 1700.0, 130.0));
     float streak = mix(backward, upward, facing) - 0.5;
     float wander = noise3(p * 95.0) - 0.5;
-    above += streak * (uHairPart.x > 0.5 ? 5.0 : 9.0) + wander * 7.0;
+    above += streak * 5.0 + wander * 7.0;
     float shaved = 1.0 - uHairStyle.z * (1.0 - smoothstep(0.15, 0.85, front)) * (1.0 - smoothstep(0.0, 45.0, scalp - threshold));
 #ifdef STYLED
     if (uBareCrown > 0.0) {
@@ -79,7 +79,7 @@ float hairCoverage(float scalp, float front) {
       shaved *= mix(0.06, 1.0, smoothstep(uBareCrown - 0.016, uBareCrown + 0.024, gap));
     }
 #endif
-    return smoothstep(0.5, min(8.0 * uHairlineSoftness, 21.0), above) * shaved;
+    return smoothstep(0.5, min(10.0 * uHairlineSoftness, 24.0), above) * shaved;
   }
   float jitter = (noise3(vObject * 380.0) - 0.5) * 2.4 + (noise3(vObject * 1500.0) - 0.5) * 0.8;
   float fade = 1.0 - uHairStyle.z * (1.0 - smoothstep(0.15, 0.85, front)) * (1.0 - smoothstep(0.0, 45.0, scalp - threshold));
@@ -169,8 +169,13 @@ float hairPartMask() {
   // A slightly wandering, uneven line rather than a ruled one; the strands
   // part along the same bends.
   float phase = uHairPart.y * 9000.0;
-  float bend = 0.0009 * sin(p.z * 190.0 + phase) + 0.0005 * sin(p.z * 470.0 + 1.7 * phase);
+  float bend = 0.0009 * sin(p.z * 190.0 + phase) + 0.0002 * sin(p.z * 470.0 + 1.7 * phase);
   float distance_ = abs(p.x - (uHairPart.y + uHairPart.z * p.z) - bend + (noise3(p * 160.0) - 0.5) * 0.0009);
+  if (uSkinDetail2.z > 0.5) {
+    // The strands draw the parting; the roots under them get denser away from it.
+    float roots = noise3(p * vec3(300.0, 1500.0, 1500.0)) - 0.5;
+    return mix(1.0, 0.92 * smoothstep(0.0003, 0.0044, distance_ + roots * 0.0018), along);
+  }
   return mix(1.0, smoothstep(0.0002, 0.0009 + 0.0005 * noise3(p * 70.0 + 3.1), distance_), along * 0.9);
 }
 // Key-light visibility from the fixed-volume depth map: blocker search, then a
@@ -198,7 +203,7 @@ float keyShadow(vec3 worldNormal, float nl, float wrap, float minPenumbraTexels,
   float receiver = coord.z - texel * 1.5 - mix(0.0006, 0.005, smoothstep(0.3, -0.05, nl)) / diameter * selfBias;
   // New faces stand by a larger softbox.
   float soft = skinSoftness();
-  float search = mix(0.009, 0.015, soft) / diameter;
+  float search = mix(0.009, 0.022, soft) / diameter;
   float blockerSum = 0.0;
   float blockerCount = 0.0;
   for (int i = 0; i < 8; ++i) {
@@ -206,7 +211,7 @@ float keyShadow(vec3 worldNormal, float nl, float wrap, float minPenumbraTexels,
     if (depth < receiver) { blockerSum += depth; blockerCount += 1.0; }
   }
   if (blockerCount < 0.5) return 1.0;
-  float penumbra = clamp((receiver - blockerSum / blockerCount) * uShadowParams.z * mix(1.0, 2.0, soft), texel * minPenumbraTexels, mix(0.007, 0.014, soft) / diameter);
+  float penumbra = clamp((receiver - blockerSum / blockerCount) * uShadowParams.z * mix(1.0, 2.8, soft), texel * minPenumbraTexels, mix(0.007, 0.021, soft) / diameter);
   vec2 pixel = floor(gl_FragCoord.xy);
   vec2 parity = mod(pixel, 2.0);
   float angle = (interleavedNoise(floor(pixel * 0.5)) + (parity.x + 2.0 * parity.y) * 0.25) * 6.2831853;
@@ -807,6 +812,16 @@ vec3 raised(vec3 normal, float height) {
   vec3 slope = (dFdx(height) * rx + dFdy(height) * ry) / (abs(area) < 1e-14 ? 1e-14 : area);
   return safeNormalize(normal - slope * min(1.0, 1.2 / max(length(slope), 1e-4)), normal);
 }
+// Creases of worn cloth, from 0 to 1: rounded crests that run out into flat
+// ground.
+float creases(vec3 p) {
+  p += 0.9 * vec3(noise3(p * 0.6 + 11.0), noise3(p * 0.6 + 23.0), noise3(p * 0.6 + 37.0));
+  // Slanted, as cloth pulls from one side.
+  p.y += 0.5 * p.x;
+  float broad = (noise3(p) - 0.5) / 0.17, fine = (noise3(p * 1.9 + 5.0) - 0.5) / 0.2;
+  float patches = smoothstep(0.3, 0.7, noise3(p * 0.45 + 51.0));
+  return (0.75 * exp(-broad * broad) + 0.25 * exp(-fine * fine)) * patches;
+}
 // Scattered round spots: at most one per cell of a grid, sliced by the skin.
 float skinSpots(vec3 p, float cell, float chance, vec2 radii, float softness, float footprint) {
   vec3 q = p / cell;
@@ -988,6 +1003,17 @@ vec3 irisStroma(float u, float angle, float pixelAngle) {
   }
   return mix(stroma, vec3(0.04, 0.026, 0.017), (1.0 - smoothstep(0.0, 0.07, u)) * 0.85);
 }
+float deepSkin() {
+  return 1.0 - smoothstep(0.08, 0.45, uSkinLightness);
+}
+
+// The fairest skin still has blood under it, since white alone is porcelain,
+// and deep skin is warm. The same on the face and on the body.
+vec3 skinWarmth() {
+  vec3 fair = mix(vec3(1.0), vec3(1.0, 0.925, 0.86), smoothstep(0.55, 1.0, uSkinLightness));
+  return fair * mix(vec3(1.0), vec3(1.16, 1.0, 0.86), deepSkin());
+}
+
 // Off-white sclera with a warm tint, pinker towards the canthi, darker away
 // from the cornea, with faint vessels (ridged noise, faded when sub-pixel).
 vec3 scleraAlbedo(int eye, vec3 d, float polar, float footprint) {
@@ -999,7 +1025,7 @@ vec3 scleraAlbedo(int eye, vec3 d, float polar, float footprint) {
   if (uSkinDetail2.z > 0.5) {
     // Never paper white: a little red everywhere, and more pigment in the
     // eyes of darker skin.
-    sclera *= mix(vec3(0.84, 0.72, 0.60), vec3(1.05, 0.96, 0.89), uSkinLightness);
+    sclera *= mix(vec3(0.70, 0.59, 0.48), vec3(1.05, 0.96, 0.89), uSkinLightness);
     sclera *= 1.0 + vec3(0.03, -0.1, -0.1) * (noise3(d * 5.0 + uIrisOffset.xyx) - 0.3);
   }
   sclera = mix(sclera, sclera * vec3(1.06, 0.8, 0.76), corners * 0.6);
@@ -1167,7 +1193,7 @@ void main() {
       dx *= 1.0 - 0.7 * scan.z;
       dy *= 1.0 - 0.7 * scan.z;
       float scanBase = textureGrad(uSkinRelief, scan.xy, scanX, scanY).r;
-      float relief = 1.55 * uSkinScan.y * uSkinPerson.w * scan.z * mix(1.0, 0.2, lip);
+      float relief = 1.8 * uSkinScan.y * uSkinPerson.w * scan.z * mix(1.0, 0.2, lip);
       dx += (textureGrad(uSkinRelief, scan.xy + scanX, scanX, scanY).r - scanBase) * relief;
       dy += (textureGrad(uSkinRelief, scan.xy + scanY, scanX, scanY).r - scanBase) * relief;
       // Pores and creases that the scan is too coarse for.
@@ -1177,7 +1203,7 @@ void main() {
       vec4 shares = vec4(brow, (1.0 - brow) * (1.0 - nose) * (1.0 - chin), nose, chin) * open * mix(0.45, 1.0, front);
       vec2 microAt = vUv * MICRO_TILES + uSkinOwn.xy, microX = dFdx(vUv) * MICRO_TILES, microY = dFdy(vUv) * MICRO_TILES;
       float micro = microRelief(microAt, microX, microY, shares);
-      float pore = 0.13 * uSkinScan.y;
+      float pore = 0.17 * uSkinScan.y;
       dx += (microRelief(microAt + microX, microX, microY, shares) - micro) * pore;
       dy += (microRelief(microAt + microY, microX, microY, shares) - micro) * pore;
       float lipLine = 0.0;
@@ -1221,6 +1247,11 @@ void main() {
       albedo *= mix(vec3(1.0), vec3(0.93, 0.965, 0.975), low * open);
       float around = clamp(max(high, low) + 0.8 * (1.0 - front), 0.0, 1.0);
       albedo *= mix(1.0, 0.84, around * (1.0 - uSkinLightness) * open);
+      albedo *= mix(vec3(1.0), skinWarmth(), open);
+      // The shine of deep skin tells its shape more than its color.
+      float deep = deepSkin() * open;
+      roughness -= 0.06 * deep;
+      specularWeight *= 1.0 + 0.22 * deep;
       // Brightness, redness and shine of the scanned skin.
       albedo *= exp((vec3(0.35) * tone.r + vec3(0.12, -0.16, -0.12) * tone.g) * uSkinScan.z);
       // Spread of the color over the face at that age.
@@ -1429,20 +1460,49 @@ void main() {
       float follicles = mix(noise3(vObject * 2600.0) * 0.7 + noise3(vObject * 900.0) * 0.3, 0.5, smoothstep(0.00022, 0.0007, footprint));
       // Roots are darker than sunlit or bleached lengths.
       vec3 roots = uHair * mix(0.62, 0.36, uSkinDetail2.z * smoothstep(0.03, 0.2, uHair.g));
+      // Between fair hairs the scalp itself is seen, not a dark ground.
+      if (uSkinDetail2.z > 0.5) roots = mix(roots, albedo * 0.62, 0.6 * smoothstep(0.08, 0.3, uHair.g));
       // Where the hair is dense (not on buzz cuts) no skin shows between the roots.
       float dense = smoothstep(0.75, 1.0, density) * step(0.7, uHairPart.w);
       albedo = mix(albedo, roots, clamp(density * mix(uHairPart.w * mix(0.72, 1.18, follicles), 1.0, dense), 0.0, 1.0));
       // The parting: a narrow line of paler, unexposed scalp in the shade of
       // the hair on both sides (darker and less saturated than the face).
       float parting = coverage * (1.0 - part);
-      albedo = mix(albedo, mix(vec3(dot(albedo, vec3(0.299, 0.587, 0.114))), albedo, 0.3) * 0.55, parting * 0.9);
-      roughness = mix(roughness, 0.62, max(density, parting));
-      // ...deep in the shade of the hair walls on both sides of it.
       if (uSkinDetail2.z > 0.5) {
-        // Roots on both sides cover most of it.
-        albedo = mix(albedo, roots, parting * 0.6);
+        // Skin that the sun never sees, with the stubs of single hairs on it.
+        vec3 pale = mix(vec3(dot(albedo, vec3(0.299, 0.587, 0.114))), albedo, 0.75) * 0.74;
+        float stubs = smoothstep(0.5, 0.8, noise3(vTemplate * 1500.0)) * (1.0 - smoothstep(0.0003, 0.0009, footprint));
+        albedo = mix(albedo, mix(pale, roots, 0.3 + 0.5 * stubs), parting * 0.62);
+        occlusion *= 1.0 - 0.3 * parting;
+      } else {
+        albedo = mix(albedo, mix(vec3(dot(albedo, vec3(0.299, 0.587, 0.114))), albedo, 0.3) * 0.55, parting * 0.9);
+        occlusion *= 1.0 - 0.8 * parting;
       }
-      occlusion *= 1.0 - 0.8 * parting;
+      roughness = mix(roughness, 0.62, max(density, parting));
+    } else if (uSkinDetail2.z > 0.5) {
+      // A shaved head: the cut hairs still darken the skin where they grow.
+      vec3 p = vTemplate;
+      float threshold = hairThreshold(vC.y);
+      float forehead = smoothstep(0.02, 0.06, p.z) * smoothstep(0.30, 0.33, p.y);
+      float side = (abs(p.x) - 0.045) / 0.017, middle = p.x / 0.012;
+      float above = vC.x - threshold - (uHairlineShape.x * exp(-side * side) - uHairlineShape.y * exp(-middle * middle)) * forehead;
+      above += (noise3(p * 95.0) - 0.5) * 9.0 + (noise3(p * 420.0) - 0.5) * 6.0;
+      float scalp = smoothstep(-5.0, 19.0, above) * (1.0 - vB.z);
+      // Hair that went with the years leaves a wreath over the ears.
+      float top = smoothstep(18.0, 62.0, above + (noise3(p * 60.0 + 4.0) - 0.5) * 22.0 + 26.0 * smoothstep(0.2, 0.8, vC.y));
+      float grown = scalp * mix(1.0, 0.06, top * smoothstep(0.05, 0.6, uBareCrown));
+      float footprint = max(length(dFdx(vObject)), length(dFdy(vObject)));
+      float dots = smoothstep(0.42, 0.74, noise3(p * 1900.0) * 0.75 + noise3(p * 700.0) * 0.25);
+      dots = mix(dots, 0.42, smoothstep(0.00022, 0.0007, footprint));
+      // Seen through the skin the hair looks blue on fair skin.
+      vec3 shade = mix(min(uHair * 0.5, albedo * 0.45), albedo * vec3(0.52, 0.58, 0.64), 0.55);
+      float uneven = 0.8 + 0.4 * noise3(p * 130.0 + 2.0);
+      albedo = mix(albedo, shade, clamp(grown * uHairPart.w * uneven * mix(0.42, 1.25, dots), 0.0, 0.85));
+      // Tight skin over the bone shines, and more where no hair is left.
+      float bone = smoothstep(4.0, 40.0, above);
+      roughness -= bone * mix(0.15, 0.06, grown * uHairPart.w);
+      albedo *= 1.0 + vec3(0.10, 0.03, 0.0) * (noise3(p * 48.0 + 6.0) - 0.4) * bone;
+      albedo *= 1.0 + vec3(0.05, 0.08, 0.09) * (noise3(p * 210.0 + 3.0) - 0.5) * 2.0 * bone;
     }
 
   } else if (uComponent == 1) {
@@ -1480,6 +1540,8 @@ void main() {
     float iris = 1.0 - smoothstep(irisRadius - 0.0003 - edge, irisRadius + 0.0001 + edge, radial);
     float pupil = 1.0 - smoothstep(pupilRadius - 0.00006 - edge, pupilRadius + 0.00006 + edge, radial);
     albedo = mix(scleraAlbedo(eye, direction, polar, footprint), irisStroma(u, azimuth, detail), iris);
+    // Beside deep skin, eyes as bright as in others would seem to glow.
+    if (uSkinDetail2.z > 0.5) albedo *= mix(1.0, mix(0.62, 1.0, smoothstep(0.0, 0.5, uSkinLightness)), iris);
     albedo = mix(albedo, vec3(0.005, 0.0045, 0.0045), pupil);
     occlusion = eyeOcclusion(eye, vObject);
     // Eyeball vertices hidden under the lids bake to zero AO; interpolated
@@ -1537,6 +1599,8 @@ void main() {
       enamel *= mix(vec3(1.0), vec3(0.62, 0.45, 0.38), gap * 0.7);
       occlusion *= 1.0 - 0.2 * gap;
       vec3 gums = vec3(0.42, 0.16, 0.15) * (0.85 + 0.3 * noise3(vTemplate * 900.0));
+      // Next to dark skin the same enamel would glow like a lamp.
+      enamel *= mix(vec3(0.60, 0.575, 0.54), vec3(0.96, 0.95, 0.92), uSkinLightness);
       albedo = mix(gums, enamel, vA.z) * mix(1.0, 0.5, back) * mix(1.0, 0.62, lower);
       roughness = mix(0.3, 0.15 + 0.05 * noise3(vTemplate * vec3(300.0, 900.0, 300.0)), vA.z);
       specularWeight = mix(1.0, 0.3, back);
@@ -1839,6 +1903,7 @@ void main() {
     if (bareBody) {
       // The tones that the neck has as well.
       albedo *= vec3(0.93, 0.965, 0.975) * mix(0.84, 1.0, uSkinLightness);
+      if (uSkinDetail2.z > 0.5) albedo *= skinWarmth();
       albedo *= 0.965 + 0.07 * (noise3(vObject * 900.0) * 0.6 + noise3(vObject * 180.0) * 0.4);
       vec3 p = vObject + uSkinMottleOffset * 0.1;
       albedo *= 1.0 + vec3(0.10, -0.06, -0.12) * (noise3(p * 34.0) - 0.5);
@@ -2317,6 +2382,31 @@ void main() {
           albedo = mix(albedo, upper * 0.55 + 0.005, throat);
           roughness = mix(roughness, 0.9, throat);
         }
+      }
+      if (!shoe && !band && material != 11) {
+        // Where cloth bunches: inside the elbows and at the end of sleeves,
+        // behind the knees and over the shoes, and around the waist.
+        bool legs = material == 6 || material == 7 || material == 18;
+        float stiff = material == 6 ? 1.25 : material == 7 || material == 15 ? 1.1 : material == 13 || material == 14 || material == 18 ? 0.95 : 0.8;
+        vec3 ways = vec3(20.0, 26.0, 20.0);
+        float bunched = 0.3;
+        if (legs) {
+          ways = vec3(12.0, 27.0, 12.0);
+          float knee = (height - 0.50) / 0.075, ankle = (height - 0.10) / 0.085, groin = (height - 0.86) / 0.07;
+          bunched = 0.16 + 0.55 * exp(-knee * knee) + 0.85 * exp(-ankle * ankle) + 0.5 * exp(-groin * groin);
+        } else if (along > 0.0) {
+          ways = vec3(24.0, 18.0, 15.0);
+          float elbow = (along - 0.27) / 0.07, wrist = (along - 0.43) / 0.05;
+          bunched = (0.25 + 0.7 * exp(-elbow * elbow) + 0.6 * exp(-wrist * wrist)) * smoothstep(0.0, 0.09, along);
+        } else if (along > -0.5) {
+          ways = vec3(14.0, 10.0, 14.0);
+          float waist = (height - 1.02) / 0.10, side = smoothstep(0.08, 0.16, abs(vObject.x));
+          bunched = (0.25 + 0.4 * exp(-waist * waist) + 0.25 * side) * (1.0 - smoothstep(1.2, 1.34, height));
+        }
+        float crease = creases(vObject * ways + uSkinMottleOffset) * bunched * stiff * (1.0 - smoothstep(0.003, 0.008, footprint));
+        relief += 0.0048 * crease;
+        // Their valleys lie in shade, their crests are rubbed paler.
+        albedo *= 1.0 - 0.10 * bunched * stiff + 0.20 * crease;
       }
       float seen = 1.0 - smoothstep(0.0008, 0.0016, footprint);
       if (!band && (!shoe || vEyeMask.x < 0.95 || material == 8)) {

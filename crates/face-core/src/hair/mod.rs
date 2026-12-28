@@ -328,6 +328,7 @@ pub(crate) fn grow(
     }
     if style.varied && detail == Detail::Full {
         stylist.soften_hairline(&mut strands);
+        stylist.fill_edges(&mut strands);
     }
     // Tips fade over about 8 mm: a fixed fraction would thin out long hair.
     let longest = groom.length.iter().copied().fold(0.0, f64::max);
@@ -414,7 +415,7 @@ impl<'a> Stylist<'a> {
         // Drawn with a comb held by hand; the shader bends the scalp alike.
         let bend = if self.style.varied {
             let phase = part.x0 * 9000.0;
-            0.000_9 * (z * 190.0 + phase).sin() + 0.000_5 * (z * 470.0 + 1.7 * phase).sin()
+            0.000_9 * (z * 190.0 + phase).sin() + 0.000_2 * (z * 470.0 + 1.7 * phase).sin()
         } else {
             0.0
         };
@@ -834,6 +835,99 @@ impl<'a> Stylist<'a> {
                 shade: [0.8, 1.0],
             };
             strands.add(false, &points, look, None);
+        }
+    }
+
+    /// Real density where hair is combed away from an edge: the strands that
+    /// cover the scalp elsewhere start there, so nothing lies over it yet.
+    fn fill_edges(&self, strands: &mut StrandBuilder) {
+        const STEPS: usize = 6;
+        const COPIES: u32 = 3;
+        /// Distances (m) from a parting and from the hairline.
+        const PART: f64 = 0.013;
+        const LINE: f64 = 0.013;
+        let groom = self.groom;
+        let swept = matches!(groom.comb, Comb::Bun | Comb::Quiff | Comb::HalfUp);
+        let parted = groom.part != Parting::None;
+        let longest = groom.length.iter().copied().fold(0.0, f64::max);
+        if !(swept || parted)
+            || groom.braids.is_some()
+            || groom.cords.is_some()
+            || groom.curl.is_some()
+            || longest < 25.0
+        {
+            return;
+        }
+        let salt = self.salt ^ 0x3b9a_ca07;
+        for (slot, root) in self.scalp.roots.iter().enumerate() {
+            let [_, y, z] = root.position;
+            let from_part = self.part_distance(root.position);
+            let beside = if parted {
+                (1.0 - smoothstep(0.7 * PART, PART, from_part)) * self.part_weight(y, z)
+            } else {
+                0.0
+            };
+            let above = self.above(root) / 1000.0;
+            let along = if swept || self.style.varied && parted {
+                (1.0 - smoothstep(0.6 * LINE, LINE, above)) * smoothstep(-0.001, 0.005, above)
+            } else {
+                0.0
+            };
+            let wanted = beside.max(along * (1.0 - root.region.nape));
+            if wanted <= 0.0 {
+                continue;
+            }
+            let share = wanted * self.density(root);
+            let (origin, normal) = self.root_frame(root);
+            let (side, group) = (self.side(root.position), self.group(root));
+            for copy in 0..COPIES {
+                let mut random = RandomStream::new(self.seed, slot as u32, salt ^ copy);
+                let [draw, x, y, long, turn, bend, width, shade, lift]: [f64; 9] =
+                    std::array::from_fn(|_| random.next());
+                if draw >= share {
+                    continue;
+                }
+                let flat = |v: Vec3| normalize_or(sub(v, scale(normal, dot(v, normal))), [0.0; 3]);
+                let forward = flat(self.comb(origin, side, group));
+                let across = cross(normal, forward);
+                // Never over to the other side of the parting.
+                let back = if from_part < 0.002 { y * 0.0006 } else { (y - 0.5) * 0.0024 };
+                let start = add(
+                    origin,
+                    add(scale(forward, back), scale(across, (x - 0.5) * 0.0024)),
+                );
+                let total = lerp(0.012, 0.026, long);
+                let step = total / STEPS as f64;
+                let turn = (turn - 0.5) * 0.5;
+                let rise = lerp(0.05, 0.22, lift);
+                let mut point = start;
+                let points: [Vec3; STEPS + 1] = std::array::from_fn(|p| {
+                    if p == 0 {
+                        self.map.keep_outside(&mut point, 0.0, 0.000_02);
+                        return point;
+                    }
+                    let up = normalize_or(sub(point, HEAD_CENTER), normal);
+                    let flow = self.comb(point, side, group);
+                    let flow = normalize_or(sub(flow, scale(up, dot(flow, up))), forward);
+                    let sideways = cross(up, flow);
+                    let u = p as f64 / STEPS as f64;
+                    let stray = turn * (1.0 - u) + (bend - 0.5) * 0.7 * u;
+                    let heading = add(flow, add(scale(sideways, stray), scale(up, rise * (1.0 - u))));
+                    point = add(point, scale(normalize_or(heading, flow), step));
+                    self.map
+                        .keep_outside(&mut point, reach(u * total), 0.000_2 + 0.000_6 * lift);
+                    point
+                });
+                let look = StrandLook {
+                    root: root.vertex(),
+                    random: shade,
+                    kind: KIND_SCALP,
+                    half_width: groom.width / 1000.0 * 0.6 * (0.7 + 0.5 * width),
+                    taper: Taper::Quadratic(0.82),
+                    shade: [0.5, 0.8],
+                };
+                strands.add(false, &points, look, None);
+            }
         }
     }
 
