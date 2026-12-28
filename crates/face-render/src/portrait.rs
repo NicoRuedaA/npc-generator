@@ -46,6 +46,11 @@ const NO_OCCLUSION: i32 = -2;
 /// Largest pixel (m) at which eyelashes are still visible.
 const LASH_PIXEL: f64 = 0.0009;
 
+/// Shortest side (pixels) up to which pictures stay sharp and are drawn once.
+const SMALL: u32 = 320;
+/// Longest side (pixels) up to which pictures are taken at twice the size.
+const TWICE: u32 = 1100;
+
 /// How far (pixels) each take of a picture is moved. Thin hairs only ever
 /// cover the first samples of a pixel, so these have to reach all of it.
 // Off the quarter grid of the four samples in a pixel, so that all sixteen lie
@@ -56,6 +61,10 @@ const TAKES: [[f64; 2]; 4] = [
     [0.28125, 0.09375],
     [-0.03125, 0.28125],
 ];
+/// Longest side (pixels) up to which two takes are enough: at twice the size
+/// they already are thirty-two samples of every pixel.
+const QUICK: u32 = 512;
+const FEW_TAKES: [[f64; 2]; 2] = [[-0.21875, -0.15625], [0.21875, 0.15625]];
 
 pub(crate) struct Samplers {
     pub nearest: wgpu::Sampler,
@@ -391,19 +400,61 @@ impl Renderer {
             height: view.height.clamp(1, limit),
             draft: view.draft,
         };
-        let figure = view.framing == Framing::Figure && limit >= 4096;
+        let figure = view.framing != Framing::Portrait && limit >= 4096;
+        let (least, most) = (view.width.min(view.height), view.width.max(view.height));
+        let twice =
+            model.face.varied && !view.draft && least > SMALL && most <= TWICE.min(limit / 2);
+        let taken = match twice {
+            true => View {
+                width: view.width * 2,
+                height: view.height * 2,
+                ..view
+            },
+            false => view,
+        };
         let targets = match self.targets.take() {
             Some(targets)
-                if (targets.width, targets.height) == (view.width, view.height)
+                if (targets.width, targets.height) == (taken.width, taken.height)
                     && targets.figure == figure =>
             {
                 targets
             }
-            _ => Targets::new(&self.device, view.width, view.height, figure),
+            _ => Targets::new(&self.device, taken.width, taken.height, figure),
         };
-        let portrait = self.draw_into(model, view, &targets);
+        let shifts: &[[f64; 2]] = match twice && most <= QUICK {
+            true => &FEW_TAKES,
+            false => &TAKES,
+        };
+        let portrait = self.draw_into(model, taken, &targets, shifts);
         self.targets = Some(targets);
-        portrait
+        match twice {
+            true => self.shrink(&portrait, [view.width, view.height]),
+            false => portrait,
+        }
+    }
+
+    /// A picture taken at twice the size: hair, lashes and the edges between
+    /// skin and cloth are finer than a pixel.
+    fn shrink(&self, picture: &wgpu::Texture, size: [u32; 2]) -> wgpu::Texture {
+        let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC;
+        let small = texture(&self.device, size, PORTRAIT_FORMAT, 1, usage);
+        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("face shrink"),
+            layout: &self.pipelines.layouts.shrink,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(&picture.create_view(&Default::default())),
+            }],
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let target = small.create_view(&Default::default());
+        let mut pass = color_pass(&mut encoder, &target, LoadOp::Clear(Color::BLACK));
+        pass.set_pipeline(&self.pipelines.shrink);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        self.queue.submit([encoder.finish()]);
+        small
     }
 
     /// Start copying a portrait to main memory.
@@ -411,7 +462,13 @@ impl Renderer {
         Readback::start(&self.device, &self.queue, portrait)
     }
 
-    fn draw_into(&self, model: &FaceModel, view: View, targets: &Targets) -> wgpu::Texture {
+    fn draw_into(
+        &self,
+        model: &FaceModel,
+        view: View,
+        targets: &Targets,
+        shifts: &[[f64; 2]],
+    ) -> wgpu::Texture {
         let FaceModel {
             face,
             occlusion,
@@ -434,7 +491,7 @@ impl Renderer {
         let rim = lens.to_world(setup.rim_direction());
 
         let volume = match (view.framing, standing) {
-            (Framing::Figure, Some(player)) => player.volume,
+            (Framing::Figure | Framing::Film { .. }, Some(player)) => player.volume,
             _ => Volume::HEAD,
         };
 
@@ -551,6 +608,7 @@ impl Renderer {
             ("uRight", 3),
             ("uUp", 3),
             ("uBack", 3),
+            ("uAhead", 2),
             ("uFeet", 8),
             ("uFeetWays", 8),
             ("uDirect", 3),
@@ -559,9 +617,15 @@ impl Renderer {
         ] {
             paper.set(name, &[0.0; 16][..count]);
         }
-        if let (Framing::Figure, Some(player)) = (view.framing, standing) {
+        if let (Framing::Figure | Framing::Film { .. }, Some(player)) = (view.framing, standing) {
             let light = if face.varied { &around.diffuse } else { drawn };
             let turn = |axis: DVec3| lens.to_world(axis).to_array();
+            let ahead = match view.framing {
+                Framing::Film { ahead, .. } => {
+                    ahead.map(|way| f64::from(way) / 1000.0 / player.extent.scale)
+                }
+                _ => [0.0; 2],
+            };
             let feet = player.feet.map(|[x, z, long, _, _]| [x, z, long, 0.0]);
             let ways = player
                 .feet
@@ -573,6 +637,7 @@ impl Renderer {
                 .set("uUp", &turn(DVec3::Y))
                 .set("uBack", &turn(DVec3::Z))
                 .set("uFeet", feet.as_flattened())
+                .set("uAhead", &ahead)
                 .set("uFeetWays", ways.as_flattened())
                 .set("uDirect", &setup.floor_share(key, light))
                 .set(
@@ -588,13 +653,13 @@ impl Renderer {
         let paper = arena.push(&paper);
 
         // Small pictures stay sharp.
-        let blurred = view.width.min(view.height) >= 321;
+        let blurred = view.width.min(view.height) > SMALL;
         // Large ones of new faces are the mean of several, each moved by less
         // than a pixel: hair gets clean edges.
         let fine = face.varied && blurred;
         let takes: Vec<_> = if fine && !view.draft {
-            let count = TAKES.len() as f64;
-            (TAKES.iter().enumerate())
+            let count = shifts.len() as f64;
+            (shifts.iter().enumerate())
                 .map(|(index, &[x, y])| {
                     let moved = DVec3::new(
                         2.0 * x / f64::from(view.width),
@@ -617,6 +682,7 @@ impl Renderer {
         let height = f64::from(view.height);
         // From that far away everything is in focus.
         let depth_of_field = match blurred && view.framing == Framing::Portrait {
+            true if face.varied => [1.0, focus.distance, 0.010 * height, 0.004 * height],
             true => [1.0, focus.distance, 0.015 * height, 0.006 * height],
             false => [0.0; 4],
         };
@@ -664,6 +730,7 @@ impl Renderer {
         finish
             .set("uVignette", &[0.2, 2.4])
             .set("uGrainAmplitude", &[grain])
+            .set("uOpen", &[face.exposure])
             .set_int("uGrainSeed", &[grain_seed(face.seed, view.camera) as i32])
             .set("uDof", &depth_of_field)
             .set("uClip", &lens.range);
@@ -768,7 +835,7 @@ impl Renderer {
                 }],
             });
             let mut pass = color_pass(&mut encoder, &targets.distance, LoadOp::Clear(Color::BLACK));
-            pass.set_pipeline(&self.pipelines.depth_copy);
+            pass.set_pipeline(&self.pipelines.depth_copy[usize::from(face.varied)]);
             pass.set_bind_group(0, &copy, &[]);
             pass.draw(0..3, 0..1);
         }

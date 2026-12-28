@@ -1,6 +1,6 @@
 //! Colors and styles derived from a [`Profile`].
 
-use crate::math::{Vec3, lerp, luminance, round_to, smoothstep, srgb_to_linear};
+use crate::math::{Vec3, lerp, linear_to_srgb, luminance, round_to, smoothstep, srgb_to_linear};
 use crate::random::{Randomizer, hash_seed};
 use crate::{Extra, Feature, Presentation, Profile, Rgb, Strip, Trait, Variation};
 
@@ -50,7 +50,7 @@ fn skin_tone(profile: &Profile) -> Vec3 {
     let tone = ramp(&SKIN_TONES, position.max(0.1));
     // Blood shows through fair skin: without it a face looks like a mask.
     let fair = (1.0 - position / 2.5).clamp(0.0, 1.0);
-    let rosy = [0.0, -0.035, -0.045].map(|channel| channel * fair);
+    let rosy = [0.0, -0.045, -0.040].map(|channel| channel * fair);
     shaded(
         tone,
         1.0 - 0.03 * fair,
@@ -89,11 +89,22 @@ pub(crate) fn hair_color(profile: &Profile) -> Vec3 {
         shaded(color(HAIR_COLORS[index]), 1.25f64.powf(shade), [0.0; 3])
     };
     let warmth = variation.offset(Trait::HairWarmth);
-    shaded(
+    let hair = shaded(
         base,
         1.0,
         [0.12, 0.0, -0.16].map(|channel| channel * warmth),
-    )
+    );
+    copper(hair)
+}
+
+/// The same hair, but not redder than hair is. Light goes through many hairs:
+/// what is a warm red on one of them would be the red of blood where they are
+/// dense. Red hair is copper and brown.
+fn copper(hair: Vec3) -> Vec3 {
+    let [r, g, b] = hair.map(srgb_to_linear);
+    let limited = [r, g.max(0.36 * r), b.max(0.16 * r)];
+    let level = luminance([r, g, b]) / luminance(limited);
+    limited.map(|channel| linear_to_srgb(channel * level.powf(0.6)))
 }
 
 /// Share of the usual hairs that a density stands for: 1 in the middle.
@@ -187,6 +198,8 @@ pub struct HairStyle {
     /// middle comes forward.
     pub(crate) recession: f64,
     pub(crate) peak: f64,
+    /// Height (mm on the average head) that the sideburns come down to.
+    pub(crate) sideburn: f64,
     /// How much single hairs stray from their lock, 0..1.
     pub(crate) frizz: f64,
     /// From straight to wavy, 0..1.
@@ -255,6 +268,7 @@ impl HairStyle {
             mess: 0.0,
             recession: 0.0,
             peak: 0.0,
+            sideburn: 300.0,
             frizz: 0.0,
             waviness: 0.0,
             bare_crown: 0.0,
@@ -272,10 +286,18 @@ impl HairStyle {
             Presentation::Neutral => (5.0, 4.0),
         };
         let age = ((f64::from(profile.age()) - 22.0) / 25.0).clamp(0.0, 1.0);
-        let grown = 1.0 - 0.7 * profile.childhood().min(1.0);
-        self.recession = (recession + older * age) * (0.5 + random.next_f64()) * grown;
-        self.peak = 5.0 * random.next_f64().powi(2);
+        // The hairline of children is low and round; temples come with puberty.
+        let child = profile.childhood().min(1.0);
+        self.recession = (recession + older * age) * (0.5 + random.next_f64());
+        self.recession = lerp(self.recession, -2.0, child);
+        self.peak = 5.0 * random.next_f64().powi(2) * (1.0 - 0.7 * child);
         self.waviness = random.next_f64();
+        let sideburn = match profile.presentation() {
+            Presentation::Masculine => 280.0,
+            Presentation::Feminine => 288.0,
+            Presentation::Neutral => 284.0,
+        };
+        self.sideburn = lerp(sideburn + 8.0 * (random.next_f64() - 0.5), 300.0, child);
         if matches!(self.index, 8 | 15) {
             // Wavy cuts of the catalog.
             self.waviness = 0.5 + 0.5 * self.waviness;
@@ -289,7 +311,7 @@ impl HairStyle {
             [22.0, 11.0, 0.050],
             [40.0, 8.0, 0.072],
         ][usize::from(profile.extra(Extra::Baldness))];
-        self.hairline += hairline;
+        self.hairline += hairline - 2.0 * child;
         self.recession += temples;
         self.bare_crown = crown;
         if crown > 0.0 {
@@ -414,6 +436,8 @@ pub(crate) struct BeardStyle {
     pub varied: bool,
     /// Height (mm) over the mouth where the sideburns end.
     pub sideburns: Option<f64>,
+    /// How far the beard is from that of a grown man: 1 at 16 years, 0 from 22.
+    pub youth: f64,
 }
 
 /// Hair pigment; aging replaces a fraction of the strands with grey ones.
@@ -534,6 +558,11 @@ impl Appearance {
                     _ => [1.0; 3],
                 };
                 let base = [0, 1, 2].map(|k| (beard.base[k] * tone[k]).min(0.85));
+                let base = if variation.is_some() {
+                    copper(base)
+                } else {
+                    base
+                };
                 Pigment { base, ..beard }
             },
             dye: match profile.extra(Extra::Highlights) {
@@ -566,6 +595,7 @@ impl Appearance {
                     3 => Some(2.0),
                     _ => None,
                 },
+                youth: variation.map_or(0.0, |_| 1.0 - smoothstep(15.0, 22.0, age)),
             },
             brow_style,
             freckles: get(Feature::Freckles) == 1,

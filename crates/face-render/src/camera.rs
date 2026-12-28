@@ -5,6 +5,8 @@ use std::f64::consts::PI;
 use glam::dcamera::rh::{proj::opengl::perspective, view::look_at_mat4};
 use glam::{DMat4, DVec3};
 
+use face_core::{Gaze, Profile};
+
 use crate::lighting::Lighting;
 
 /// Point the camera looks at: the middle of the face.
@@ -20,6 +22,16 @@ pub enum Framing {
     Portrait,
     /// Head to toe, for players with a body.
     Figure,
+    /// The same from a camera that does not go up and down with the head: for
+    /// films.
+    Film {
+        /// Centimeters that the picture shows from the ground up.
+        height: u16,
+        /// Millimeters that the player has come ahead when the shutter opens
+        /// and when it closes, with the camera beside them: the ground goes
+        /// back under their feet.
+        ahead: [u32; 2],
+    },
 }
 
 /// Heights (m) that the picture of a figure always shows: players keep their
@@ -56,6 +68,13 @@ impl Framing {
                     (high - low) * 2.65,
                 )
             }
+            Self::Film { height, .. } => {
+                let (ground, scale) = player.map_or((0.0, 1.0), |own| (own.ground, own.scale));
+                let height = f64::from(height) / 100.0 / scale;
+                // A bit of floor in front of the feet.
+                let middle = ground + height * 0.49;
+                (DVec3::new(0.0, middle, 0.0), height * 2.65)
+            }
         }
     }
 
@@ -63,7 +82,7 @@ impl Framing {
     fn range(self) -> [f64; 2] {
         match self {
             Self::Portrait => [0.05, 5.0],
-            Self::Figure => [1.0, 30.0],
+            Self::Figure | Self::Film { .. } => [1.0, 30.0],
         }
     }
 }
@@ -103,6 +122,23 @@ impl Camera {
         lens: 1.0,
     };
 
+    /// For portraits with the clothes of the player.
+    pub const BUST: Self = Self {
+        yaw: 0.209_44,
+        pitch: -0.06,
+        distance: 1.0,
+        lens: 1.0,
+    };
+
+    /// The usual one for the portrait of somebody. New faces have shoulders of
+    /// their own that turn farther away, see [`Self::trunk`].
+    pub fn usual(profile: &Profile) -> Self {
+        match profile.variation() {
+            Some(_) => Self::BUST,
+            None => Self::default(),
+        }
+    }
+
     /// Nearest camera that keeps the head in the picture.
     pub fn clamped(self) -> Self {
         let or = |value: f64, fallback: f64| if value.is_finite() { value } else { fallback };
@@ -114,6 +150,44 @@ impl Camera {
             lens: or(self.lens, default.lens).clamp(0.5, 2.0),
         }
     }
+
+    /// How far (degrees) the trunk of a player turns under the head for a
+    /// portrait with this camera: the shoulders point past it, unless it looks
+    /// from the front or far from the side.
+    pub fn trunk(self) -> i8 {
+        let yaw = self.clamped().yaw.to_degrees();
+        let near = 1.0 - ((yaw.abs() - 25.0) / 20.0).clamp(0.0, 1.0);
+        ((-1.2 * yaw).clamp(-14.0, 14.0) * near).round() as i8
+    }
+
+    /// Where a player looks who looks into this camera, for portraits. From
+    /// too far aside they look ahead.
+    pub fn met(self) -> Gaze {
+        /// Middle between the eyes of an average head.
+        const EYES: DVec3 = DVec3::new(0.0, 0.303, 0.098);
+        let Self {
+            yaw,
+            pitch,
+            distance,
+            lens,
+        } = self.clamped();
+        let place = TARGET + toward(yaw, pitch) * distance * lens - EYES;
+        let side = place.x.atan2(place.z).to_degrees();
+        let up = place.y.atan2(place.x.hypot(place.z)).to_degrees();
+        if side.abs() > 32.0 || up.abs() > 20.0 {
+            return Gaze::Ahead;
+        }
+        Gaze::Toward([side, up].map(|angle| angle.round() as i8))
+    }
+}
+
+/// From the head to the camera.
+fn toward(yaw: f64, pitch: f64) -> DVec3 {
+    DVec3::new(
+        yaw.sin() * pitch.cos(),
+        -pitch.sin(),
+        yaw.cos() * pitch.cos(),
+    )
 }
 
 /// Camera, place and image size of a portrait.
@@ -160,11 +234,7 @@ impl Lens {
             distance,
             lens,
         } = view.camera.clamped();
-        let direction = DVec3::new(
-            yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        );
+        let direction = toward(yaw, pitch);
         let (target, unit) = view.framing.place(player);
         let range = view.framing.range();
         let eye = target + direction * distance * unit * lens;

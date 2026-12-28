@@ -19,7 +19,7 @@ layout(set = 0, binding = 15) uniform texture2DArray tSkinMicro;
 layout(set = 0, binding = 16) uniform sampler sTiles;
 layout(set = 0, binding = 17) uniform texture2DArray tHats;
 // Folds of forehead, brows, eyes and cheeks, a channel for each.
-layout(set = 0, binding = 18) uniform texture2D tWrinkles;
+layout(set = 0, binding = 18) uniform texture2DArray tWrinkles;
 layout(set = 0, binding = 19) uniform texture2DArray tFabrics;
 // Numbers, crests and tattoos.
 layout(set = 0, binding = 20) uniform texture2DArray tMarks;
@@ -30,7 +30,7 @@ layout(set = 0, binding = 22) uniform texture2DArray tGarments;
 #define uGarments sampler2DArray(tGarments, sTiles)
 #define uMarks sampler2DArray(tMarks, sLinear)
 #define uMoreIrises sampler2D(tMoreIrises, sAround)
-#define uWrinkleMap sampler2D(tWrinkles, sLinear)
+#define uWrinkleMap sampler2DArray(tWrinkles, sLinear)
 #define uFabrics sampler2DArray(tFabrics, sTiles)
 #define uAoTexture sampler2D(tOcclusion, sNearest)
 #define uShadowMap sampler2DShadow(tKeyShadow, sCompare)

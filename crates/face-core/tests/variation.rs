@@ -1,8 +1,10 @@
 //! Faces with continuous traits, and their codes.
 
+use std::collections::HashMap;
+
 use face_core::{
-    CodeError, Detail, Expression, FaceGenerator, Feature, Gaze, Presentation, Profile, SkinDetail,
-    SkinRegions, Trait, Variation,
+    CodeError, Detail, Expression, FaceGenerator, Feature, Gaze, Muscles, Presentation, Profile,
+    SkinDetail, SkinRegions, Trait, Variation,
 };
 
 const PRESENTATIONS: [Presentation; 3] = [
@@ -165,8 +167,8 @@ fn neutral_traits_leave_the_classic_shape_and_colors() {
     let share = f64::from(compared) / a.positions.len() as f64;
     // Most vertices of the head are around the eyes and the mouth.
     assert!(share > 0.3, "only {share:.3} compared");
-    // Lids and lips settle, the inside of the lips the most.
-    assert!(moved < 0.009, "{moved}");
+    // Lids and lips settle, and teeth and gums stay behind them.
+    assert!(moved < 0.011, "{moved}");
     // Fair skin is rosier in new faces.
     for (a, b, tolerance) in [
         (a.appearance.skin, b.appearance.skin, 0.05),
@@ -237,7 +239,9 @@ fn default_expressions_are_varied_and_classic_ones_unchanged() {
         assert_eq!(Expression::of(&classic), Expression::ALL[seed as usize % 4]);
         assert_eq!(Gaze::of(&classic), Gaze::Ahead);
     }
-    assert_eq!(seen.len(), Expression::ALL.len());
+    // Nobody laughs or speaks without a reason, such as a pose.
+    assert_eq!(seen.len(), Expression::ALL.len() - 2);
+    assert!(!seen.contains(&Expression::Joyful) && !seen.contains(&Expression::Talking));
     assert!((80..220).contains(&aside), "{aside}");
 }
 
@@ -340,5 +344,95 @@ fn players_have_the_pores_of_different_people() {
         // Large pores are more common where the pores are more visible.
         assert!(large.contains(&share(&people[2..4])), "{people:?}");
         assert!(people.iter().all(|&of| of > count / 20), "{people:?}");
+    }
+}
+
+#[test]
+fn eyes_look_where_they_are_told() {
+    let generator = FaceGenerator::new();
+    for seed in 0..12 {
+        let age = [17, 28, 45, 60][seed as usize % 4];
+        let profile = Profile::new(seed * 71, age, PRESENTATIONS[seed as usize % 3]);
+        let expression = Expression::ALL[seed as usize % 8];
+        for (gaze, side, up) in [
+            (Gaze::Ahead, 0.0, 0.0),
+            (Gaze::Toward([12, -4]), 12.0, -4.0),
+        ] {
+            let face = generator.generate_with(&profile, expression, gaze, Detail::Reduced);
+            for rig in &face.eyes.rigs {
+                let [x, y, z] = rig.axis.map(f64::from);
+                let now = [x.atan2(z), y.atan2(x.hypot(z))].map(f64::to_degrees);
+                let off = (now[0] - side).hypot(now[1] - up);
+                // Those of the model looked up by up to ten degrees.
+                assert!(off < 1.0, "{profile} {expression:?} {gaze:?}: {now:?}");
+            }
+        }
+    }
+}
+
+/// A game mixes the shapes itself, without this library.
+#[test]
+fn shapes_mix_into_expressions() {
+    let generator = FaceGenerator::new();
+    let topology = generator.topology();
+    for profile in [
+        Profile::new(5, 24, Presentation::Feminine),
+        Profile::citizen(9, 71, Presentation::Masculine),
+    ] {
+        let shapes = generator.shapes(&profile);
+        assert!(
+            shapes
+                .iter()
+                .map(|shape| shape.name)
+                .eq(Muscles::names().iter().copied())
+        );
+        let face = |muscles: Muscles| {
+            let own = Expression::Own(muscles);
+            let face = generator.generate_with(&profile, own, Gaze::Ahead, Detail::Full);
+            face.positions
+        };
+        let still = face(Muscles::default());
+        for (name, amount) in [
+            ("lip_corner_puller", 0.5),
+            ("jaw_drop", 0.5),
+            ("eyes_closed", 1.0),
+        ] {
+            let muscles = Muscles::default().with(name, amount).expect("a muscle");
+            let wanted = face(muscles);
+            let mut mixed = still.clone();
+            for shape in &shapes {
+                let share = muscles.get(shape.name) as f32;
+                if share == 0.0 {
+                    continue;
+                }
+                let steps: HashMap<u32, [f32; 3]> = shape.moved.iter().copied().collect();
+                for (point, source) in mixed.iter_mut().zip(&topology.sources) {
+                    if let Some(step) = steps.get(source) {
+                        point
+                            .iter_mut()
+                            .zip(step)
+                            .for_each(|(own, step)| *own += step * share);
+                    }
+                }
+            }
+            // Teeth, tongue and the inside of the lips make way for each other,
+            // which no mix does.
+            let skin = &topology.indices[topology.parts.skin.start as usize..];
+            let skin = &skin[..topology.parts.skin.len()];
+            let farthest = |a: &[[f32; 3]]| {
+                let gap = |&v: &u32| {
+                    let (a, b) = (a[v as usize], wanted[v as usize]);
+                    let square: f32 = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum();
+                    square.sqrt()
+                };
+                // The second field: how much a vertex belongs to the mouth inside.
+                let outside = |&&v: &&u32| topology.fields[v as usize][1] < 13;
+                skin.iter().filter(outside).map(gap).fold(0.0, f32::max)
+            };
+            let (left, whole) = (farthest(&mixed), farthest(&still));
+            println!("{name}: {left} of {whole} m");
+            assert!(whole > 0.003, "{name}: only {whole} m: {profile}");
+            assert!(left < 0.002, "{name}: {left} of {whole} m: {profile}");
+        }
     }
 }

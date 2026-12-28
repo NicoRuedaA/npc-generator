@@ -333,8 +333,8 @@ def quaternion(m):
     return np.array([*v, w])
 
 
-def pose(model, entry):
-    """Turn of every part. The head stands still: the neck makes up for the body."""
+def joint_turns(model, entry):
+    """Rotation of every joint. The head stands still: the neck makes up for the body."""
     names = [str(name) for name in model["joint_names"]]
     at = {name: k for k, name in enumerate(names)}
     parents, places = model["joint_parent_indices"], model["template_joint_positions"].astype(float)
@@ -406,10 +406,17 @@ def pose(model, entry):
             towards = palm if number < 4 else palm * 0.5 + across * 0.8
             axis = np.cross(straight, towards)
             axis /= np.linalg.norm(axis)
-            share = (0.72, 0.95, 1.15, 1.3, 0.45)[number]
+            # A loose fist, or relaxed fingers.
+            share = entry.get("fingers", (0.72, 0.95, 1.15, 1.3, 0.45))[number]
             for step, k in enumerate(finger):
                 bend = (0.8, 1.9, 2.6, 2.6)[step] * entry["curl"] * share
                 turns[k] = turns[hand] @ turn(axis, np.radians(bend))
+    return turns
+
+
+def pose(model, entry):
+    """Turn of every part."""
+    parents, turns = model["joint_parent_indices"], joint_turns(model, entry)
     axes = model["bone_aligned_template_joint_orientations"][:, :, 2]
     result = []
     rig = [model[f"deformation_rig/{name}"] for name in ("control_joint_indices", "twist_driver_indices", "twist_fractions")]

@@ -35,6 +35,9 @@ fn look(profile: &Profile, clothes: Clothes, pose: Pose) -> Look {
         gaze: Gaze::of(profile),
         clothes,
         pose,
+        moment: None,
+        turn: 0,
+        bust: false,
         detail: Detail::Reduced,
     }
 }
@@ -52,7 +55,8 @@ fn the_neck_joins_the_body() {
     for profile in profiles(24).into_iter().chain(citizens(18)) {
         let look = look(&profile, Clothes::Kit, Pose::Standing);
         let figure = bodies.generate_with(&faces, &profile, look);
-        let plain = faces.generate(&profile, Detail::Reduced);
+        // Without the hat, which nobody wears in a match and presses the ears.
+        let plain = faces.generate(&profile.on_the_pitch(), Detail::Reduced);
         // From the jaw up it is the face of the portraits.
         let both = figure.face.positions.iter().zip(&plain.positions);
         for (vertex, (a, b)) in both.enumerate() {
@@ -143,11 +147,13 @@ fn all_clothes_and_poses_work() {
             let sole = shoe.into_iter().flat_map(|shoe| made_of(&figure, shoe));
             let sole = sole.map(|v| mesh.positions[v][1]);
             let sole = f64::from(sole.fold(f32::MAX, f32::min));
-            let ground = match pose {
-                Pose::Jumping => figure.ground + 0.24 / figure.scale,
-                _ => figure.ground,
+            let over = (sole - figure.ground) * figure.scale;
+            let highest = match pose {
+                Pose::Jumping => 0.27,
+                Pose::Running | Pose::Sprinting => 0.12,
+                _ => 0.03,
             };
-            assert!((sole - ground).abs() < 0.03, "{case}: {sole}");
+            assert!((-0.03..highest).contains(&over), "{case}: {over} m");
             // Bare arms start under the sleeves.
             let tops = match clothes {
                 Clothes::Kit => vec![Material::Jersey],
@@ -283,10 +289,103 @@ fn rigs_fit_their_figures() {
                 "point {point} follows {sum}: {profile}"
             );
         }
+        // The parts add nothing but the twist, and follow from the joints.
+        let parts = rig.parts_at(&rig.turns);
+        assert_eq!(parts.len(), rig.parts.len());
+        for (own, wanted) in parts.iter().zip(&rig.part_turns) {
+            let same: f32 = own.iter().zip(wanted).map(|(a, b)| a * b).sum();
+            let apart = 2.0 * same.abs().min(1.0).acos().to_degrees();
+            assert!(apart < 7.0, "{apart} degrees apart: {profile}");
+        }
+        for (joints, parts) in rig.follows.iter().zip(&rig.follows_parts) {
+            let above = parts
+                .iter()
+                .map(|&(part, share)| (rig.parts[part].joint, share));
+            assert!(above.eq(joints.iter().copied()));
+        }
+        let shift = |k: usize| rig.joints[0][k] - rig.rest[0][k];
+        for (own, wanted) in rig.joints_at(&rig.turns).iter().zip(&rig.joints) {
+            let own = std::array::from_fn(|k| own[k] + shift(k));
+            assert!(gap(own, *wanted) < 1e-5, "{profile}");
+        }
         // The points of the head are those of the face.
         for (&vertex, &point) in topology.points.iter().zip(&rig.points) {
             let own = figure.face.positions[vertex as usize].map(f64::from);
             assert!(gap(own, point) < 1e-6, "{profile}");
         }
+    }
+}
+
+#[test]
+fn people_move_without_jumps() {
+    let faces = FaceGenerator::new();
+    let bodies = BodyGenerator::new(&faces);
+    for profile in profiles(3).into_iter().chain(citizens(4)) {
+        let look = look(&profile, Clothes::Street, Pose::Standing);
+        let (_, rig) = bodies.rigged(&faces, &profile, look);
+        for pose in Pose::ALL {
+            let (seconds, loops) = bodies.seconds(&profile, pose);
+            let frames = bodies.motion(&faces, &profile, pose, 60.0);
+            assert_eq!(frames.len(), (seconds * 60.0).round() as usize + 1);
+            let places = |frame: &body_core::Frame| {
+                let mut places = rig.joints_at(&frame.turns);
+                let up = frame.hips - places[0][1];
+                places.iter_mut().for_each(|place| place[1] += up);
+                places
+            };
+            let all: Vec<_> = frames.iter().map(places).collect();
+            let gap = |a: [f64; 3], b: [f64; 3]| {
+                let sum: f64 = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum();
+                sum.sqrt()
+            };
+            for pair in all.windows(2) {
+                for (joint, (&a, &b)) in pair[0].iter().zip(&pair[1]).enumerate() {
+                    // The feet of a sprinter are at 15 m/s when they come ahead.
+                    let fast = gap(a, b) * 60.0;
+                    assert!(
+                        fast < 18.0,
+                        "{pose:?}: joint {joint} at {fast} m/s: {profile}"
+                    );
+                }
+            }
+            if loops {
+                let (first, last) = (&all[0], &all[all.len() - 1]);
+                for (&a, &b) in first.iter().zip(last) {
+                    assert!(gap(a, b) < 0.002, "{pose:?} jumps {}: {profile}", gap(a, b));
+                }
+            }
+            for places in &all {
+                let ankles = places[58][1].min(places[62][1]);
+                // Over the ground, and near it unless they run or jump.
+                assert!(ankles > 0.02, "{pose:?}: ankle at {ankles} m: {profile}");
+                let flies = matches!(pose, Pose::Running | Pose::Sprinting | Pose::Jumping);
+                assert!(
+                    flies || ankles < 0.20,
+                    "{pose:?}: ankle at {ankles} m: {profile}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn people_walk_and_run_at_real_speeds() {
+    let faces = FaceGenerator::new();
+    let bodies = BodyGenerator::new(&faces);
+    for profile in profiles(3).into_iter().chain(citizens(4)) {
+        let look = look(&profile, Clothes::Street, Pose::Standing);
+        let scale = bodies.wearing(&faces, &profile, look, &[]).scale;
+        let speed = |pose| bodies.speed(&faces, &profile, pose) * scale;
+        let [walk, run, sprint] = [Pose::Walking, Pose::Running, Pose::Sprinting].map(speed);
+        println!("{walk:.2} {run:.2} {sprint:.2} m/s: {profile}");
+        assert!((0.7..2.0).contains(&walk), "walks at {walk} m/s: {profile}");
+        assert!((1.8..5.5).contains(&run), "runs at {run} m/s: {profile}");
+        assert!(
+            (3.0..9.5).contains(&sprint),
+            "sprints at {sprint} m/s: {profile}"
+        );
+        assert_eq!(speed(Pose::Standing), 0.0);
+        let frames = bodies.motion(&faces, &profile, Pose::Walking, 30.0);
+        assert!(frames[0].ahead == 0.0 && frames[1].ahead > 0.0);
     }
 }

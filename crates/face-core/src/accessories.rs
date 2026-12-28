@@ -173,6 +173,20 @@ impl Wearer<'_> {
         }
         result
     }
+
+    /// How far the ears stand out of the head, with room for the hair on them.
+    fn ears(&self, head: &Globe) -> Globe {
+        let mut ears = Globe(vec![0.0; AROUND * UPWARDS]);
+        for (&point, _) in self.points.iter().zip(self.is_ear).filter(|(_, ear)| **ear) {
+            let from = sub(point, HEAD_CENTER);
+            let out = &mut ears.0[Globe::cell(from)];
+            *out = out.max(length(from) - head.at(from) + 0.002);
+        }
+        // The hair comes down from them little by little.
+        let largest = |values: [f64; 5]| values.into_iter().fold(0.0, f64::max);
+        let falling = |values: [f64; 5]| values[0].max(largest(values) * 0.62);
+        ears.spread(largest).spread(falling)
+    }
 }
 
 /// Colors (linear) of metal and of plastic frames.
@@ -513,6 +527,8 @@ pub(crate) struct Cover {
     /// hats have none.
     band: Option<f64>,
     head: Globe,
+    /// How far the ears stand out of the head.
+    ears: Globe,
     /// Middle of the edge of the hat, and the direction out of it.
     middle: Vec3,
     up: Vec3,
@@ -566,6 +582,25 @@ impl Cover {
         self.band.is_none() && self.above(point) > 0.012
     }
 
+    /// A point of an ear that hair hangs over: next to the edge of the hat both
+    /// lie flat on the head, and the ear stands out little by little below it.
+    pub fn tuck(&self, point: Vec3) -> Vec3 {
+        let below = -self.above(point);
+        if self.is_open() || below > 0.03 {
+            return point;
+        }
+        let from = sub(point, HEAD_CENTER);
+        let radius = length(from);
+        let limit = self.head.at(from) + 0.0012 + 0.9 * (below - 0.002).max(0.0);
+        // A soft limit, or the ear would have an edge there.
+        let over = radius - limit;
+        if over <= 0.0 {
+            return point;
+        }
+        let kept = limit + 0.1 * over;
+        add(HEAD_CENTER, scale(from, kept / radius))
+    }
+
     /// Press a point of the hair under the hat.
     pub fn press(&self, point: Vec3) -> Vec3 {
         let above = self.above(point);
@@ -579,7 +614,10 @@ impl Cover {
             Some(half) => 0.0012 + (above.abs() - half).max(0.0) * 1.1,
             None => Self::PRESSED + (-above).max(0.0) * 0.7,
         };
-        let limit = self.head.at(from) + room;
+        // Only what comes out under the edge can lie on the ears.
+        let below = -above - self.band.unwrap_or(0.0);
+        let ears = self.ears.at(from) * smoothstep(-0.002, 0.005, below);
+        let limit = self.head.at(from) + room.max(ears);
         if radius <= limit {
             return point;
         }
@@ -706,6 +744,7 @@ impl Hat {
             hat,
             Cover {
                 band,
+                ears: wearer.ears(&head),
                 head,
                 middle,
                 up,
@@ -803,6 +842,7 @@ impl Hat {
             hat,
             Cover {
                 band,
+                ears: wearer.ears(&head),
                 head,
                 middle,
                 up,

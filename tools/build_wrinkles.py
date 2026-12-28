@@ -4,9 +4,12 @@
 
 Draws them on the average head, from the way they run in anatomy, and moves
 them to the texture layout of the head. Own work, no scans or photographs.
-Writes crates/face-render/data/wrinkles.png, heights with valleys below 128:
-red the forehead, green between the brows, blue next to the eyes, alpha from
-the nose around the mouth and on the cheeks.
+Writes crates/face-render/data/wrinkles.png, heights with valleys below 128.
+Upper half: red the forehead, green between the brows, blue next to the eyes,
+alpha from the nose around the mouth and on the cheeks. Lower half, what only
+the years bring: red the upright lines around the lips, green the cheeks, blue
+the thin skin around the eyes, alpha the finer lines of the forehead and those
+from the corners of the mouth down.
 """
 
 import json
@@ -98,9 +101,8 @@ def path(points, x, y):
     return best * side, along
 
 
-def main(preview):
-    picture, found, marks = places()
-    x, y, z = np.moveaxis(picture, -1, 0)
+def expressions(picture, marks):
+    x, y, _ = np.moveaxis(picture, -1, 0)
     channels = [np.zeros((SIDE, SIDE)) for _ in range(4)]
     brow = np.mean([marks[k] for k in (19, 24)], 0)
     root = np.mean([marks[k] for k in (21, 22)], 0)
@@ -159,20 +161,113 @@ def main(preview):
         distance, along = path(line, x + 0.8 * noise(150 + side, (y, x * 0.2), 9), y)
         channels[3] += fold(distance, 0.8, 2.2) * 0.35 * np.sin(np.pi * np.clip(along, 0, 1)) * (np.abs(distance) < 9)
 
-    result = np.stack(channels, -1)
-    result[~found] = 0
-    # Nothing sharper than the picture can show.
-    result = gaussian_filter(result, (0.8, 0.8, 0))
-    print("range of each channel", result.min((0, 1)).round(2), result.max((0, 1)).round(2))
-    data = np.clip(np.round(128 + 127 * np.clip(result, -1, 1)), 0, 255).astype(np.uint8)
+    return np.stack(channels, -1)
+
+
+def broken(seed, at, scale, share):
+    """Where a line can be seen: fine lines are never whole."""
+    return np.clip(0.5 + 1.1 * (noise(seed, at, scale) + share), 0, 1)
+
+
+def years(picture, marks):
+    x, y, z = np.moveaxis(picture, -1, 0)
+    channels = [np.zeros((SIDE, SIDE)) for _ in range(4)]
+    brow = np.mean([marks[k] for k in (19, 24)], 0)
+
+    # Upright lines from the edge of the lips, spread like a fan.
+    left, right = marks[48], marks[54]
+    half = (right[0] - left[0]) / 2
+    middle = (left + right) / 2
+    top = np.mean([marks[k][1] for k in (50, 52)])
+    low = marks[57][1]
+    rng = np.random.default_rng(31)
+    for upper, count in ((True, 13), (False, 10)):
+        for k in range(count):
+            at = -0.92 + 1.84 * (k + rng.uniform(-0.28, 0.28)) / (count - 1)
+            if upper and abs(at) < 0.09:
+                continue
+            px = middle[0] + at * half
+            arch = 1 - abs(at) ** 2.4
+            edge = middle[1] + ((top - middle[1]) if upper else (low - middle[1])) * arch
+            way = 1.0 if upper else -1.0
+            long = rng.uniform(4.5, 9.0) * (1.0 if upper else 0.72)
+            lean = at * (3.2 if upper else 2.2) + rng.uniform(-0.5, 0.5)
+            line = [(px, edge - way * 1.2), (px + 0.45 * lean, edge + way * 0.5 * long), (px + lean, edge + way * long)]
+            distance, along = path(line, x + 0.25 * noise(200 + k + 40 * upper, (y, x * 0.2), 4), y)
+            shape = np.clip(along / 0.12, 0, 1) * (1 - np.clip(along, 0, 1)) ** 0.7
+            channels[0] += fold(distance, 0.42, 0.85) * rng.uniform(0.45, 1.0) * shape * (np.abs(distance) < 5)
+
+    # Cheeks: long, shallow curves that go around the corners of the mouth, and
+    # finer ones across them.
+    for side, (mouth, eye) in enumerate([(48, 36), (54, 45)]):
+        way = -1.0 if side == 0 else 1.0
+        rng = np.random.default_rng(61 + side)
+        b = marks[mouth]
+        # The way over the cheek, which turns to the back.
+        out = way * (x - b[0]) + 0.75 * np.clip(b[2] - z, 0, None)
+        area = step(7, 20, out) * (1 - step(46, 74, out)) * step(-34, -16, y - b[1]) * (1 - step(24, 44, y - b[1]))
+        ring = np.hypot(out + 9, (y - b[1] - 4) * 0.6)
+        for k in range(15):
+            radius = 22 + 3.7 * k + rng.uniform(-0.9, 0.9)
+            line = ring - radius + 1.1 * noise(240 + k + 20 * side, (out, y), 9)
+            seen = broken(260 + k + 20 * side, (out, y), 7, -0.35)
+            channels[1] += fold(line, 0.6, 1.35) * area * seen * rng.uniform(0.4, 0.8) * (np.abs(line) < 4)
+        for k in range(24):
+            slope = -0.6
+            line = (y - b[1] + 34 - 4.0 * k) - slope * out + 1.6 * noise(280 + k + 30 * side, (out, y), 8)
+            line = line / np.hypot(1, slope)
+            seen = broken(340 + k + 30 * side, (out, y), 5, -0.55)
+            channels[1] += fold(line, 0.5, 1.1) * area * seen * rng.uniform(0.25, 0.5) * (np.abs(line) < 3)
+
+        # Crepe under the eye, and more rays on the temple.
+        corner, inner = marks[eye], marks[39 if side == 0 else 42]
+        cx = (corner[0] + inner[0]) / 2 + way * 3
+        for k in range(9):
+            line = marks[41 if side == 0 else 46][1] - 3.0 - 1.75 * k + (0.021 - 0.0008 * k) * (x - cx) ** 2
+            line = y - line + 0.45 * noise(430 + k + 20 * side, (x, y * 0.3), 5)
+            seen = broken(470 + k + 20 * side, (x, y * 0.4), 5, 0.1)
+            here = np.exp(-(((x - cx) / (11 + 0.7 * k)) ** 4)) * (1 - 0.06 * k)
+            channels[2] += fold(line, 0.34, 0.75) * seen * here * 0.55 * (np.abs(line) < 4)
+        for k in range(9):
+            angle = np.radians(52 - 13.5 * k + rng.uniform(-3, 3))
+            start, long = 9 + rng.uniform(0, 4), 13 + rng.uniform(-3, 5)
+            points = [(corner[0] + way * (start + t * long) * np.cos(angle), corner[1] + (start + t * long) * np.sin(angle) - 3.0 * t * t) for t in (0, 0.5, 1)]
+            distance, along = path(points, x, y)
+            channels[2] += fold(distance, 0.4, 0.95) * rng.uniform(0.35, 0.7) * np.sin(np.pi * np.clip(along, 0, 1)) ** 0.8 * (np.abs(distance) < 5)
+
+        # From the corner of the mouth to the jaw.
+        line = [(b[0] + way * 2.5, b[1] - 3), (b[0] + way * 6.0, b[1] - 11), (b[0] + way * 7.0, b[1] - 20), (b[0] + way * 5.5, b[1] - 27)]
+        distance, along = path(line, x + 0.6 * noise(510 + side, (y, x * 0.2), 9), y)
+        channels[3] += fold(distance, 0.95, 2.4) * 0.9 * np.sin(np.pi * np.clip(0.12 + 0.88 * along, 0, 1)) ** 0.8 * (np.abs(distance) < 11)
+
+    # Finer lines between those of the forehead.
+    for k in range(9):
+        rng = np.random.default_rng(520 + k)
+        line = brow[1] + 7.5 + 4.1 * k + 2.4 * np.cos(x / 13.5) - (np.abs(x) / 42) ** 2.5 * 5 + 1.6 * noise(530 + k, (x, y * 0.2), 12)
+        seen = broken(550 + k, (x, y * 0.3), 7, -0.1) * (1 - step(30, 48, np.abs(x)))
+        channels[3] += fold(y - line, 0.4, 0.9) * seen * rng.uniform(0.35, 0.65) * (np.abs(y - line) < 5)
+    return np.stack(channels, -1)
+
+
+def main(preview):
+    picture, found, marks = places()
+    sheets = []
+    for result in (expressions(picture, marks), years(picture, marks)):
+        result[~found] = 0
+        sheets.append(sheet(result))
+    data = np.concatenate(sheets, 0)
     Image.fromarray(data, "RGBA").save(OUTPUT, optimize=True)
     print(OUTPUT.name, OUTPUT.stat().st_size // 1024, "KiB")
     if preview:
-        tiles = [Image.fromarray(data[..., k]) for k in range(4)]
-        sheet = Image.new("L", (SIDE * 2, SIDE * 2))
-        for k, tile in enumerate(tiles):
-            sheet.paste(tile, (k % 2 * SIDE, k // 2 * SIDE))
-        sheet.resize((SIDE, SIDE)).save(preview)
+        rows = [np.concatenate([data[:SIDE, :, k], data[SIDE:, :, k]], 1) for k in range(4)]
+        Image.fromarray(np.concatenate(rows, 0)).resize((SIDE, SIDE * 2)).save(preview)
+
+
+def sheet(result):
+    # Nothing sharper than the picture can show.
+    result = gaussian_filter(result, (0.8, 0.8, 0))
+    print("range of each channel", result.min((0, 1)).round(2), result.max((0, 1)).round(2))
+    return np.clip(np.round(128 + 127 * np.clip(result, -1, 1)), 0, 255).astype(np.uint8)
 
 
 if __name__ == "__main__":

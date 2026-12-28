@@ -19,23 +19,30 @@ mod cloth;
 mod data;
 mod garment;
 mod math;
+mod motion;
 mod piece;
 mod shoes;
 mod stance;
 mod street;
+mod sway;
+mod twist;
 mod wardrobe;
 
 use face_core::{
-    Detail, Expression, Extra, Face, FaceGenerator, Gaze, Mesh, Neck, Profile, smooth_normals,
+    Detail, Expression, Extra, Face, FaceGenerator, Gaze, Measure, Mesh, Neck, Profile,
+    smooth_normals,
 };
 
-use anatomy::Anatomy;
+use anatomy::{Anatomy, Stride};
+use cloth::{Support, part};
 use data::Data;
 use math::{Transform, Vec3};
 use stance::Stance;
+use sway::Sway;
 use wardrobe::{Wardrobe, Wearer};
 
 pub use garment::{Fit, Garment, GarmentKind, Worn};
+pub use twist::Part;
 pub use wardrobe::{Clothes, Material};
 
 /// How a player stands. Read off animations by `tools/fit_body.py`.
@@ -90,6 +97,42 @@ impl Pose {
         }
     }
 
+    /// The face that somebody makes in this pose: nobody celebrates without
+    /// joy, or runs without effort. The others wear their usual one.
+    pub fn expression(self, profile: &Profile) -> Expression {
+        let usual = Expression::of(profile);
+        if profile.variation().is_none() {
+            return usual;
+        }
+        let grim = matches!(
+            usual,
+            Expression::Angry | Expression::Sad | Expression::Tired
+        );
+        match self {
+            Self::Celebrating => Expression::Joyful,
+            // As for a header.
+            Self::Jumping => Expression::Alert,
+            Self::Talking => Expression::Talking,
+            Self::Waving => Expression::Smile,
+            Self::Sprinting | Self::Guarding => Expression::Focused,
+            Self::Running | Self::Walking if grim => Expression::Focused,
+            _ => usual,
+        }
+    }
+
+    /// How much longer than on the average body the movement takes: legs swing,
+    /// and bodies fall, in the time that goes with their length, so children
+    /// take more steps.
+    fn pace(self, profile: &Profile) -> f64 {
+        const AVERAGE: f64 = 172.0;
+        match self {
+            Self::Walking | Self::Running | Self::Sprinting | Self::Jumping => {
+                (f64::from(profile.physique().get(Measure::Height)) / AVERAGE).sqrt()
+            }
+            _ => 1.0,
+        }
+    }
+
     /// How far (m) the feet are over the ground.
     const fn lift(self) -> f64 {
         match self {
@@ -106,6 +149,16 @@ pub struct Look {
     pub gaze: Gaze,
     pub clothes: Clothes,
     pub pose: Pose,
+    /// How long (ms) the player has been moving, or `None` for the pose alone:
+    /// see [`BodyGenerator::seconds`].
+    pub moment: Option<u16>,
+    /// How far (degrees) the trunk is turned under the head, towards the left
+    /// hand of the player: whoever looks at a camera rarely stands squarely in
+    /// front of it.
+    pub turn: i8,
+    /// Only what a picture of head and shoulders shows, which takes less time:
+    /// no trousers and no shoes.
+    pub bust: bool,
     pub detail: Detail,
 }
 
@@ -143,6 +196,12 @@ pub struct Rig {
     pub joints: Vec<[f64; 3]>,
     /// Turn of the joints from the rest to the pose (quaternion x, y, z, w).
     pub turns: Vec<[f32; 4]>,
+    /// Upper arms, forearms, thighs and shins twist along their length: these
+    /// are the parts of the skeleton that the skin really follows. The first
+    /// ones are the joints. See [`Self::parts_at`].
+    pub parts: Vec<Part>,
+    /// Turn of every part in the pose.
+    pub part_turns: Vec<[f32; 4]>,
     /// Points of the skin in the pose: those of the head, then the body.
     pub points: Vec<[f64; 3]>,
     /// Distance along the arm and height over the ground on the average body.
@@ -150,9 +209,52 @@ pub struct Rig {
     /// Joints that every point follows, and how much. Empty from the jaw up,
     /// where all goes with the head.
     pub follows: Vec<Vec<(usize, f32)>>,
+    /// The same over the parts, for skeletons that have them.
+    pub follows_parts: Vec<Vec<(usize, f32)>>,
     /// How much the points of the head go with it; the rest of the way they go
     /// with `follows`.
     pub share: Vec<f32>,
+}
+
+/// What the skeleton of somebody does at a moment.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    /// Turn of the joints in space, as [`Rig::turns`].
+    pub turns: Vec<[f32; 4]>,
+    /// Height of the hips over the ground, in the units of the mesh: the rest
+    /// of the places follow from the turns, see [`Rig::joints_at`].
+    pub hips: f64,
+    /// How far they have come ahead (positive z) since the start, in the same
+    /// units: whoever walks or runs that far does not slide over the ground.
+    pub ahead: f64,
+}
+
+impl Rig {
+    /// Turn of every part when the joints turn like that in space.
+    pub fn parts_at(&self, turns: &[[f32; 4]]) -> Vec<[f32; 4]> {
+        let turns: Vec<[f64; 4]> = turns.iter().map(|turn| turn.map(f64::from)).collect();
+        let parts = twist::spread(&self.parts, &self.parents, &self.rest, &turns);
+        let narrow = parts.iter().map(|turn| turn.map(|value| value as f32));
+        narrow.collect()
+    }
+
+    /// Where the joints are with these turns, and the hips where they are at
+    /// rest.
+    pub fn joints_at(&self, turns: &[[f32; 4]]) -> Vec<[f64; 3]> {
+        let mut places: Vec<[f64; 3]> = Vec::with_capacity(self.rest.len());
+        for (joint, &rest) in self.rest.iter().enumerate() {
+            let place = match self.parents[joint] {
+                Some(parent) => {
+                    let bone = math::sub(rest, self.rest[parent]);
+                    let turn = turns[parent].map(f64::from);
+                    math::add(places[parent], math::turned(turn, bone))
+                }
+                None => rest,
+            };
+            places.push(place);
+        }
+        places
+    }
 }
 
 /// Makes bodies. Building one takes a moment, so share it.
@@ -204,7 +306,8 @@ impl BodyGenerator {
         }
     }
 
-    /// A player with its default expression and gaze, in full detail.
+    /// A player with the expression of the pose and its default gaze, in full
+    /// detail.
     pub fn generate(
         &self,
         faces: &FaceGenerator,
@@ -213,10 +316,13 @@ impl BodyGenerator {
         pose: Pose,
     ) -> Figure {
         let look = Look {
-            expression: Expression::of(profile),
+            expression: pose.expression(profile),
             gaze: Gaze::of(profile),
             clothes,
             pose,
+            moment: None,
+            turn: 0,
+            bust: false,
             detail: Detail::Full,
         };
         self.generate_with(faces, profile, look)
@@ -255,27 +361,31 @@ impl BodyGenerator {
     ) -> (Figure, Rig) {
         let look = Look {
             pose: Pose::Standing,
+            moment: None,
+            turn: 0,
+            bust: false,
             ..look
         };
         let (figure, points, _) = self.dressed(faces, profile, look, garments, true);
         let (profile, garments) = Self::outfit(profile, look, garments);
         let Bare { anatomy, shift, .. } = self.bare(faces, &profile, look, &garments, true);
         let (_, turns, places) = anatomy.neutral(&self.data);
-        let mut own = vec![[0.0, 0.0, 0.0, 1.0]; places.len()];
-        for (&joint, &turn) in self.data.parts.iter().zip(&turns) {
-            // Some joints have a second part, for the twist.
-            if own[joint] == [0.0, 0.0, 0.0, 1.0] {
-                own[joint] = turn;
-            }
-        }
-        let follows = self.numbers.iter().map(|&number| {
-            let Some((parts, shares)) = self.data.follows.get(number as usize) else {
-                return Vec::new();
-            };
-            (parts.iter().zip(shares))
-                .filter(|(_, share)| **share > 0)
-                .map(|(&part, &share)| (self.data.parts[part as usize], f32::from(share) / 255.0))
-                .collect()
+        let own = twist::gathered(&self.data.twists, &anatomy.joints, &turns);
+        let follows_parts: Vec<Vec<(usize, f32)>> = (self.numbers.iter())
+            .map(|&number| {
+                let Some((parts, shares)) = self.data.follows.get(number as usize) else {
+                    return Vec::new();
+                };
+                (parts.iter().zip(shares))
+                    .filter(|(_, share)| **share > 0)
+                    .map(|(&part, &share)| (part.into(), f32::from(share) / 255.0))
+                    .collect()
+            })
+            .collect();
+        let follows = follows_parts.iter().map(|parts| {
+            let joints = parts.iter();
+            let joints = joints.map(|&(part, share)| (self.data.parts[part], share));
+            joints.collect()
         });
         let rig = Rig {
             parents: self.data.parents.clone(),
@@ -284,13 +394,140 @@ impl BodyGenerator {
                 .iter()
                 .map(|&place| math::add(place, shift))
                 .collect(),
-            turns: own,
+            turns: (own.iter())
+                .map(|turn| turn.map(|value| value as f32))
+                .collect(),
+            parts: self.data.twists.clone(),
+            part_turns: turns,
             points,
             places: self.data.places.clone(),
             follows: follows.collect(),
+            follows_parts,
             share: self.data.share.clone(),
         };
         (figure, rig)
+    }
+
+    /// The movement of a pose as this person does it, for the skeleton of
+    /// [`Self::rigged`]: so many frames a second (`rate`) from the start to the
+    /// end of it, see [`Self::seconds`].
+    pub fn motion(
+        &self,
+        faces: &FaceGenerator,
+        profile: &Profile,
+        pose: Pose,
+        rate: f64,
+    ) -> Vec<Frame> {
+        let anatomy = Anatomy::of(&self.data, profile, faces.head_ends(profile));
+        let motion = &self.data.motions[pose as usize];
+        let (seconds, _) = self.seconds(profile, pose);
+        let count = (seconds * rate).round().max(1.0) as usize;
+        // Of the movement of the average body.
+        let moments: Vec<f64> = (0..=count)
+            .map(|k| motion.seconds * k as f64 / count as f64)
+            .collect();
+        let soles = anatomy.soles(&self.data);
+        let frames = anatomy.moving(&self.data, pose, profile, &moments);
+        let speed = self.speed_of(&anatomy, pose, profile) * pose.pace(profile);
+        (frames.iter().zip(&moments))
+            .map(|(turns, &moment)| {
+                let own = twist::gathered(&self.data.twists, &anatomy.joints, turns);
+                let own: Vec<[f32; 4]> = (own.iter())
+                    .map(|turn| turn.map(|value| value as f32))
+                    .collect();
+                let places = anatomy.places(&self.data, turns);
+                let lowest = (soles.iter())
+                    .map(|&(joint, sole)| {
+                        let way = math::turned(own[joint].map(f64::from), sole);
+                        places[joint][1] + way[1]
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                Frame {
+                    turns: own,
+                    hips: places[0][1] - lowest + motion.lift(moment) * anatomy.size,
+                    ahead: speed * moment,
+                }
+            })
+            .collect()
+    }
+
+    /// How fast somebody comes ahead in a pose, in the units of the mesh per
+    /// second: 0 for all but walking and running.
+    pub fn speed(&self, faces: &FaceGenerator, profile: &Profile, pose: Pose) -> f64 {
+        let anatomy = Anatomy::of(&self.data, profile, faces.head_ends(profile));
+        self.speed_of(&anatomy, pose, profile)
+    }
+
+    /// The foot that carries somebody stays where it is, so the body goes on as
+    /// fast as that foot goes back under it.
+    fn speed_of(&self, anatomy: &Anatomy, pose: Pose, profile: &Profile) -> f64 {
+        const LOOKS: usize = 96;
+        if !matches!(pose, Pose::Walking | Pose::Running | Pose::Sprinting) {
+            return 0.0;
+        }
+        let motion = &self.data.motions[pose as usize];
+        let step = motion.seconds / LOOKS as f64;
+        let moments: Vec<f64> = (0..=LOOKS).map(|k| step * k as f64).collect();
+        let soles = anatomy.soles(&self.data);
+        let looks: Vec<Vec<[f64; 3]>> = (anatomy.moving(&self.data, pose, profile, &moments))
+            .iter()
+            .map(|turns| {
+                let own = twist::gathered(&self.data.twists, &anatomy.joints, turns);
+                let places = anatomy.places(&self.data, turns);
+                let place = |&(joint, sole): &(usize, [f64; 3])| {
+                    math::add(places[joint], math::turned(own[joint], sole))
+                };
+                soles.iter().map(place).collect()
+            })
+            .collect();
+        let mut speeds: Vec<f64> = (looks.windows(2).zip(&moments))
+            .filter(|(_, moment)| motion.lift(**moment) < 0.002)
+            .filter_map(|(pair, _)| {
+                let lowest = (0..soles.len()).min_by(|&a, &b| {
+                    let height = |k: usize| pair[0][k][1] + pair[1][k][1];
+                    height(a).total_cmp(&height(b))
+                })?;
+                Some((pair[0][lowest][2] - pair[1][lowest][2]) / step)
+            })
+            .collect();
+        speeds.sort_by(f64::total_cmp);
+        let middle = speeds.get(speeds.len() / 2).copied().unwrap_or(0.0);
+        middle.max(0.0) / pose.pace(profile)
+    }
+
+    /// What the head of somebody who moves does to long hair at a moment (s) of
+    /// the movement of the average body.
+    fn sway(&self, anatomy: &Anatomy, pose: Pose, profile: &Profile, moment: f64) -> Sway {
+        const LOOKS: usize = 40;
+        let motion = &self.data.motions[pose as usize];
+        let last = if motion.loops { LOOKS } else { LOOKS - 1 };
+        let step = motion.seconds / last as f64;
+        let moments: Vec<f64> = (0..LOOKS).map(|k| step * k as f64).collect();
+        let soles = anatomy.soles(&self.data);
+        // Over the lowest place of the feet, which are on the ground.
+        let heights: Vec<f64> = (anatomy.moving(&self.data, pose, profile, &moments).iter())
+            .zip(&moments)
+            .map(|(turns, &moment)| {
+                let own = twist::gathered(&self.data.twists, &anatomy.joints, turns);
+                let places = anatomy.places(&self.data, turns);
+                let ground = (soles.iter())
+                    .map(|&(joint, sole)| places[joint][1] + math::turned(own[joint], sole)[1])
+                    .fold(f64::INFINITY, f64::min);
+                let lift = motion.lift(moment) * anatomy.size;
+                (places[data::joint::HEAD][1] - ground + lift) * anatomy.unit
+            })
+            .collect();
+        let pace = pose.pace(profile);
+        let ways = sway::swing(&heights, step * pace, motion.loops);
+        let speed = self.speed_of(anatomy, pose, profile) * anatomy.unit;
+        Sway::at(&ways, step * pace, moment * pace, motion.loops, speed)
+    }
+
+    /// How long (s) the movement of a pose takes somebody, and whether it goes
+    /// on from its start again.
+    pub fn seconds(&self, profile: &Profile, pose: Pose) -> (f64, bool) {
+        let motion = &self.data.motions[pose as usize];
+        (motion.seconds * pose.pace(profile), motion.loops)
     }
 
     /// What somebody really wears of some garments, and the clothes that go with
@@ -373,6 +610,7 @@ impl BodyGenerator {
 
         let stance = (look.pose == Pose::Standing && !neutral).then(|| Stance::of(profile));
         let wearer = Wearer {
+            bust: look.bust,
             touching: [0, 1].map(|side| stance.is_some_and(|stance| stance.touches(side))),
             data: &self.data,
             anatomy: &anatomy,
@@ -386,18 +624,213 @@ impl BodyGenerator {
             above_collar: &|point| face.bust.above_collar(point),
             fine: look.detail == Detail::Full,
             printed: profile.has_extras(),
+            varied: profile.variation().is_some(),
             raised: matches!(look.pose, Pose::Sprinting | Pose::Jumping | Pose::Guarding),
         };
-        let (body, worn) = wearer.dress(&self.wardrobe, profile, look.clothes);
+        let (mut body, worn) = wearer.dress(&self.wardrobe, profile, look.clothes);
+        let mut face = face;
+        if look.turn != 0 {
+            self.turn_trunk(
+                faces,
+                look.turn,
+                joints[data::joint::NECK],
+                &mut body,
+                &mut face,
+            );
+        }
+        if profile.variation().is_some() {
+            Self::open_collar(&mut body, &face);
+        }
+        let lift = match self.moment(profile, look) {
+            _ if neutral => 0.0,
+            None => look.pose.lift() / anatomy.unit,
+            Some(seconds) => self.data.motions[look.pose as usize].lift(seconds) * anatomy.size,
+        };
+        if let (Some(_), Some(seconds), false) =
+            (profile.variation(), self.moment(profile, look), neutral)
+        {
+            self.sway(&anatomy, look.pose, profile, seconds)
+                .apply(&mut face, anatomy.unit);
+        }
         let ground = body.positions.iter().map(|point| f64::from(point[1]));
         let figure = Figure {
-            ground: ground.fold(f64::INFINITY, f64::min) - look.pose.lift() / anatomy.unit,
+            ground: ground.fold(f64::INFINITY, f64::min) - lift,
             scale: anatomy.unit,
             face,
             body,
             worn,
         };
         (figure, points, normals)
+    }
+
+    /// The moment (s) of the movement of the average body that a look shows, if
+    /// it is one of them.
+    fn moment(&self, profile: &Profile, look: Look) -> Option<f64> {
+        let pace = look.pose.pace(profile);
+        let wanted = look.moment.map(|ms| f64::from(ms) / 1000.0 / pace);
+        wanted.or_else(|| Stride::moment(&self.data, look.pose, profile))
+    }
+
+    /// Turns the dressed body around the neck, which twists up to the jaw.
+    fn turn_trunk(
+        &self,
+        faces: &FaceGenerator,
+        degrees: i8,
+        neck: Vec3,
+        body: &mut Mesh,
+        face: &mut Face,
+    ) {
+        let whole = f64::from(degrees).to_radians();
+        let turn = |point: &mut [f32; 3], angle: f64, [x, z]: [f64; 2]| {
+            let (sin, cos) = angle.sin_cos();
+            let (dx, dz) = (f64::from(point[0]) - x, f64::from(point[2]) - z);
+            point[0] = (x + dx * cos + dz * sin) as f32;
+            point[2] = (z + dz * cos - dx * sin) as f32;
+        };
+        let axis = [neck[0], neck[2]];
+        // The skin that the collar touches turns with it, and twists above it,
+        // but the jaw stays, however low it hangs.
+        let height = |point: &[f32; 3]| face.bust.above_collar(point.map(f64::from));
+        let away =
+            |point: &[f32; 3]| f64::from(point[0]).hypot(f64::from(point[2]) - face.bust.collar_z);
+        let around = face.positions.iter().filter(|p| height(p).abs() < 0.008);
+        let mut around: Vec<f64> = around.map(away).collect();
+        around.sort_by(f64::total_cmp);
+        let thick = around.get(around.len() / 2).copied().unwrap_or(0.06);
+        // A chin that hangs low leaves less neck to twist, and less of a turn.
+        let hangs = |p: &&[f32; 3]| {
+            away(p) > thick + 0.022 && height(p) > 0.0 && f64::from(p[2]) > face.bust.collar_z
+        };
+        let room = (face.positions.iter().filter(hangs))
+            .map(height)
+            .fold(0.05, f64::min);
+        let whole = whole * (0.4 + 0.6 * math::smoothstep(0.006, 0.032, room));
+        let top = (room + 0.008).clamp(0.018, 0.050);
+        let along: Vec<f64> = (face.positions.iter())
+            .map(|p| {
+                (1.0 - math::smoothstep(0.006, top, height(p)))
+                    * (1.0 - math::smoothstep(thick + 0.010, thick + 0.026, away(p)))
+            })
+            .collect();
+        (face.bust.turn, face.bust.axis) = (whole, axis);
+        body.positions.iter_mut().for_each(|p| turn(p, whole, axis));
+        body.normals
+            .iter_mut()
+            .for_each(|n| turn(n, whole, [0.0; 2]));
+        for (v, &source) in faces.topology().sources.iter().enumerate() {
+            let own = along[v].max(1.0 - f64::from(self.data.share[source as usize]));
+            if own > 0.0 {
+                turn(&mut face.positions[v], whole * own, axis);
+                turn(&mut face.normals[v], whole * own, [0.0; 2]);
+            }
+        }
+    }
+
+    /// Collars give way where the neck, which does not turn as much as they do,
+    /// would come through them.
+    fn open_collar(body: &mut Mesh, face: &Face) {
+        const BINS: usize = 72;
+        /// How far (m) out of the skin the outer side of the cloth has to be;
+        /// nobody sees the other one. And how far out of the innermost cloth the
+        /// rest moves less, and not at all.
+        const ROOM: f64 = 0.0016;
+        const FREE: [f64; 2] = [0.012, 0.036];
+        let bust = &face.bust;
+        let around = |point: Vec3| {
+            let (x, z) = (point[0], point[2] - bust.collar_z);
+            let turn = (x.atan2(z) / std::f64::consts::TAU).rem_euclid(1.0);
+            (turn * BINS as f64, x.hypot(z))
+        };
+        let near = |k: usize, by: usize| [(k + by) % BINS, (k + BINS - by) % BINS];
+        // How thick the neck is where the collar starts; the jaw is farther out.
+        let points = || face.positions.iter().map(|p| p.map(f64::from));
+        let base = points().filter(|&p| bust.above_collar(p).abs() < 0.008);
+        let mut base: Vec<f64> = base.map(|p| around(p).1).collect();
+        if base.is_empty() {
+            return;
+        }
+        base.sort_by(f64::total_cmp);
+        let jaw = base[base.len() / 2] + 0.020;
+        let mut neck = Support::default();
+        for (point, normal) in points().zip(&face.normals) {
+            let up = bust.above_collar(point);
+            if (-0.02..0.065).contains(&up) && around(point).1 < jaw && normal[1] > -0.4 {
+                neck.add(point, normal.map(f64::from), part::TRUNK);
+            }
+        }
+        // How far (m) out of the skin the collar is, where around it, and how
+        // much it can move: it is sewn on below.
+        let mut deep = [0.0f64; BINS];
+        let mut inner = [f64::INFINITY; BINS];
+        let places: Vec<Option<(f64, f64)>> = (body.positions.iter().zip(&body.normals))
+            .map(|(point, out)| {
+                let point = point.map(f64::from);
+                let up = bust.above_collar(point);
+                if !(0.001..0.090).contains(&up) {
+                    return None;
+                }
+                let (bin, wide) = around(point);
+                // In proportion to the height: the points of both sides of the
+                // cloth are at different ones, and it must not cross itself.
+                let share = ((up - 0.001) / 0.027).min(1.0);
+                let k = bin as usize % BINS;
+                inner[k] = inner[k].min(wide);
+                if let Some((skin, normal)) = neck.below(point, part::TRUNK) {
+                    let way = math::sub(point, skin);
+                    let away = math::dot(way, normal);
+                    // Not what is above the last points of the neck.
+                    let beside = (math::dot(way, way) - away * away).max(0.0).sqrt();
+                    let outer = math::dot(out.map(f64::from), normal) > 0.3;
+                    if outer && away > -0.022 && beside < 0.012 && share > 0.15 {
+                        deep[k] = deep[k].max((ROOM - away) / share.max(0.5)).min(0.018);
+                    }
+                }
+                Some((bin, share))
+            })
+            .collect();
+        if deep == [0.0; BINS] {
+            return;
+        }
+        // Cloth does not bulge at a single point.
+        let own = deep;
+        for (k, deep) in deep.iter_mut().enumerate() {
+            for by in 1..5 {
+                *deep = near(k, by).iter().fold(*deep, |all, &k| all.max(own[k]));
+            }
+        }
+        let own = inner;
+        for (k, inner) in inner.iter_mut().enumerate() {
+            for by in 1..5 {
+                *inner = near(k, by).iter().fold(*inner, |all, &k| all.min(own[k]));
+            }
+            if !inner.is_finite() {
+                *inner = 0.0;
+            }
+        }
+        for _ in 0..12 {
+            for values in [&mut deep, &mut inner] {
+                let own = *values;
+                for (k, value) in values.iter_mut().enumerate() {
+                    let [a, b] = near(k, 1);
+                    *value = 0.5 * own[k] + 0.25 * (own[a] + own[b]);
+                }
+            }
+        }
+        for (point, place) in body.positions.iter_mut().zip(places) {
+            let Some((bin, share)) = place else {
+                continue;
+            };
+            let (first, t) = (bin as usize % BINS, bin.fract());
+            let [deep, inner] = [deep, inner]
+                .map(|values| values[first] + (values[(first + 1) % BINS] - values[first]) * t);
+            let (x, z) = (f64::from(point[0]), f64::from(point[2]) - bust.collar_z);
+            let wide = x.hypot(z);
+            // Both sides of the cloth move together.
+            let left = ((inner + FREE[1] - wide) / (FREE[1] - FREE[0])).clamp(0.0, 1.0);
+            let by = deep * left * share / wide.max(1e-6);
+            point[0] += (x * by) as f32;
+            point[2] += (z * by) as f32;
+        }
     }
 
     /// The shape of a player in a pose, before the clothes.
@@ -421,7 +854,10 @@ impl BodyGenerator {
                 let (pose, _, joints) = anatomy.neutral(&self.data);
                 (pose, joints)
             }
-            false => anatomy.pose(&self.data, look.pose, profile),
+            false => match self.moment(profile, look) {
+                None => anatomy.pose(&self.data, look.pose, profile),
+                Some(seconds) => anatomy.at(&self.data, look.pose, profile, seconds),
+            },
         };
         let posed: Vec<Vec3> = anatomy
             .points
@@ -667,6 +1103,9 @@ mod tests {
             gaze: Gaze::Ahead,
             clothes: Clothes::Kit,
             pose: Pose::Standing,
+            moment: None,
+            turn: 0,
+            bust: false,
             detail: Detail::Reduced,
         };
         let skin = &faces.topology().parts.skin;
@@ -901,6 +1340,9 @@ mod tests {
                             gaze: Gaze::of(profile),
                             clothes,
                             pose,
+                            moment: None,
+                            turn: 0,
+                            bust: false,
                             detail: Detail::Full,
                         };
                         sunk(bodies, faces, profile, look)

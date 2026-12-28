@@ -96,6 +96,8 @@ pub(super) struct HeadMapTable {
     directions: Vec<[f32; 3]>,
     ear: Vec<bool>,
     ear_triangles: Vec<[u32; 3]>,
+    /// The same without the ears, for the hair behind them.
+    bare: Option<Box<HeadMapTable>>,
 }
 
 impl HeadMapTable {
@@ -105,6 +107,16 @@ impl HeadMapTable {
         skin: &[[u32; 3]],
         ear: &[f32],
     ) -> Self {
+        let off_ear = |triangle: &&[u32; 3]| triangle.iter().all(|&v| ear[v as usize] < 0.2);
+        let bare: Vec<[u32; 3]> = triangles.iter().filter(off_ear).copied().collect();
+        let bare = Self::of(positions, &bare, &[], ear);
+        Self {
+            bare: Some(Box::new(bare)),
+            ..Self::of(positions, triangles, skin, ear)
+        }
+    }
+
+    fn of(positions: &[[f32; 3]], triangles: &[[u32; 3]], skin: &[[u32; 3]], ear: &[f32]) -> Self {
         let at = |corners: [u32; 3]| corners.map(|vertex| wide(positions[vertex as usize]));
         let mut seen: Vec<Option<[u32; 3]>> = vec![None; CELLS];
         let mut weights = vec![[0f32; 3]; CELLS];
@@ -170,6 +182,7 @@ impl HeadMapTable {
             triangles: seen,
             weights,
             directions,
+            bare: None,
         }
     }
 
@@ -219,6 +232,8 @@ pub(super) struct HeadMap<'a> {
     exact: Vec<f32>,
     /// Conservative radii: strands never dip into folds or cut through ears.
     safe: Vec<f32>,
+    /// Both of them without the ears.
+    bare: Option<[Vec<f32>; 2]>,
     /// Thickness of the hairstyle (m).
     volume: Vec<f32>,
 }
@@ -244,32 +259,42 @@ pub(super) fn reach(along: f64) -> f64 {
     }
 }
 
+/// Radii that strands can follow without dipping into folds.
+fn conservative(exact: &[f32], ear: &[bool]) -> Vec<f32> {
+    (0..CELLS)
+        .map(|cell| {
+            let (i, j) = (cell % THETA, cell / THETA);
+            let (mut high, mut low) = (0f64, f64::INFINITY);
+            for row in j.saturating_sub(1)..=(j + 1).min(LAMBDA - 1) {
+                for column in [i + THETA - 1, i, i + 1] {
+                    let other = column % THETA + row * THETA;
+                    let radius = f64::from(exact[other]);
+                    high = high.max(radius + if ear[other] { 0.003 } else { 0.0 });
+                    low = low.min(radius);
+                }
+            }
+            (high + 0.3 * (high - low).min(0.01)) as f32
+        })
+        .collect()
+}
+
 impl<'a> HeadMap<'a> {
     /// `volume` gives the hair thickness (m) at a surface point; `drape` lets
-    /// long hair climb over the ears.
+    /// long hair climb over the ears, and `behind` lets hair stay behind them.
     pub fn new(
         table: &'a HeadMapTable,
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
-        drape: bool,
+        [drape, behind]: [bool; 2],
         volume: impl Fn(Vec3) -> f64,
     ) -> Self {
         let exact = table.radii(positions, normals);
-        let mut safe: Vec<f32> = (0..CELLS)
-            .map(|cell| {
-                let (i, j) = (cell % THETA, cell / THETA);
-                let (mut high, mut low) = (0f64, f64::INFINITY);
-                for row in j.saturating_sub(1)..=(j + 1).min(LAMBDA - 1) {
-                    for column in [i + THETA - 1, i, i + 1] {
-                        let other = column % THETA + row * THETA;
-                        let radius = f64::from(exact[other]);
-                        high = high.max(radius + if table.ear[other] { 0.003 } else { 0.0 });
-                        low = low.min(radius);
-                    }
-                }
-                (high + 0.3 * (high - low).min(0.01)) as f32
-            })
-            .collect();
+        let mut safe = conservative(&exact, &table.ear);
+        let bare = table.bare.as_ref().filter(|_| behind).map(|bare| {
+            let exact = bare.radii(positions, normals);
+            let safe = conservative(&exact, &bare.ear);
+            [exact, safe]
+        });
         if drape {
             drape_over_ears(&mut safe, &table.ear);
         }
@@ -283,6 +308,7 @@ impl<'a> HeadMap<'a> {
             table,
             exact,
             safe,
+            bare,
             volume,
         }
     }
@@ -304,12 +330,18 @@ impl<'a> HeadMap<'a> {
         ])
     }
 
-    pub fn radius(&self, lookup: &Lookup, reach: f64) -> f64 {
-        let safe = lookup.read(&self.safe);
+    /// Distance of the surface from the head center, or of the skin `behind`
+    /// the ear.
+    pub fn radius(&self, lookup: &Lookup, reach: f64, behind: bool) -> f64 {
+        let (exact, safe) = match &self.bare {
+            Some([exact, safe]) if behind => (exact, safe),
+            _ => (&self.exact, &self.safe),
+        };
+        let safe = lookup.read(safe);
         if reach >= 1.0 {
             return safe;
         }
-        let exact = lookup.read(&self.exact);
+        let exact = lookup.read(exact);
         exact + (safe - exact) * reach
     }
 
@@ -324,10 +356,10 @@ impl<'a> HeadMap<'a> {
     }
 
     /// Push a point out of the head.
-    pub fn keep_outside(&self, point: &mut Vec3, reach: f64, clearance: f64) {
+    pub fn keep_outside(&self, point: &mut Vec3, reach: f64, clearance: f64, behind: bool) {
         let offset = sub(*point, HEAD_CENTER);
         let r = length(offset);
-        let needed = self.radius(&self.lookup(offset), reach) + clearance;
+        let needed = self.radius(&self.lookup(offset), reach, behind) + clearance;
         if r < needed && r > 0.0 {
             *point = crate::math::add(HEAD_CENTER, scale(offset, needed / r));
         }

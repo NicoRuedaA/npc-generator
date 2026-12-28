@@ -1,6 +1,8 @@
 //! The average body and its shapes, written by `tools/build_body.py`.
 
 use crate::math::{Vec3, add, scale};
+use crate::motion::Motion;
+use crate::twist::{self, Part};
 
 /// Height (m) of the ground under the average body, and of the top of its head.
 pub const GROUND: f64 = -1.30124;
@@ -84,10 +86,14 @@ pub struct Data {
     pub children: [Movement; 4],
     /// Joint that each part of the skeleton turns around.
     pub parts: Vec<usize>,
+    /// The same with how much they twist.
+    pub twists: Vec<Part>,
     /// The parts that each point follows, and how much of 255.
     pub follows: Vec<([u8; 4], [u8; 4])>,
     /// Turn of every part (quaternion) in every pose.
     pub poses: Vec<Vec<[f32; 4]>>,
+    /// How each of them goes on.
+    pub motions: Vec<Motion>,
 }
 
 struct Reader(&'static [u8]);
@@ -142,7 +148,7 @@ impl Data {
             std::array::from_fn(|k| counts[k] as usize);
         let points = active + body;
         // The fields are read in the order of the file.
-        let data = Self {
+        let mut data = Self {
             share: {
                 let bytes = file.bytes(head.next_multiple_of(4));
                 let share = |&byte: &u8| f32::from(byte) / 255.0;
@@ -176,8 +182,11 @@ impl Data {
                 bytes.iter().map(|&[part, share]| (part, share)).collect()
             },
             poses: (0..poses).map(|_| file.numbers(parts)).collect(),
+            twists: Vec::new(),
+            motions: Motion::load(joints),
         };
         assert!(file.0.is_empty(), "body data size");
+        data.twists = twist::parts(&data.parts);
         data
     }
 }

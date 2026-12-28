@@ -20,7 +20,7 @@ vec3 contrast(vec3 x) {
   return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
 vec3 tonemap(vec3 scene) {
-  vec3 x = INSET * (TO_REC2020 * (scene * EXPOSURE));
+  vec3 x = INSET * (TO_REC2020 * (scene * EXPOSURE * uOpen));
   x = clamp((log2(max(x, 1e-10)) + 12.47393) / 16.5, 0.0, 1.0);
   x = contrast(x);
   // A little of the "punchy" look.
@@ -36,6 +36,17 @@ vec3 toSrgb(vec3 linear) {
 float cocAt(ivec2 pixel) {
   ivec2 size = textureSize(uDepth, 0);
   return abs(circleOfConfusion(linearDepth(texelFetch(uDepth, clamp(pixel, ivec2(0), size - 1), 0).r)));
+}
+// No pixel is brighter than all of those around it: a gap of a few samples
+// between the hairs of a beard, with a white collar behind, is a speck.
+vec3 withoutSpecks(ivec2 pixel, vec3 scene) {
+  ivec2 last = textureSize(uColor, 0) - 1;
+  vec3 most = vec3(0.0);
+  for (int k = 0; k < 9; ++k) {
+    if (k == 4) continue;
+    most = max(most, texelFetch(uColor, clamp(pixel + ivec2(k % 3, k / 3) - 1, ivec2(0), last), 0).rgb);
+  }
+  return min(scene, most);
 }
 // The blurred copy is smaller: where its pixels straddle an outline, only those
 // behind it count, or the sharp face would leave a halo around itself.
@@ -57,7 +68,7 @@ void main() {
   // The output is stored top row first.
   ivec2 pixel = ivec2(gl_FragCoord.xy);
   pixel.y = textureSize(uColor, 0).y - 1 - pixel.y;
-  vec3 scene = texelFetch(uColor, pixel, 0).rgb;
+  vec3 scene = withoutSpecks(pixel, texelFetch(uColor, pixel, 0).rgb);
   vec2 size = vec2(textureSize(uColor, 0));
   vec2 uv = (vec2(pixel) + 0.5) / size;
   if (uDof.x > 0.5) {

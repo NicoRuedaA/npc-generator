@@ -92,7 +92,7 @@ impl Stylist<'_> {
     /// Hairs pulled tight over the scalp from both sides into each row.
     pub(super) fn pull_to_rows(&self, strands: &mut StrandBuilder, chance: f64) {
         const STEPS: usize = 4;
-        for (slot, root) in self.scalp.roots.iter().enumerate() {
+        for (slot, root) in self.growth.roots.iter().enumerate() {
             let random = |k: u32| hash_unit(self.seed, slot as u32, self.salt ^ k);
             if self.above(root) < 1.0 || random(21) > chance {
                 continue;
@@ -120,7 +120,7 @@ impl Stylist<'_> {
                     theta.cos() * lambda.cos(),
                     theta.sin() * lambda.cos(),
                 ];
-                let surface = self.map.radius(&self.map.lookup(normal), 1.0);
+                let surface = self.map.radius(&self.map.lookup(normal), 1.0, false);
                 let rise = 0.000_15 + row.half_width * 0.4 * smoothstep(0.45, 1.0, u);
                 match p {
                     0 => origin,
@@ -176,7 +176,7 @@ impl Stylist<'_> {
                 let mut offset = scale(add(around, scale(axis, cos * 0.9)), radius);
                 offset[1] *= 0.9;
                 let mut point = add(bun.center, offset);
-                self.map.keep_outside(&mut point, 1.0, 0.0005);
+                self.map.keep_outside(&mut point, 1.0, 0.0005, false);
                 point
             });
             let visibility = 0.72 + 0.28 * layer;
@@ -211,7 +211,7 @@ impl Stylist<'_> {
                         theta.cos() * lambda.cos(),
                         theta.sin() * lambda.cos(),
                     ];
-                    let surface = self.map.radius(&self.map.lookup(normal), 1.0);
+                    let surface = self.map.radius(&self.map.lookup(normal), 1.0, false);
                     let radius = surface + row.half_width * if braids.loose { 0.32 } else { 0.55 };
                     (add(HEAD_CENTER, scale(normal, radius)), normal)
                 })
@@ -288,7 +288,7 @@ impl Stylist<'_> {
                             let rise = ((2.0 * weave).sin() * row.half_width * 0.28 + sin * spread)
                                 * lerp(0.3, 1.0, grow);
                             let mut point = add(center, add(scale(side, across), scale(up, rise)));
-                            self.map.keep_outside(&mut point, 1.0, 0.0004);
+                            self.map.keep_outside(&mut point, 1.0, 0.0004, false);
                             point
                         })
                         .collect();
@@ -310,7 +310,7 @@ impl Stylist<'_> {
 
     fn nearest_vertex(&self, point: Vec3) -> u32 {
         let gap = |vertex: u32| length(sub(wide(self.head.positions[vertex as usize]), point));
-        self.scalp
+        self.growth
             .roots
             .iter()
             .step_by(7)

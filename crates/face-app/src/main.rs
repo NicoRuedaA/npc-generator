@@ -6,8 +6,9 @@ mod files;
 
 use std::process::ExitCode;
 
+use batch::Shot;
 use bevy_face::face_core::{ADULT, CITIZEN_AGES, MAX_AGE, MIN_AGE};
-use bevy_face::{Camera, Expression, Extra, Gaze, Kit, Lighting, Presentation, Rgb};
+use bevy_face::{Camera, Expression, Extra, Gaze, Kit, Lighting, Muscles, Presentation, Rgb};
 use body_core::{Clothes, Pose};
 
 const HELP: &str = "\
@@ -34,17 +35,30 @@ Batch options:
   --codes <file>     make the faces of a file with one code per line instead
   --size <pixels>    side of the pictures (512)
   --lighting <place> studio, passport, stadium, daylight, overcast or sunset (studio)
-  --expression <e>   neutral, alert, soft, focused, smile, angry, sad or tired (varied)
-  --gaze <direction> ahead, left, right, up or down (mostly ahead)
-  --turn <degrees>   turn around the head; 0 is the front (22)
+  --expression <e>   neutral, alert, soft, focused, smile, angry, sad, tired, joyful or
+                     talking (varied, or that of the pose)
+                     or single muscles, such as smile,eyes_closed_l=1 or
+                     jaw_drop=0.3,lip_pucker=0.5, with the names of OpenXR
+                     (XR_ANDROID_face_tracking)
+  --gaze <direction> ahead, left, right, up or down (into the camera)
+  --turn <degrees>   turn around the head; 0 is the front (12; 22 without a body)
+  --trunk <degrees>  turn of the shoulders under the head, up to 40 to each side
+                     (away from the camera)
   --zoom <factor>    0.6 to 1.4 (1)
   --lens <factor>    0.5 is a close wide lens, 2 a telephoto lens (1)
-  --body <yes|no>    the whole player instead of a portrait (no)
-  --clothes <which>  kit or street, with --body yes (kit; street for a town)
+  --body <which>     yes for the whole player, bust for head and shoulders in
+                     their clothes, no for a plain shirt, which is faster (bust;
+                     no for pictures up to 320 pixels and for SF1 and SF2 codes)
+  --clothes <which>  kit or street (kit; street for a town)
   --wear <names>     garments of the closet, as leather-handbag,tailored-blazer, with
-                     --body yes --clothes street, on those they are made for
+                     --clothes street, on those they are made for
   --pose <pose>      standing, ready, waving, celebrating, talking, walking,
                      running, sprinting, jumping or guarding, with --body yes (standing)
+  --film <seconds>   30 pictures a second of everybody as they move, blink and
+                     talk, in a folder each
+  --takes <count>    how many moments make up each picture of a film: with 8 of
+                     them what moves fast is blurred, and it takes 8 times as
+                     long (1)
   --output <folder>  where to save them (portraits)";
 
 /// `18-35`, or `18` for a range of one, within what there is.
@@ -69,6 +83,27 @@ fn yes(name: &str, text: &str) -> Result<bool, String> {
     }
 }
 
+/// A named expression, single muscles as in `eyes_closed=1,jaw_drop=0.3`, or one
+/// and then the others.
+fn expression(value: &str) -> Result<Expression, String> {
+    let named = |name: &str| Expression::ALL.into_iter().find(|e| e.key() == name);
+    if let Some(found) = named(value) {
+        return Ok(found);
+    }
+    let mut muscles = Muscles::default();
+    for part in value.split(',') {
+        let more = match part.split_once('=') {
+            Some((name, amount)) => (amount.parse().ok())
+                .filter(|amount: &f64| amount.is_finite())
+                .and_then(|amount| muscles.with(name, amount)),
+            None if muscles == Muscles::default() => named(part).map(Expression::muscles),
+            None => None,
+        };
+        muscles = more.ok_or(format!("unknown expression {part}"))?;
+    }
+    Ok(Expression::Own(muscles))
+}
+
 fn color(text: &str) -> Option<Rgb> {
     let text = text.strip_prefix('#').unwrap_or(text);
     let plain = text.len() == 6 && text.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -89,9 +124,13 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
         camera: Camera::default(),
         expression: None,
         gaze: None,
-        body: false,
+        turn: None,
+        shot: None,
         clothes: None,
         pose: Pose::default(),
+        trunk: None,
+        film: None,
+        takes: 1,
         wear: Vec::new(),
     };
     for pair in arguments.chunks(2) {
@@ -151,22 +190,29 @@ fn batch_options(arguments: &[String]) -> Result<batch::Options, String> {
             }
             "--codes" => options.codes = Some(value.into()),
             "--lighting" => options.lighting = value.parse()?,
-            "--expression" => {
-                let found = Expression::ALL.into_iter().find(|e| e.key() == value);
-                options.expression = Some(found.ok_or(format!("unknown expression {value}"))?);
-            }
+            "--expression" => options.expression = Some(expression(value)?),
             "--gaze" => {
                 let found = Gaze::ALL.into_iter().find(|gaze| gaze.key() == value);
                 options.gaze = Some(found.ok_or(format!("unknown gaze {value}"))?);
             }
-            "--turn" => options.camera.yaw = decimal()?.to_radians(),
+            "--film" => options.film = Some(decimal()?),
+            "--takes" => options.takes = decimal()? as usize,
+            "--turn" => options.turn = Some(decimal()?),
             "--zoom" => options.camera.distance = 1.0 / decimal()?,
             "--lens" => options.camera.lens = decimal()?,
-            "--body" => options.body = yes(name, value)?,
+            "--body" => {
+                options.shot = Some(match value.as_str() {
+                    "bust" => Shot::Bust,
+                    "yes" => Shot::Whole,
+                    "no" => Shot::Plain,
+                    _ => return Err(format!("{name}: neither yes, bust nor no: {value}")),
+                });
+            }
             "--clothes" => {
                 let found = Clothes::ALL.into_iter().find(|c| c.key() == value);
                 options.clothes = Some(found.ok_or(format!("unknown clothes {value}"))?);
             }
+            "--trunk" => options.trunk = Some(decimal()?.clamp(-40.0, 40.0) as i8),
             "--wear" => options.wear = value.split(',').map(str::to_owned).collect(),
             "--pose" => {
                 let found = Pose::ALL.into_iter().find(|pose| pose.key() == value);
@@ -262,6 +308,21 @@ mod tests {
         assert!(options.wanted.town);
         assert_eq!(options.wanted.ages, Some((6, 15)));
         assert_eq!(options.clothes, None);
+    }
+
+    #[test]
+    fn a_shot_shows_as_much_as_wanted() {
+        assert_eq!(options("--size 512").unwrap().shot, None);
+        for (value, shot) in [
+            ("no", Shot::Plain),
+            ("bust", Shot::Bust),
+            ("yes", Shot::Whole),
+        ] {
+            let options = options(&format!("--body {value} --trunk -12 --turn 0")).unwrap();
+            assert_eq!(options.shot, Some(shot));
+            assert_eq!((options.trunk, options.turn), (Some(-12), Some(0.0)));
+        }
+        assert!(options("--body half").is_err());
     }
 
     #[test]

@@ -13,12 +13,18 @@ use crate::wardrobe::{Layer, Material, Rim, Wearer};
 /// Marks collars, hoods and cords, which have no ribs. Must match `mesh.frag`.
 pub const PLAIN: f64 = -2.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Collar {
-    /// Folds over, with two points at the front.
-    Folded,
+    /// Folds over, with two points at the front: how far (m) each one goes
+    /// aside, and down.
+    Folded([f64; 2]),
     /// Stands around the neck.
     Standing,
+}
+
+impl Collar {
+    /// Half of the distance (m) between the ends of an open one.
+    pub const GAP: f64 = 0.024;
 }
 
 /// A skirt: heights (m) of waist and hem, and how much wider it gets for every
@@ -136,7 +142,8 @@ impl Wearer<'_> {
         }
     }
 
-    pub(crate) fn sewn_collar(&self, shirt: &Layer, kind: Collar) -> Layer {
+    /// The shirt is open in front if `open` is more than 0.
+    pub(crate) fn sewn_collar(&self, shirt: &Layer, kind: Collar, open: f64) -> Layer {
         let line = self.neckline(shirt);
         let mut collar = self.plain(shirt);
         if line.is_empty() {
@@ -146,14 +153,45 @@ impl Wearer<'_> {
         let count = line.len();
         let step = length(sub(line[1].point, line[0].point));
         let mut across = 0;
-        // Its ends meet at the front.
-        for k in 0..=count {
+        // Its ends meet at the front, or not.
+        let gap = match open > 0.0 {
+            true => (Collar::GAP * 1.04 / step).round() as usize,
+            false => 0,
+        };
+        let mut frames: Vec<[Vec3; 2]> = (0..count)
+            .map(|k| {
+                let along = normalize(sub(
+                    line[(k + 1) % count].point,
+                    line[(k + count - 1) % count].point,
+                ));
+                let out = line[k].out;
+                [along, normalize(sub(out, scale(along, dot(out, along))))]
+            })
+            .collect();
+        if self.varied {
+            // Folds of the shirt do not go on in the stiff collar.
+            for _ in 0..(0.012 / step).powi(2).clamp(2.0, 40.0) as usize {
+                let own = frames.clone();
+                for (k, [along, out]) in frames.iter_mut().enumerate() {
+                    let (before, after) = (own[(k + count - 1) % count], own[(k + 1) % count]);
+                    *along = normalize(lerp(*along, lerp(before[0], after[0], 0.5), 0.5));
+                    let even = lerp(*out, lerp(before[1], after[1], 0.5), 0.5);
+                    *out = normalize(sub(even, scale(*along, dot(even, *along))));
+                }
+            }
+        }
+        // Where the leaf lies on the shirt, before it is on its outside.
+        let mut laid: Vec<Vec<Vec3>> = Vec::new();
+        const LEAF: [(usize, f64); 5] = [
+            (6, 0.0045),
+            (7, 0.0045),
+            (8, 0.0040),
+            (9, 0.0022),
+            (10, 0.0022),
+        ];
+        for k in gap..=count - gap {
             let rim = &line[k % count];
-            let along = normalize(sub(
-                line[(k + 1) % count].point,
-                line[(k + count - 1) % count].point,
-            ));
-            let out = normalize(sub(rim.out, scale(along, dot(rim.out, along))));
+            let [along, out] = frames[k % count];
             let up = {
                 let [a, b, c] = out;
                 let [x, y, z] = along;
@@ -162,7 +200,7 @@ impl Wearer<'_> {
             };
             let neck = normalize(lerp(up, [0.0, 1.0, 0.0], 0.65));
             let flat = normalize([out[0], out[1] * 0.3, out[2]]);
-            let end = k.min(count - k) as f64 * step;
+            let end = (k.min(count - k) - gap) as f64 * step;
             let front = smoothstep(0.085, 0.0, end);
             // Away from the ends, where the points swing apart.
             let away = scale(along, if k * 2 < count { 1.0 } else { -1.0 });
@@ -172,22 +210,36 @@ impl Wearer<'_> {
                 add(add(base, high), add(scale(flat, out_), scale(away, swing)))
             };
             let mut line: Vec<Vec3> = match kind {
-                Collar::Folded => {
+                Collar::Folded(points) => {
                     let stand = 0.030 - 0.010 * front;
-                    let leaf = 0.014 + 0.026 * front.powf(1.4);
-                    let swing = 0.026 * front * front;
+                    let mut leaf = 0.014 + 0.026 * front.powf(1.4);
+                    let mut swing = 0.026 * front * front;
+                    // How far each row of the leaf has gone aside.
+                    let mut aside = [0.05, 0.15, 0.4, 0.62, 0.82];
+                    if self.varied {
+                        // Cut like those of shirts: straight edges that meet in
+                        // a point.
+                        const LONG: f64 = 0.080;
+                        let near = (1.0 - end / LONG).max(0.0);
+                        swing = points[0] * near;
+                        leaf = 0.015 + (points[1] - 0.015) * near.powf(1.12);
+                        let top = stand * 1.08;
+                        let down = |height: f64| (top - height) / (top + leaf);
+                        aside =
+                            [stand * 1.08, stand * 0.95, stand * 0.45, 0.0, -leaf * 0.5].map(down);
+                    }
                     vec![
                         place(0.0, 0.0, 0.0, 0.0),
                         place(stand * 0.5, 0.0, 0.0012, 0.0),
                         place(stand * 0.95, 0.0, 0.0018, 0.0),
-                        place(stand * 1.08, 0.0, 0.0042, swing * 0.05),
-                        place(stand * 0.95, 0.0, 0.0072, swing * 0.15),
-                        place(stand * 0.45, 0.0, 0.0098, swing * 0.4),
-                        place(0.0, 0.0, 0.0098, swing * 0.62),
-                        place(0.0, -leaf * 0.5, 0.0080, swing * 0.82),
+                        place(stand * 1.08, 0.0, 0.0042, swing * aside[0]),
+                        place(stand * 0.95, 0.0, 0.0072, swing * aside[1]),
+                        place(stand * 0.45, 0.0, 0.0098, swing * aside[2]),
+                        place(0.0, 0.0, 0.0098, swing * aside[3]),
+                        place(0.0, -leaf * 0.5, 0.0080, swing * aside[4]),
                         place(0.0, -leaf, 0.0062, swing),
                         place(0.0, -leaf - 0.0004, 0.0046, swing),
-                        place(0.0, -leaf * 0.5, 0.0052, swing * 0.82),
+                        place(0.0, -leaf * 0.5, 0.0052, swing * aside[4]),
                     ]
                 }
                 Collar::Standing => {
@@ -203,18 +255,13 @@ impl Wearer<'_> {
                     ]
                 }
             };
-            if kind == Collar::Folded {
-                for (row, room) in [
-                    (6, 0.0045),
-                    (7, 0.0045),
-                    (8, 0.0040),
-                    (9, 0.0022),
-                    (10, 0.0022),
-                ] {
+            if matches!(kind, Collar::Folded(_)) {
+                laid.push(line.clone());
+                for (row, room) in LEAF {
                     line[row] = cloth.outside(line[row], part::TRUNK, room);
                 }
             }
-            across = line.len() as u32;
+            across = line.len();
             for (row, point) in line.into_iter().enumerate() {
                 collar.points.push(point);
                 collar.places.push(rim.place);
@@ -224,8 +271,50 @@ impl Wearer<'_> {
                 collar.pieces.push(PLAIN);
             }
         }
-        rows(&mut collar, 0, count as u32 + 1, across, false, false);
-        collar.outside_out(&line[0].out);
+        if self.varied && !laid.is_empty() {
+            // It is stiff, and lies on the highest folds of the shirt.
+            let near = (0.012 / step).round().max(1.0) as usize;
+            for (row, _) in LEAF {
+                let place = |k: usize| k * across + row;
+                let way: Vec<Vec3> = (laid.iter().enumerate())
+                    .map(|(k, laid)| sub(collar.points[place(k)], laid[row]))
+                    .collect();
+                let around =
+                    |k: usize, near: usize| k.saturating_sub(near)..(k + near + 1).min(way.len());
+                let most: Vec<f64> = (0..way.len())
+                    .map(|k| {
+                        let ways = way[around(k, near)].iter();
+                        ways.map(|&way| length(way)).fold(0.0, f64::max)
+                    })
+                    .collect();
+                for (k, laid) in laid.iter().enumerate() {
+                    let ways = way[around(k, 2 * near)].iter();
+                    let all = ways.fold([0.0; 3], |sum, &way| add(sum, way));
+                    let most = &most[around(k, near)];
+                    let far = most.iter().sum::<f64>() / most.len() as f64;
+                    if length(all) > 1e-6 {
+                        collar.points[place(k)] = add(laid[row], scale(normalize(all), far));
+                    }
+                }
+                // Its edge is cut straight.
+                for _ in 0..(0.020 / step).powi(2) as usize {
+                    for k in 1..laid.len() - 1 {
+                        let beside = [k - 1, k + 1].map(|k| collar.points[place(k)]);
+                        let own = &mut collar.points[place(k)];
+                        *own = lerp(*own, lerp(beside[0], beside[1], 0.5), 0.5);
+                    }
+                }
+            }
+        }
+        rows(
+            &mut collar,
+            0,
+            (count - 2 * gap) as u32 + 1,
+            across as u32,
+            false,
+            false,
+        );
+        collar.outside_out(&line[gap].out);
         collar
     }
 
@@ -731,6 +820,7 @@ impl Wearer<'_> {
             pieces: (rest.iter())
                 .map(|p| (p[0].atan2(p[2] - middle) / TAU).abs())
                 .collect(),
+            rests: rest,
             color,
             ..Layer::empty(material)
         }

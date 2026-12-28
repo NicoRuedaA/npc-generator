@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use face_core::table::Table;
+
 use crate::math::{Vec3, lerp};
 
 /// A piece of the surface. It is the same for every body, so it is cut once.
@@ -19,7 +21,9 @@ pub struct Piece {
 
 /// Edges that belong to one triangle only, in its direction.
 pub fn open_edges(triangles: &[[u32; 3]]) -> Vec<(u32, u32)> {
-    let mut sides: HashMap<(u32, u32), i32> = HashMap::new();
+    let mut sides: Table<(u32, u32), i32> = Table::default();
+    // Three sides of each, most of them shared by two.
+    sides.reserve(triangles.len() * 7 / 4);
     for &[a, b, c] in triangles {
         for (from, to) in [(a, b), (b, c), (c, a)] {
             *sides.entry((from.min(to), from.max(to))).or_default() +=
@@ -188,12 +192,13 @@ impl Piece {
     pub fn refined(&self, points: &[Vec3]) -> Vec<Vec3> {
         // Loop's rules inside; along the open edges, those of a curve.
         let mut sum = vec![([0.0; 3], 0usize); points.len()];
-        let mut rim: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut rim: Table<u32, Vec<u32>> = Table::default();
         for (a, b) in open_edges(&self.triangles) {
             rim.entry(a).or_default().push(b);
             rim.entry(b).or_default().push(a);
         }
-        let mut across: HashMap<(u32, u32), Vec3> = HashMap::new();
+        let mut across: Table<(u32, u32), Vec3> = Table::default();
+        across.reserve(self.triangles.len() * 7 / 4);
         let mut result = points.to_vec();
         for &[a, b, c] in &self.triangles {
             for (from, to, other) in [(a, b, c), (b, c, a), (c, a, b)] {

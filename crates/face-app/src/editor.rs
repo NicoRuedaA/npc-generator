@@ -9,7 +9,8 @@ use bevy_face::body_core::{Garment, GarmentKind};
 use bevy_face::face_core::{MAX_AGE, MIN_AGE, Randomizer};
 use bevy_face::{
     Camera as Viewpoint, Clothes, Expression, Extra, FacePlugin, Feature, Garments, Gaze, Kit,
-    Lighting, Measure, Portrait, Portraits, Pose, Presentation, Profile, Rgb, Stance, Team, Trait,
+    Lighting, Measure, Muscles, Portrait, Portraits, Pose, Presentation, Profile, Rgb, Stance,
+    Team, Trait,
 };
 
 use closet::Closet;
@@ -126,8 +127,9 @@ impl Default for Editor {
 impl Editor {
     /// Show another face; the camera stays.
     fn open(&mut self, profile: Profile) {
-        self.portrait.expression = Expression::of(&profile);
-        self.portrait.gaze = Gaze::of(&profile);
+        let usual = Portrait::new(profile).from_camera(self.portrait.camera);
+        self.portrait.expression = usual.expression;
+        self.portrait.gaze = usual.gaze;
         if let Some(stance) = &mut self.portrait.stance {
             stance.clothes = Clothes::usual(&profile);
         }
@@ -312,6 +314,18 @@ fn preview(ui: &mut egui::Ui, editor: &mut Editor, textures: &mut EguiContexts) 
         camera.distance *= f64::from(-scroll * 0.002).exp();
     }
     *camera = camera.clamped();
+    // Not at every step of the way: the face would have to be made again.
+    if response.drag_stopped() {
+        meet_camera(&mut editor.portrait);
+    }
+}
+
+/// Look into the camera from where it is now, unless something else was chosen.
+fn meet_camera(portrait: &mut Portrait) {
+    if matches!(portrait.gaze, Gaze::Toward(_)) {
+        portrait.gaze = portrait.camera.met();
+    }
+    portrait.trunk = portrait.camera.trunk();
 }
 
 /// `faceProportion` to `Face proportion`.
@@ -547,6 +561,26 @@ fn options(ui: &mut egui::Ui, profile: &mut Profile) {
     }
 }
 
+/// How far each muscle goes: an expression of one's own, that starts with the
+/// one that was chosen.
+fn muscles(ui: &mut egui::Ui, expression: &mut Expression) {
+    let mut shown = expression.muscles();
+    egui::Grid::new("muscles").num_columns(2).show(ui, |ui| {
+        for &name in Muscles::names() {
+            ui.label(value_name(&name.replace('_', "-")));
+            let mut amount = shown.get(name);
+            let slider = egui::Slider::new(&mut amount, 0.0..=1.0).fixed_decimals(2);
+            if ui.add(slider).changed()
+                && let Some(changed) = shown.with(name, amount)
+            {
+                shown = changed;
+                *expression = Expression::Own(changed);
+            }
+            ui.end_row();
+        }
+    });
+}
+
 fn color_button(ui: &mut egui::Ui, color: &mut Rgb) {
     let mut channels = color.channels();
     if ui.color_edit_button_srgb(&mut channels).changed() {
@@ -634,19 +668,36 @@ fn controls(
         if kit != profile.kit() {
             profile = profile.with_kit(kit);
         }
-        let names = Expression::ALL.map(|value| title(value.key()));
+        let mut names = Expression::ALL.map(|value| title(value.key())).to_vec();
         let shown = editor.portrait.expression;
         let current = Expression::ALL.iter().position(|value| *value == shown);
-        if let Some(index) = choice(ui, "Expression", &names, current.unwrap_or(0), true) {
-            editor.portrait.expression = Expression::ALL[index];
+        let selected = current.unwrap_or_else(|| {
+            names.push("Own".to_owned());
+            names.len() - 1
+        });
+        if let Some(index) = choice(ui, "Expression", &names, selected, true)
+            && let Some(&expression) = Expression::ALL.get(index)
+        {
+            editor.portrait.expression = expression;
         }
-        let names = Gaze::ALL.map(|value| title(value.key()));
+        let names: Vec<_> = std::iter::once("Camera".to_owned())
+            .chain(Gaze::ALL.map(|value| title(value.key())))
+            .collect();
         let shown = editor.portrait.gaze;
         let current = Gaze::ALL.iter().position(|value| *value == shown);
-        if let Some(index) = choice(ui, "Gaze", &names, current.unwrap_or(0), true) {
-            editor.portrait.gaze = Gaze::ALL[index];
+        let selected = current.map_or(0, |index| index + 1);
+        if let Some(index) = choice(ui, "Gaze", &names, selected, true) {
+            editor.portrait.gaze = match index.checked_sub(1) {
+                Some(index) => Gaze::ALL[index],
+                None => editor.portrait.camera.met(),
+            };
         }
     });
+    if profile.variation().is_some() {
+        ui.collapsing("Muscles of the face", |ui| {
+            muscles(ui, &mut editor.portrait.expression);
+        });
+    }
     ui.separator();
     options(ui, &mut profile);
     ui.separator();
@@ -692,9 +743,14 @@ fn controls(
     ui.horizontal(|ui| {
         if ui.button("Front").clicked() {
             editor.portrait.camera = Viewpoint::FRONT;
+            meet_camera(&mut editor.portrait);
         }
         if ui.button("Three-quarter").clicked() {
-            editor.portrait.camera = Viewpoint::default();
+            editor.portrait.camera = match editor.portrait.stance {
+                None => Viewpoint::usual(&editor.portrait.profile),
+                Some(_) => Viewpoint::default(),
+            };
+            meet_camera(&mut editor.portrait);
         }
     });
     ui.separator();

@@ -12,6 +12,9 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec3 uRight;
   vec3 uUp;
   vec3 uBack;
+  // How far the player has come when the shutter opens and closes (m): the
+  // ground has gone back as much.
+  vec2 uAhead;
   vec4 uFeet[2]; // middle of the shoe (x, z) and its half-length (m)
   vec4 uFeetWays[2]; // direction it points (x, z), height over the floor (m)
   vec3 uDirect; // share of the light that comes from the lamp

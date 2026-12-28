@@ -36,8 +36,8 @@ use face_render::{FaceModel, Framing, Readback, Renderer, View};
 
 pub use body_core::{self, Clothes, Pose};
 pub use face_core::{
-    self, Expression, Extra, Feature, Gaze, Kit, Measure, Physique, Presentation, Profile, Rgb,
-    Strip, Team, Trait, Variation,
+    self, Expression, Extra, Feature, Gaze, Kit, Measure, Muscles, Physique, Presentation, Profile,
+    Rgb, Strip, Team, Trait, Variation,
 };
 pub use face_render::{self, Camera, Lighting};
 
@@ -96,21 +96,30 @@ pub struct Portrait {
     pub lighting: Lighting,
     /// The whole player instead of head and shoulders.
     pub stance: Option<Stance>,
+    /// Head and shoulders in the clothes of the player, instead of a plain
+    /// shirt that takes a third of the time. Pictures of up to 320 pixels and
+    /// codes from before [`Variation`] always have the plain shirt.
+    pub dressed: bool,
+    /// How far (degrees) the shoulders are turned under the head when dressed.
+    pub trunk: i8,
     /// Pixels.
     pub width: u32,
     pub height: u32,
 }
 
 impl Portrait {
-    /// 512x512, with the usual expression and angle.
+    /// 512x512, with the usual expression and angle, looking into the camera.
     pub fn new(profile: Profile) -> Self {
+        let camera = Camera::usual(&profile);
         Self {
             profile,
             expression: Expression::of(&profile),
-            gaze: Gaze::of(&profile),
-            camera: Camera::default(),
+            gaze: Self::usual_gaze(&profile, camera),
+            camera,
             lighting: Lighting::default(),
             stance: None,
+            dressed: true,
+            trunk: camera.trunk(),
             width: 512,
             height: 512,
         }
@@ -125,9 +134,29 @@ impl Portrait {
         }
     }
 
+    fn usual_gaze(profile: &Profile, camera: Camera) -> Gaze {
+        match profile.variation() {
+            Some(_) => camera.met(),
+            None => Gaze::of(profile),
+        }
+    }
+
+    /// Players who look into the camera go on doing so.
     #[must_use]
     pub fn from_camera(self, camera: Camera) -> Self {
-        Self { camera, ..self }
+        let follows = self.gaze == Self::usual_gaze(&self.profile, self.camera);
+        Self {
+            gaze: match follows {
+                true => Self::usual_gaze(&self.profile, camera),
+                false => self.gaze,
+            },
+            trunk: match self.trunk == self.camera.trunk() {
+                true => camera.trunk(),
+                false => self.trunk,
+            },
+            camera,
+            ..self
+        }
     }
 
     #[must_use]
@@ -145,7 +174,17 @@ impl Portrait {
         Self { gaze, ..self }
     }
 
+    /// The plain shirt instead of the clothes of the player, which is faster.
+    #[must_use]
+    pub fn plain(self) -> Self {
+        Self {
+            dressed: false,
+            ..self
+        }
+    }
+
     /// Show the whole player. Pictures twice as high as wide fit most poses.
+    /// Without an expression of its own, the face goes with the pose.
     #[must_use]
     pub fn standing(self, clothes: Clothes, pose: Pose) -> Self {
         let stance = Some(Stance {
@@ -153,14 +192,29 @@ impl Portrait {
             pose,
             garments: Garments::default(),
         });
-        Self { stance, ..self }
+        let expression = match self.expression == Expression::of(&self.profile) {
+            true => pose.expression(&self.profile),
+            false => self.expression,
+        };
+        let whole = Self {
+            stance,
+            expression,
+            ..self
+        };
+        // The trunk of a whole player is not turned: the camera is.
+        match self.camera == Camera::usual(&self.profile) {
+            true => whole.from_camera(Camera::default()),
+            false => whole,
+        }
     }
 
     fn shape(&self) -> Shape {
         // Small pictures never draw the fine hairs.
         let small = self.width.max(self.height) <= 320;
         let detail = if small { Detail::Reduced } else { Detail::Full };
+        let dressed = self.dressed && !small && self.profile.variation().is_some();
         Shape {
+            trunk: (dressed && self.stance.is_none()).then_some(self.trunk),
             profile: self.profile,
             expression: self.expression,
             gaze: self.gaze,
@@ -177,6 +231,8 @@ struct Shape {
     expression: Expression,
     gaze: Gaze,
     stance: Option<Stance>,
+    /// Turn of the shoulders of a portrait with clothes.
+    trunk: Option<i8>,
     detail: Detail,
 }
 
@@ -194,11 +250,15 @@ impl Shape {
         bodies: &OnceLock<BodyGenerator>,
         stock: &[Garment],
     ) -> Player {
+        let bust = self.trunk.map(|_| Stance {
+            clothes: Clothes::usual(&self.profile),
+            ..Stance::default()
+        });
         let Some(Stance {
             clothes,
             pose,
             garments,
-        }) = self.stance
+        }) = self.stance.or(bust)
         else {
             let face = faces.generate_with(&self.profile, self.expression, self.gaze, self.detail);
             return Player { face, body: None };
@@ -208,6 +268,9 @@ impl Shape {
             gaze: self.gaze,
             clothes,
             pose,
+            moment: None,
+            turn: self.trunk.unwrap_or(0),
+            bust: self.trunk.is_some(),
             detail: self.detail,
         };
         let bodies = bodies.get_or_init(|| BodyGenerator::new(faces));
@@ -246,7 +309,7 @@ struct Job {
 #[derive(Resource)]
 pub struct Portraits {
     generator: Arc<FaceGenerator>,
-    /// Made for the first whole player.
+    /// Made for the first player with clothes.
     bodies: Arc<OnceLock<BodyGenerator>>,
     stock: Arc<[Garment]>,
     renderer: Option<Renderer>,

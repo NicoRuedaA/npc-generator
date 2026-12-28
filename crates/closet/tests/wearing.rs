@@ -11,6 +11,9 @@ const LOOK: Look = Look {
     gaze: Gaze::Ahead,
     clothes: Clothes::Street,
     pose: Pose::Standing,
+    moment: None,
+    turn: 0,
+    bust: false,
     detail: Detail::Full,
 };
 

@@ -28,8 +28,10 @@ pub struct MeshVertex {
     pub surface: [f32; 4],
     /// Position on the average head. Body: color of the clothes.
     pub template: [f32; 3],
-    /// Lashes and tear line: head vertex they grow from. Head: its thickness (m).
+    /// Lashes and tear line: head vertex they grow from. Head: its thickness
+    /// (m). Body: how far to the front it is before the pose.
     pub root: f32,
+    /// Body: how far to the left and up it is before the pose.
     pub facial_density: [f32; 2],
 }
 
@@ -104,14 +106,23 @@ pub fn index_buffer(device: &wgpu::Device, indices: &[u32]) -> wgpu::Buffer {
 
 pub fn solid_vertices(mesh: &Mesh) -> Vec<MeshVertex> {
     (0..mesh.positions.len())
-        .map(|vertex| MeshVertex {
-            position: mesh.positions[vertex],
-            normal: mesh.normals[vertex],
-            uv: mesh.uvs[vertex],
-            surface: mesh.surface.get(vertex).copied().unwrap_or_default(),
-            template: mesh.colors.get(vertex).copied().unwrap_or_default(),
-            root: mesh.roots.get(vertex).map_or(0.0, |&root| root as f32),
-            ..Default::default()
+        .map(|vertex| {
+            let position = mesh.positions[vertex];
+            let root = mesh.roots.get(vertex).map_or(0.0, |&root| root as f32);
+            let [x, y, z] = match mesh.rests.is_empty() {
+                true => [0.0, 0.0, root],
+                false => mesh.rests.get(vertex).copied().unwrap_or(position),
+            };
+            MeshVertex {
+                position,
+                normal: mesh.normals[vertex],
+                uv: mesh.uvs[vertex],
+                surface: mesh.surface.get(vertex).copied().unwrap_or_default(),
+                template: mesh.colors.get(vertex).copied().unwrap_or_default(),
+                root: z,
+                facial_density: [x, y],
+                ..Default::default()
+            }
         })
         .collect()
 }
@@ -288,8 +299,13 @@ pub(crate) struct FaceData {
     /// Light on the side away from the lamp, compared with the usual one:
     /// photographers move the reflector closer to dark skin.
     pub fill: f64,
+    /// Light that the camera lets in, compared with the usual: whoever takes a
+    /// portrait measures it on the face.
+    pub exposure: f64,
     pub paper: [f64; 3],
     pub collar: [f64; 2],
+    /// How the clothes are turned (sine, cosine) and around what place.
+    pub collar_turn: [f64; 4],
     pub eye_apexes: [DVec3; 2],
     pub seed: u32,
     /// Not a classic face.
@@ -310,9 +326,10 @@ fn luminance([r, g, b]: [f64; 3]) -> f64 {
 /// light has already made them more orange and brighter; `lightness` is 0..1.
 fn living_skin(tone: [f64; 3], lightness: f64) -> [f64; 3] {
     let level = luminance(tone);
-    let chroma = 0.70 + 0.16 * lightness.powi(2) + 0.18 * (1.0 - lightness).powi(4);
+    // The film takes color out of what is bright: fair skin needs its own.
+    let chroma = 0.72 + 0.26 * lightness.powi(2) + 0.16 * (1.0 - lightness).powi(4);
     let muted = tone.map(|value| level * (value / level).powf(chroma));
-    let scale = (1.0 - 0.2 * lightness * lightness) * level / luminance(muted);
+    let scale = (1.0 - 0.25 * lightness * lightness) * level / luminance(muted);
     muted.map(|value| value * scale)
 }
 
@@ -528,14 +545,24 @@ impl Loader<'_> {
                     dye: None,
                 },
             ),
-            look: self.look(face, figure.map_or(1.0, |(_, scale)| scale)),
+            look: {
+                let mut look = self.look(face, figure.map_or(1.0, |(_, scale)| scale));
+                look.set("uShoulders", &body.map_or([0.0; 4], shoulders));
+                look
+            },
             skin_hue: {
                 let skin = living_skin(linear(appearance.skin), face.skin_regions.lightness);
                 skin.map(|value| value / luminance(skin))
             },
             fill,
+            exposure: if varied {
+                1.0 + 0.42 * dark * dark
+            } else {
+                1.0
+            },
             paper: paper(appearance.kit_primary),
             collar: [face.bust.collar_height, face.bust.collar_z],
+            collar_turn: collar_turn(face),
             eye_apexes: [0, 1].map(|side| DVec3::from(rigs[side].apex)),
             seed: face.profile.seed(),
             varied,
@@ -712,8 +739,8 @@ impl Loader<'_> {
             .set(
                 "uSkinDetail2",
                 &detail.map_or([0.0; 4], |d| {
-                    let closed = !face.expression.opens_mouth();
-                    [d.age_spots, d.dark_circles, 1.0, flag(closed)]
+                    let closed = 1.0 - face.expression.opening();
+                    [d.age_spots, d.dark_circles, 1.0, closed]
                 }),
             )
             .set(
@@ -797,10 +824,8 @@ impl Loader<'_> {
                     0.25 + 0.5 * f64::from(face.profile.seed() / 2 % 101) / 100.0,
                 ],
             )
-            .set(
-                "uWrinkles",
-                &face.expression.wrinkles(face.profile.age().into()),
-            )
+            .set("uWrinkles", &face.wrinkles()[0])
+            .set("uWrinklesAge", &face.wrinkles()[1])
             .set("uSkinOwn", &{
                 let mut random =
                     Randomizer::new(hash_seed(&format!("{}:pores", face.profile.seed())));
@@ -818,12 +843,13 @@ impl Loader<'_> {
             .set(
                 "uCollarPlane",
                 &[face.bust.collar_height, face.bust.collar_z],
-            );
+            )
+            .set("uCollarTurn", &collar_turn(face));
 
         self.strip(&mut look, face, scale);
         marks(&mut look, face);
         let (mut region, mut volume, mut softness, mut tint) = ([0.0; 4], [0.0; 4], 1.0, 0.0);
-        let (mut shape, mut bare) = ([0.0; 2], 0.0);
+        let (mut shape, mut bare) = ([0.0; 4], 0.0);
         if let Some(style) = &appearance.hair_style {
             let pattern = match style.pattern {
                 HairPattern::Plain | HairPattern::CenterPart => 0.0,
@@ -834,7 +860,8 @@ impl Loader<'_> {
             };
             region = [style.hairline, style.back, style.fade, style.thickness];
             volume = [style.top, style.texture, pattern, 1.0];
-            shape = style.hairline_personality();
+            let [temples, middle, sideburn] = style.hairline_personality();
+            shape = [temples, middle, sideburn, style.strip()];
             bare = style.bare_crown();
             softness = style.hairline_softness();
             tint = style.scalp_tint();
@@ -943,6 +970,39 @@ fn iris_pattern(draw: f64, color: [f64; 3], more: bool) -> f64 {
         return f64::from(rows[draw as usize % rows.len()]);
     }
     if light { draw % 3.0 } else { 2.0 + draw % 2.0 }
+}
+
+/// Top of the shoulders of a garment, see `uShoulders`.
+fn shoulders(body: &Mesh) -> [f64; 4] {
+    // The highest point of every centimeter from the neck to the arm.
+    const MANY: usize = 10;
+    let mut top = [[f64::INFINITY, 0.0, 0.0]; MANY];
+    let worn = body.surface.iter().zip(&body.uvs).zip(&body.colors);
+    for ((&[material, height, _, front], &[along, _]), &[aside, ..]) in worn {
+        let x = f64::from(aside.abs()) - 0.07;
+        let down = -f64::from(height);
+        let top_part = (12.0..18.0).contains(&material) && along < 0.0 && down.abs() < 0.1;
+        if top_part && (0.0..0.01 * MANY as f64).contains(&x) {
+            let top = &mut top[(x * 100.0) as usize];
+            if down < top[0] {
+                *top = [down, x, front.into()];
+            }
+        }
+    }
+    let top: Vec<_> = top.into_iter().filter(|top| top[0].is_finite()).collect();
+    if top.len() < 4 {
+        return [0.0; 4];
+    }
+    // Least squares.
+    let mean = |of: &dyn Fn(&[f64; 3]) -> f64| top.iter().map(of).sum::<f64>() / top.len() as f64;
+    let (x, y) = (mean(&|at| at[1]), mean(&|at| at[0]));
+    let steep = mean(&|at| (at[1] - x) * (at[0] - y)) / mean(&|at| (at[1] - x).powi(2)).max(1e-9);
+    [y - steep * x, steep, mean(&|at| at[2]), 0.0]
+}
+
+fn collar_turn(face: &Face) -> [f64; 4] {
+    let (sin, cos) = face.bust.turn.sin_cos();
+    [sin, cos, face.bust.axis[0], face.bust.axis[1]]
 }
 
 fn envelope(face: &Face) -> Vec<MeshVertex> {

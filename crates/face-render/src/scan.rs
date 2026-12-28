@@ -21,7 +21,7 @@ const MORE_IRISES: &[u8] = include_bytes!("../data/irises-more.png");
 /// `tools/build_accessories.py`.
 const HATS: &[u8] = include_bytes!("../data/hats.png");
 
-/// Folds of forehead, brows, eyes and cheeks; see `tools/build_wrinkles.py`.
+/// Folds of forehead, brows, eyes and cheeks, and the fine lines of old skin; see `tools/build_wrinkles.py`.
 const WRINKLES: &[u8] = include_bytes!("../data/wrinkles.png");
 /// Slope, tone and roughness of cloth, a layer for each; see
 /// `tools/build_fabrics.py`.
@@ -270,7 +270,13 @@ impl SkinScan {
                 TextureFormat::Rgba8Unorm,
                 TextureViewDimension::D2Array,
             ),
-            wrinkles: Pixels::decode(WRINKLES).upload(device, queue, TextureFormat::Rgba8Unorm),
+            wrinkles: Pixels::upload_layers(
+                Pixels::decode(WRINKLES).layers(),
+                device,
+                queue,
+                TextureFormat::Rgba8Unorm,
+                TextureViewDimension::D2Array,
+            ),
             fabrics: Pixels::upload_layers(
                 Pixels::decode(FABRICS).layers(),
                 device,

@@ -201,6 +201,14 @@ pub fn add(device: &wgpu::Device) -> wgpu::ShaderModule {
     })
 }
 
+/// Halves both sides of a finished picture.
+pub fn shrink(device: &wgpu::Device) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("face shrink"),
+        source: wgpu::ShaderSource::Wgsl(source!("shrink.wgsl").into()),
+    })
+}
+
 /// Copies one sample of the multisampled depth: averaged depths would belong
 /// to no surface.
 pub fn depth_copy(device: &wgpu::Device) -> wgpu::ShaderModule {

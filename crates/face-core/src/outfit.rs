@@ -19,6 +19,10 @@ pub struct Bust {
     /// Whether the collar rises to the sides and the back of the neck, as on
     /// the shirts of varied faces.
     pub fitted: bool,
+    /// How far (radians) it is turned under the head, towards the left of the
+    /// player, and the place (x, z) of the axis.
+    pub turn: f64,
+    pub axis: [f64; 2],
 }
 
 /// Shape of the shoulders.
@@ -73,6 +77,15 @@ const COLLAR_SLOPE: f64 = 0.12;
 impl Bust {
     /// Height (m) of a point above the collar plane.
     pub fn above_collar(&self, [x, y, z]: [f64; 3]) -> f64 {
+        let (sin, cos) = self.turn.sin_cos();
+        let (dx, dz) = (x - self.axis[0], z - self.axis[1]);
+        let (x, z) = match self.turn == 0.0 {
+            true => (x, z),
+            false => (
+                self.axis[0] + dx * cos - dz * sin,
+                self.axis[1] + dz * cos + dx * sin,
+            ),
+        };
         y + COLLAR_SLOPE * (z - self.collar_z) - self.collar_height - self.rise(x, z)
     }
 
@@ -104,6 +117,8 @@ impl Bust {
             collar_height: top + 0.014,
             collar_z: cz,
             fitted: profile.variation().is_some(),
+            turn: 0.0,
+            axis: [0.0; 2],
         };
 
         // Where the collar plane cuts the neck, as (angle, radius) around its axis.

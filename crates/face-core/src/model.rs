@@ -7,9 +7,14 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::appearance::LidCrease;
-use crate::math::{Vec3, narrow, normalize, smoothstep, sub, wide};
+use crate::eyes::Eyeball;
+use crate::math::{
+    Vec3, add, cross, dot, length, lerp, lerp3, narrow, normalize, scale, smoothstep, sub, wide,
+};
+use crate::moves::Movement;
 use crate::profile::Edition;
 use crate::random::{Randomizer, hash_seed};
+use crate::table::Table;
 use crate::{Expression, Feature, Presentation, Profile, Trait};
 
 const METADATA: &str = include_str!("../data/gnm-player-generator.json");
@@ -233,6 +238,8 @@ pub(crate) struct Model {
     gradients: Vec<f64>,
     features: HashMap<String, usize>,
     presets: HashMap<String, usize>,
+    /// What single muscles of the face do.
+    pub moves: Vec<Movement>,
     landmarks: Vec<[(usize, f64); 3]>,
     fixed: HashMap<String, usize>,
     pub anchors: Anchors,
@@ -241,6 +248,104 @@ pub(crate) struct Model {
     pub template: Vec<[f32; 3]>,
     /// What takes every vertex from a head at 25 to one at 10 years (m).
     childhood: Vec<Vec3>,
+    /// What has to stay in the mouth; see [`Model::inside_of_mouth`].
+    inside: Vec<Inner>,
+}
+
+/// A vertex in the mouth.
+struct Inner {
+    vertex: usize,
+    /// How deep (m) under the skin it has to be at least.
+    depth: f64,
+    /// Upper (0) or lower (1) teeth with their gums, or neither: the inside of
+    /// the lips and the cheeks.
+    row: Option<usize>,
+    tooth: bool,
+}
+
+/// Skin around the mouth, without its inside, to look up by place.
+struct Outside {
+    cells: Table<[i32; 3], Vec<[Vec3; 3]>>,
+}
+
+impl Outside {
+    const CELL: f64 = 0.004;
+    /// Nothing comes out farther (m): it is over the other lip instead.
+    const MOST: f64 = 0.004;
+
+    fn cell(point: Vec3) -> [i32; 3] {
+        point.map(|value| (value / Self::CELL).floor() as i32)
+    }
+
+    fn new(model: &Model, positions: &[Vec3]) -> Self {
+        let mut cells: Table<_, Vec<_>> = Table::default();
+        let skin = model.head.parts.iter().filter(|part| part.name == "skin");
+        for triangle in skin.flat_map(|part| part.indices.as_chunks::<3>().0) {
+            let triangle = triangle.map(|vertex| model.head.sources[vertex as usize] as usize);
+            // Chin, lips and cheeks, without the nose.
+            let near = triangle.iter().all(|&vertex| {
+                let [x, y, z] = wide(model.template[vertex]);
+                (0.17..0.262).contains(&y)
+                    && x.abs() < 0.07
+                    && z > 0.03
+                    && model.field("mouthSock", vertex) < 0.05
+            });
+            if near {
+                let ends = triangle.map(|vertex| positions[vertex]);
+                let middle = scale(add(add(ends[0], ends[1]), ends[2]), 1.0 / 3.0);
+                cells.entry(Self::cell(middle)).or_default().push(ends);
+            }
+        }
+        Self { cells }
+    }
+
+    /// How far (m) a point is outside of the nearest triangle that it lies over
+    /// or under, and where that one looks.
+    fn over(&self, point: Vec3) -> Option<(f64, Vec3)> {
+        let [i, j, k] = Self::cell(point);
+        let mut nearest: Option<(f64, Vec3)> = None;
+        for n in 0..125 {
+            let near = [i + n % 5 - 2, j + n / 5 % 5 - 2, k + n / 25 - 2];
+            for &[a, b, c] in self.cells.get(&near).into_iter().flatten() {
+                let normal = cross(sub(b, a), sub(c, a));
+                let area = length(normal);
+                if area < 1e-12 {
+                    continue;
+                }
+                let normal = scale(normal, 1.0 / area);
+                let out = dot(sub(point, a), normal);
+                let foot = sub(point, scale(normal, out));
+                let side = |from: Vec3, to: Vec3| {
+                    dot(cross(sub(to, from), sub(foot, from)), normal) > -0.15 * area
+                };
+                let over = side(a, b) && side(b, c) && side(c, a);
+                let near = nearest.is_none_or(|(least, _)| out.abs() < least.abs());
+                if over && near && out < Self::MOST {
+                    nearest = Some((out, normal));
+                }
+            }
+        }
+        nearest
+    }
+
+    /// Whether nothing lies in front of a point on its way out: between the
+    /// lips there is the other lip, or the far side of the mouth.
+    fn in_sight(&self, point: Vec3, way: Vec3) -> bool {
+        !self.cells.values().flatten().any(|&[a, b, c]| {
+            let (u, v) = (sub(b, a), sub(c, a));
+            let across = cross(way, v);
+            let area = dot(u, across);
+            if area.abs() < 1e-12 {
+                return false;
+            }
+            let from = sub(point, a);
+            let first = dot(from, across) / area;
+            let turned = cross(from, u);
+            let second = dot(way, turned) / area;
+            let far = dot(v, turned) / area;
+            first >= 0.0 && second >= 0.0 && first + second <= 1.0 && far > 1e-5
+        })
+    }
 }
 
 fn number(value: &Value) -> f64 {
@@ -391,7 +496,7 @@ impl Model {
         let more_count = head_count - prior_count;
         let size = 8 + more_count * (4 + vertex_count * 3);
         assert_eq!(IDENTITIES.len(), size, "head shapes");
-        Self {
+        let mut model = Self {
             vertex_count,
             prior_count,
             more_scales: words(&IDENTITIES[8..8 + more_count * 4], |bytes| {
@@ -418,6 +523,7 @@ impl Model {
                 .collect(),
             features: keyed("features", &|row, _| row),
             presets,
+            moves: Movement::load(vertex_count),
             landmarks: list(&metadata["landmarks"]["definitions"])
                 .iter()
                 .map(|row| [0, 1, 2].map(|k| (index(&row[k * 2]), number(&row[k * 2 + 1]))))
@@ -445,7 +551,10 @@ impl Model {
                     .map(|by| by.map(|by| f64::from(by) * f64::from(step)))
                     .collect()
             },
-        }
+            inside: Vec::new(),
+        };
+        model.inside = model.inside_of_mouth();
+        model
     }
 
     pub fn fixed_vertex(&self, name: &str) -> usize {
@@ -457,6 +566,31 @@ impl Model {
         let field = &self.fields[self.field_index[name]];
         let raw = f64::from(self.field_data[field.offset + vertex]);
         field.min + raw / 255.0 * (field.max - field.min)
+    }
+
+    /// The right and the left eyeball.
+    fn eyeballs(&self) -> [Eyeball; 2] {
+        ["right_eye", "left_eye"].map(|name| {
+            let part = self.head.parts.iter().find(|part| part.name == name);
+            let vertices = &part.expect("eyeball").indices;
+            let ball: std::collections::BTreeSet<usize> = (vertices.iter())
+                .map(|&v| self.head.sources[v as usize] as usize)
+                .collect();
+            let ball: Vec<usize> = ball.into_iter().collect();
+            let inner = |low: f64, high: f64| -> Vec<usize> {
+                let own = ball.iter().copied().filter(|&v| {
+                    self.field("cornea", v) < 0.5
+                        && (low..high).contains(&self.field("irisAngle", v))
+                });
+                own.collect()
+            };
+            let (sclera, pupil) = (inner(26.0, 100.0), inner(-1.0, 7.5));
+            Eyeball {
+                ball,
+                sclera,
+                pupil,
+            }
+        })
     }
 
     /// Point of an eyeball in front of its pupil.
@@ -694,19 +828,28 @@ impl Model {
         }
         self.grow_younger(profile, &mut positions);
         let still = self.landmarks(&positions);
-        for &(preset, weight) in expression.presets(profile.variation().is_some()) {
-            self.add_vector(&mut positions, self.presets[preset], weight);
-        }
-        if profile.variation().is_some() {
+        if profile.variation().is_none() {
+            for &(preset, weight) in expression.presets() {
+                self.add_vector(&mut positions, self.presets[preset], weight);
+            }
+        } else {
+            self.express(profile, expression, &mut positions);
             let moved = self.landmarks(&positions).into_iter().zip(still);
             let moved: Vec<Vec3> = moved.map(|(now, still)| sub(now, still)).collect();
             let template: Vec<Vec3> = self.template.iter().map(|&p| wide(p)).collect();
             let landmarks = self.landmarks(&template);
+            let eyes = self.eyeballs();
+            let shapes = eyes.each_ref().map(|eye| {
+                eye.look_ahead(&mut positions);
+                eye.shape(&positions)
+            });
             crate::aging::reshape(profile, &template, &landmarks, &mut positions);
-            crate::aging::move_brows(expression.brows(), &landmarks, &template, &mut positions);
             let lid = LidCrease::of(profile);
             crate::aging::fold_lids(&lid, &landmarks, &template, &mut positions);
-            crate::aging::raise_cheeks(expression.cheeks(), &landmarks, &template, &mut positions);
+            for (eye, shape) in eyes.iter().zip(&shapes) {
+                eye.restore(shape, true, &mut positions);
+            }
+            let settled = eyes.each_ref().map(|eye| eye.shape(&positions));
             crate::aging::settle(
                 expression,
                 (profile.age(), profile.childhood()),
@@ -716,40 +859,169 @@ impl Model {
                 [&landmarks, &template],
                 &mut positions,
             );
+            for (eye, shape) in eyes.iter().zip(&settled) {
+                eye.restore(shape, false, &mut positions);
+            }
+            self.cover_eyes(expression, &mut positions);
             if profile.edition >= Edition::Broad {
                 // A smile may stretch the mouth further.
-                let most = match expression {
-                    Expression::Smile => 1.3,
-                    _ => 1.12,
-                };
+                let most = lerp(1.12, 1.3, expression.smiling()[0]);
                 let own = self.landmarks(&positions);
                 crate::aging::limit_mouth(most, &own, &landmarks, &template, &mut positions);
             }
-            if expression == Expression::Smile {
-                self.hide_lower_teeth(&mut positions);
+            let [_, hidden] = expression.smiling();
+            if hidden > 0.0 {
+                self.hide_lower_teeth(hidden, &mut positions);
             }
-            if expression.opens_mouth() {
+            let opening = expression.opening();
+            let mut closed = (opening < 1.0).then(|| positions.clone());
+            if let Some(closed) = &mut closed {
+                self.close_mouth(&template, &landmarks, closed);
+            }
+            if opening > 0.0 {
                 self.even_teeth(&template, &mut positions);
-            } else {
-                self.close_mouth(&template, &landmarks, &mut positions);
             }
+            // Lips part and close bit by bit.
+            for (position, closed) in positions.iter_mut().zip(closed.into_iter().flatten()) {
+                *position = lerp3(closed, *position, opening);
+            }
+            let young = (2.2 * profile.childhood()).min(1.0);
+            if young * expression.smiling()[0] > 0.0 {
+                let amount = young * expression.smiling()[0];
+                self.fill_cheeks(amount, &template, &landmarks, &mut positions);
+            }
+            self.keep_inside(&mut positions);
         }
         positions
     }
 }
 
 impl Model {
+    /// Lay lids that are closed over the eyeballs, wherever these look.
+    pub fn cover_eyes(&self, expression: Expression, positions: &mut [Vec3]) {
+        let Expression::Own(muscles) = expression else {
+            return;
+        };
+        for (eye, name) in (self.eyeballs().iter()).zip(["eyes_closed_r", "eyes_closed_l"]) {
+            let closed = smoothstep(0.55, 0.95, muscles.get(name));
+            if closed > 0.0 {
+                eye.cover(closed, &self.lids(eye), positions);
+            }
+        }
+    }
+
+    /// Points of the skin in front of an eyeball, and how far (m) from it they
+    /// stay: the lining of the lids touches it.
+    fn lids(&self, eye: &Eyeball) -> Vec<(usize, f64)> {
+        let own: HashSet<usize> = eye.ball.iter().copied().collect();
+        let template: Vec<Vec3> = self.template.iter().map(|&p| wide(p)).collect();
+        let sum = (eye.pupil.iter()).fold([0.0; 3], |sum, &v| add(sum, template[v]));
+        let pupil = scale(sum, 1.0 / eye.pupil.len().max(1) as f64);
+        (0..self.vertex_count)
+            .filter(|v| length(sub(template[*v], pupil)) < 0.022 && !own.contains(v))
+            .map(|v| (v, lerp(0.001_4, 0.000_3, self.field("eyeSocket", v))))
+            .collect()
+    }
+
+    /// Pull at the muscles of an expression, a bit more on one side of the face
+    /// than on the other, as everybody does.
+    fn express(&self, profile: &Profile, expression: Expression, positions: &mut [Vec3]) {
+        let mut random = Randomizer::new(hash_seed(&format!("{}:muscles", profile.seed())));
+        let mut around = |range: f64| (random.next_f64() + random.next_f64() - 1.0) * range;
+        // The brows and the mouth of one face do not lean the same way.
+        let (above, below) = (around(0.24), around(0.24));
+        let muscles = expression.muscles();
+        for (index, movement) in self.moves.iter().enumerate() {
+            let side = match movement.name.rsplit_once('_') {
+                // Both eyes close all the way.
+                Some(("eyes_closed", _)) => 0.0,
+                Some((_, "l" | "lb" | "lt")) => 1.0,
+                Some((_, "r" | "rb" | "rt")) => -1.0,
+                _ => 0.0,
+            };
+            let brow = movement.name.contains("brow");
+            let lean = if brow { above } else { below };
+            movement.apply(muscles.amount(index) * (1.0 + lean * side), positions);
+        }
+    }
+
+    /// Children have full cheeks: a smile leaves no pit next to the corners of
+    /// their mouths. What lies deeper there than the skin around it comes out.
+    fn fill_cheeks(
+        &self,
+        amount: f64,
+        template: &[Vec3],
+        landmarks: &[Vec3],
+        positions: &mut [Vec3],
+    ) {
+        let share = |vertex: usize| {
+            let sides = [(48, -1.0), (54, 1.0)].map(|(corner, side)| {
+                let way = sub(template[vertex], landmarks[corner]);
+                let out = way[0] * side;
+                let near = ((out - 0.010) / 0.015).powi(2)
+                    + ((way[1] - 0.003) / 0.017).powi(2)
+                    + (way[2] / 0.030).powi(2);
+                // The lips stay as they are.
+                (-near).exp() * smoothstep(0.0, 0.006, out)
+            });
+            amount * sides[0].max(sides[1])
+        };
+        let mut around: std::collections::BTreeMap<usize, (f64, Vec<usize>)> = Default::default();
+        let skin = self.head.parts.iter().filter(|part| part.name == "skin");
+        let mut own = Vec::new();
+        for triangle in skin.flat_map(|part| part.indices.as_chunks::<3>().0) {
+            let ends = triangle.map(|vertex| self.head.sources[vertex as usize]);
+            let shares = ends.map(|vertex| share(vertex as usize));
+            if shares.iter().all(|&share| share < 0.02)
+                || self.field("mouthSock", ends[0] as usize) >= 0.05
+            {
+                continue;
+            }
+            own.push(ends);
+            for k in 0..3 {
+                let entry = around.entry(ends[k] as usize).or_default();
+                entry.0 = shares[k];
+                entry
+                    .1
+                    .extend([ends[(k + 1) % 3], ends[(k + 2) % 3]].map(|v| v as usize));
+            }
+        }
+        let normals = smooth_normals(positions, &own);
+        for _ in 0..50 {
+            let moves: Vec<(usize, Vec3)> = (around.iter())
+                .filter(|(_, (share, _))| *share >= 0.02)
+                .map(|(&vertex, (share, beside))| {
+                    let sum = beside
+                        .iter()
+                        .fold([0.0; 3], |sum, &v| add(sum, positions[v]));
+                    let middle = scale(sum, 1.0 / beside.len() as f64);
+                    let out = wide(normals[vertex]);
+                    let deep = dot(sub(middle, positions[vertex]), out).max(0.0);
+                    (vertex, scale(out, deep * share))
+                })
+                .collect();
+            for (vertex, way) in moves {
+                positions[vertex] = add(positions[vertex], way);
+            }
+        }
+    }
+
     /// The lids go up and down with the eyes.
     pub fn follow_gaze(&self, up: f64, positions: &mut [Vec3]) {
         let template: Vec<Vec3> = self.template.iter().map(|&p| wide(p)).collect();
         let landmarks = self.landmarks(&template);
         let drop = -up * if up < 0.0 { 0.2 } else { 0.1 };
+        let eyes = self.eyeballs();
+        let shapes = eyes.each_ref().map(|eye| eye.shape(positions));
         crate::aging::drop_lids([drop; 2], &landmarks, &template, positions);
         crate::aging::move_lower_lids([up * 0.05; 2], &landmarks, &template, positions);
+        for (eye, shape) in eyes.iter().zip(&shapes) {
+            eye.restore(shape, false, positions);
+        }
     }
 
     /// A smile shows the upper teeth; the lower ones stay behind the lip.
-    fn hide_lower_teeth(&self, positions: &mut [Vec3]) {
+    fn hide_lower_teeth(&self, share: f64, positions: &mut [Vec3]) {
         let parts = self.head.parts.iter();
         let lower: HashSet<u32> = parts
             .filter(|part| part.name == "lower_teeth_and_gums")
@@ -758,8 +1030,8 @@ impl Model {
             .collect();
         for vertex in lower {
             let position = &mut positions[vertex as usize];
-            position[1] -= 0.0055;
-            position[2] -= 0.003;
+            position[1] -= 0.0055 * share;
+            position[2] -= 0.003 * share;
         }
     }
 
@@ -807,6 +1079,109 @@ impl Model {
         }
     }
 
+    /// The inside of the mouth does not move with the skin, which may come to lie
+    /// behind it: take teeth, gums and the inside of the lips back under it.
+    fn keep_inside(&self, positions: &mut [Vec3]) {
+        /// Width (m) of the slices of a row of teeth, and how many there are.
+        const SLICE: f64 = 0.003;
+        const SLICES: usize = 25;
+        const FARTHEST: f64 = 0.003;
+        let around = Outside::new(self, positions);
+        let slice = |vertex: usize| {
+            let from_first = f64::from(self.template[vertex][0]) / SLICE;
+            (from_first + (SLICES / 2) as f64).clamp(0.0, (SLICES - 1) as f64)
+        };
+        // Teeth are hard: a row goes back as a whole, farther where it has to.
+        let mut back = [[0.0f64; SLICES]; 2];
+        for inner in self.inside.iter().filter(|inner| inner.tooth) {
+            if let Some(row) = inner.row
+                && let Some((out, normal)) = around.over(positions[inner.vertex])
+                && out > -inner.depth
+            {
+                let own = (out + inner.depth) / normal[2].max(0.4);
+                let most = &mut back[row][slice(inner.vertex).round() as usize];
+                *most = most.max(own.min(0.006));
+            }
+        }
+        for row in &mut back {
+            // As far as the next ones, less those that are farther away.
+            let own = *row;
+            for (k, back) in row.iter_mut().enumerate() {
+                for (other, far) in own.iter().enumerate() {
+                    let apart = k.abs_diff(other) as f64;
+                    *back = back.max(far * (1.0 - (apart / 5.0).powi(2)).max(0.0));
+                }
+            }
+        }
+        for inner in &self.inside {
+            let place = &mut positions[inner.vertex];
+            if let Some(row) = inner.row {
+                let at = slice(inner.vertex);
+                let row = &back[row];
+                let next = (at as usize + 1).min(SLICES - 1);
+                place[2] -= lerp(row[at as usize], row[next], at.fract());
+            }
+            if inner.tooth {
+                continue;
+            }
+            // In a fold, the way back leads to the skin on its other side.
+            let before = *place;
+            for _ in 0..4 {
+                match around.over(*place) {
+                    Some((out, normal)) if out > -inner.depth + 1e-6 => {
+                        *place = sub(*place, scale(normal, out + inner.depth));
+                    }
+                    _ => break,
+                }
+            }
+            // Next to the corners it may lead right across the open mouth.
+            if length(sub(*place, before)) > FARTHEST
+                && !(around.over(before)).is_some_and(|(_, way)| around.in_sight(before, way))
+            {
+                *place = before;
+            }
+        }
+    }
+
+    /// What has to stay under the skin: not deeper than on the average head.
+    fn inside_of_mouth(&self) -> Vec<Inner> {
+        const TEETH: f64 = 0.000_4;
+        const GUMS: f64 = 0.001_2;
+        // Next to the edge of the lips.
+        const EDGE: f64 = 0.000_3;
+        let template: Vec<Vec3> = self.template.iter().map(|&p| wide(p)).collect();
+        let around = Outside::new(self, &template);
+        let mut inner = Vec::new();
+        for part in &self.head.parts {
+            let row = match part.name.as_str() {
+                "upper_teeth_and_gums" => Some(0),
+                "lower_teeth_and_gums" => Some(1),
+                "skin" => None,
+                _ => continue,
+            };
+            let vertices = part.indices.iter();
+            let vertices = vertices.map(|&vertex| self.head.sources[vertex as usize] as usize);
+            let own: HashSet<usize> = vertices
+                .filter(|&vertex| row.is_some() || self.field("mouthSock", vertex) >= 0.5)
+                .collect();
+            inner.extend(own.into_iter().map(|vertex| {
+                let tooth = self.field("teeth", vertex).clamp(0.0, 1.0);
+                let own = match around.over(template[vertex]) {
+                    Some((out, _)) => (-0.6 * out).max(0.0),
+                    None => EDGE,
+                };
+                Inner {
+                    vertex,
+                    depth: lerp(GUMS, TEETH, tooth).min(own),
+                    row,
+                    tooth: row.is_some() && tooth > 0.02,
+                }
+            }));
+        }
+        inner.sort_unstable_by_key(|inner| inner.vertex);
+        inner
+    }
+
     /// Bring the lips together where the shape of the face leaves them apart.
     fn close_mouth(&self, template: &[Vec3], landmarks: &[Vec3], positions: &mut [Vec3]) {
         // Closed lips press on the teeth, which would show through them.
@@ -829,7 +1204,10 @@ impl Model {
             let line = crate::math::lerp3(left, right, (x - left[0]) / (right[0] - left[0]));
             let near = (1.0 - smoothstep(0.014, 0.022, x.abs()))
                 * (1.0 - smoothstep(0.003, 0.007, (y - line[1]).abs()));
-            position[2] -= 0.003 * near * smoothstep(0.001, 0.003, line[2] - z);
+            // The nape is as high as the mouth and also behind it.
+            let behind = line[2] - z;
+            let inside = smoothstep(0.001, 0.003, behind) * (1.0 - smoothstep(0.045, 0.07, behind));
+            position[2] -= 0.003 * near * inside;
         }
         // The lips move less than the push where it already fades.
         for _ in 0..4 {
@@ -937,9 +1315,93 @@ pub fn smooth_normals(positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> Vec<[f3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::moves::Muscles;
 
     /// Largest accepted distance to the JavaScript original, in millimeters.
     const TOLERANCE_MM: f64 = 0.001;
+
+    #[test]
+    fn expressions_are_made_of_muscles() {
+        let model = Model::load();
+        assert_eq!(model.moves.len(), 68);
+        for expression in Expression::ALL {
+            // Fails for a name that does not exist.
+            let still = expression.muscles() == Muscles::default();
+            assert_eq!(still, expression == Expression::Neutral);
+        }
+        let closed = Muscles::default().with("eyes_closed", 1.0).unwrap();
+        assert_eq!(closed.get("eyes_closed_l"), 1.0);
+        assert_eq!(closed.get("jaw_drop"), 0.0);
+        assert!(closed.with("eyebrow", 1.0).is_none());
+        let half = Muscles::default().towards(&closed, 0.5);
+        assert_eq!(half.get("eyes_closed"), 0.5);
+        // Left is the side of the player, at positive x.
+        let mean = |name: &str| {
+            let movement = model.moves.iter().find(|movement| movement.name == name);
+            let steps = movement.unwrap().steps();
+            let (sum, count) = steps.fold((0.0, 0.0), |(sum, count), (vertex, step)| {
+                let far = length(step);
+                (
+                    sum + far * f64::from(model.template[vertex][0]),
+                    count + far,
+                )
+            });
+            sum / count
+        };
+        for name in ["eyes_closed", "lip_corner_puller", "outer_brow_raiser"] {
+            assert!(mean(&format!("{name}_l")) > 0.01, "{name}");
+            assert!(mean(&format!("{name}_r")) < -0.01, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_inside_of_the_mouth_stays_inside() {
+        let model = Model::load();
+        let (mut worst, mut all) = (0, 0);
+        for seed in 0..12u32 {
+            let profile = Profile::someone(seed * 37 + 5);
+            for expression in Expression::ALL {
+                let positions = model.positions(&profile, expression);
+                let around = Outside::new(&model, &positions);
+                let out = model.inside.iter().filter(|inner| {
+                    let place = positions[inner.vertex];
+                    around.over(place).is_some_and(|(out, _)| out > 0.000_2)
+                });
+                let count = out.count();
+                worst = worst.max(count);
+                all += count;
+            }
+        }
+        eprintln!(
+            "inside of the mouth: {worst} of {} out at most, {all} in all",
+            model.inside.len()
+        );
+        // Some are between two folds of the lips, where nobody sees them.
+        assert!(worst * 250 <= model.inside.len(), "{worst}");
+    }
+
+    #[test]
+    fn nothing_comes_out_at_the_corners_of_the_mouth() {
+        let model = Model::load();
+        let people = (0..40u32).map(|seed| Profile::someone(seed * 13 + 5));
+        // The inside of the lip of this one came out next to the smile.
+        let known = "SF7~sports/default-v2~ajc3x~zp~fno31s~1e~f~124a4d~124a4d~4b270155542538000c272e335234304532383b07363a41003061~8000000000202000000020402110001~03dvf1b";
+        for profile in people.chain([known.parse().unwrap()]) {
+            for expression in [Expression::of(&profile), Expression::Smile, Expression::Sad] {
+                let positions = model.positions(&profile, expression);
+                let around = Outside::new(&model, &positions);
+                for inner in model.inside.iter().filter(|inner| !inner.tooth) {
+                    let place = positions[inner.vertex];
+                    if let Some((out, way)) = around.over(place)
+                        && way[2] > 0.0
+                    {
+                        let hidden = out < 0.001 || !around.in_sight(place, way);
+                        assert!(hidden, "{profile} {expression:?} {}", inner.vertex);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn heads_match_the_recorded_reference() {
@@ -1030,14 +1492,19 @@ mod tests {
             means.push(mean);
         }
         let usual = faces.iter().enumerate();
-        let usual = usual.map(|(k, face)| results[Expression::of(face) as usize][k][0]);
+        let number = |face: &Profile| {
+            let own = Expression::of(face);
+            let mut all = Expression::ALL.iter();
+            all.position(|&one| one == own).expect("its number")
+        };
+        let usual = usual.map(|(k, face)| results[number(face)][k][0]);
         let closed = usual.filter(|&open| open < 6.1).count();
         println!("{closed} of {PEOPLE} have their eyes half closed");
-        let [neutral, .., smile, _, sad, _] = means[..] else {
-            panic!("eight expressions");
+        let [neutral, .., smile, _, sad, _, _, _] = means[..] else {
+            panic!("ten expressions");
         };
         assert!((8.2..9.3).contains(&neutral[0]), "eyes {} mm", neutral[0]);
-        assert!((-0.8..0.3).contains(&neutral[1]), "mouth {} mm", neutral[1]);
+        assert!((0.0..1.2).contains(&neutral[1]), "mouth {} mm", neutral[1]);
         assert!(smile[1] > 3.0, "smile {} mm", smile[1]);
         assert!(neutral[1] - sad[1] > 2.0, "sad {} mm", sad[1]);
         assert!(closed * 10 < PEOPLE as usize, "{closed} faces look sleepy");

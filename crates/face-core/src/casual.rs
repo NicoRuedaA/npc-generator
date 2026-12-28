@@ -69,6 +69,8 @@ pub struct Casual {
     pub shoe_color: Rgb,
     pub print: Print,
     pub apron: Option<Rgb>,
+    /// How far (mm) below the collar a shirt, polo or jacket is open in front.
+    pub open: u8,
     /// Of the hat that belongs to a uniform.
     pub hat_color: Option<Rgb>,
 }
@@ -86,6 +88,22 @@ const BOTTOMS: [u32; 9] = [
 ];
 
 const TRIMS: [u32; 6] = [0xf1efe9, 0x1f2937, 0x7a2f2b, 0x2f4a72, 0xc08a2e, 0x24503c];
+
+/// Many leave a button or two undone, but not in a uniform.
+fn undone(top: CasualTop, profile: &Profile) -> u8 {
+    let mut random = Randomizer::new(hash_seed(&format!("{}:undone", profile.seed())));
+    let (share, least, most) = match top {
+        CasualTop::Shirt => (0.72, 58, 100),
+        CasualTop::Polo => (0.80, 55, 95),
+        CasualTop::TrackJacket => (0.65, 45, 120),
+        _ => return 0,
+    };
+    if !random.chance(share) {
+        return 0;
+    }
+    let most = if profile.is_minor() { least } else { most };
+    least + random.below(u32::from(most - least) + 1) as u8
+}
 
 impl Casual {
     const ITEMS: [Extra; 6] = [
@@ -165,6 +183,7 @@ impl Casual {
                 9 => Some(Rgb(0xeeeeea)),
                 _ => None,
             },
+            open: 0,
             hat_color: match trade {
                 1 | 10 => Some(Rgb(below)),
                 4 => Some(Rgb(pick(&[0xf1f1ee, 0xf2c417, 0x2563a8, ORANGE]))),
@@ -253,6 +272,7 @@ impl Casual {
             shoe_color,
             print: Print::None,
             apron: None,
+            open: undone(top, profile),
             hat_color: None,
         })
     }

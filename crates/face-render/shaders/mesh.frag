@@ -56,6 +56,25 @@ float hairThreshold(float front) {
   float backWeight = smoothstep(0.05, 0.75, -front);
   return uHairStyle.x * frontWeight + uHairStyle.y * backWeight;
 }
+// How far (mm) a place of the average head is inside of the hairline around the
+// ear. Must match beside_ear in scalp.rs.
+float besideEar(vec3 place, float sideburn) {
+  vec2 at = place.zy * 1000.0;
+  if (abs(at.x) > 70.0 || at.y < 228.0 || at.y > 350.0) return -100.0;
+  vec2 line[14] = vec2[14](vec2(57.0, 322.0), vec2(53.0, sideburn), vec2(38.0, sideburn), vec2(35.0, 296.0),
+    vec2(30.0, 303.0), vec2(10.0, 305.0), vec2(3.0, 300.0), vec2(-1.0, 288.0), vec2(-5.0, 270.0),
+    vec2(-9.0, 252.0), vec2(-22.0, 244.0), vec2(-62.0, 241.0), vec2(-62.0, 348.0), vec2(57.0, 348.0));
+  float least = 1e6;
+  bool inside = false;
+  vec2 last = line[13];
+  for (int k = 0; k < 14; k++) {
+    vec2 way = line[k] - last, from = at - last;
+    least = min(least, length(from - way * clamp(dot(from, way) / dot(way, way), 0.0, 1.0)));
+    if ((last.y > at.y) != (line[k].y > at.y) && from.x < way.x * from.y / way.y) inside = !inside;
+    last = line[k];
+  }
+  return inside ? least : -least;
+}
 float hairCoverage(float scalp, float front) {
   float threshold = hairThreshold(front);
   if (uSkinDetail2.z > 0.5) {
@@ -66,12 +85,16 @@ float hairCoverage(float scalp, float front) {
     float side = (abs(p.x) - 0.045) / 0.017, middle = p.x / 0.012;
     float shape = (uHairlineShape.x * exp(-side * side) - uHairlineShape.y * exp(-middle * middle)) * forehead;
     float above = scalp - threshold - shape;
-    float facing = smoothstep(0.55, 0.85, front);
-    float upward = noise3(p * vec3(1700.0, 130.0, 130.0)), backward = noise3(p * vec3(400.0, 1700.0, 130.0));
+    float ear = besideEar(p, uHairlineShape.z) - 60.0 * smoothstep(0.15, 0.4, vB.z);
+    float near = max(1.0 - abs(above - ear) / 24.0, 0.0);
+    above = max(above, ear) + 6.0 * near * near;
+    float facing = max(smoothstep(0.55, 0.85, front), smoothstep(0.15, 0.55, -front));
+    float upward = noise3(p * vec3(1700.0, 130.0, front < 0.0 ? 1700.0 : 130.0)), backward = noise3(p * vec3(400.0, 1700.0, 130.0));
     float streak = mix(backward, upward, facing) - 0.5;
     float wander = noise3(p * 95.0) - 0.5;
     above += streak * (uHairPart.x > 0.5 ? 5.0 : 9.0) + wander * 7.0;
-    float shaved = 1.0 - uHairStyle.z * (1.0 - smoothstep(0.15, 0.85, front)) * (1.0 - smoothstep(0.0, 45.0, scalp - threshold));
+    // Fades end in a shadow of stubble, and that in bare skin.
+    float shaved = 1.0 - uHairStyle.z * (1.0 - smoothstep(0.15, 0.85, front)) * (1.0 - smoothstep(-2.0, 32.0, scalp - threshold));
 #ifdef STYLED
     if (uBareCrown > 0.0) {
       // Must match HairStyle::crown.
@@ -151,10 +174,115 @@ vec4 trouserSeams() {
   }
   return vec4(seam, stitch, layer, 0.0);
 }
+// What wear and washing do to denim.
+vec3 washed(vec3 dyed, vec3 rest, float height, float footprint) {
+  vec3 own = uSkinMottleOffset;
+  float much = mix(0.35, 1.0, fract(own.x * 7.31 + own.y * 3.17));
+  // Its yarns are uneven: pale and dark streaks run down the legs.
+  // Along the cloth, not through the air: around the leg.
+  float size = clamp((vEyeMask.y + 0.01) / max(height - vSurface.y + 0.01, 0.01), 0.4, 1.4);
+  vec2 leg = vec2(abs(rest.x) - (0.097 + 0.097 * (0.872 - height)) * size, vEyeMask.x);
+  vec3 at = vec3(atan(leg.x, leg.y) * 0.085, height, rest.x > 0.0 ? 0.5 : 0.0) + vec3(0.0, own.yz * 0.1);
+  float slub = (noise3(at * vec3(1700.0, 34.0, 97.0)) - 0.5) * (1.0 - smoothstep(0.0004, 0.0011, footprint));
+  slub += 0.55 * (noise3(at * vec3(760.0, 13.0, 53.0) + 7.0) - 0.5) * (1.0 - smoothstep(0.0008, 0.0021, footprint));
+  vec3 color = dyed * exp(0.45 * slub);
+  // Pale in front of the thighs and knees, and where people sit.
+  float side = vEyeMask.x, across = abs(-1.5 - vUv.x);
+  float patches = 0.55 + 0.9 * noise3(rest * vec3(24.0, 12.0, 24.0) + own);
+  float ahead = (side - 0.112) / 0.056, behind = (side + 0.125) / 0.070;
+  float pale = exp(-ahead * ahead) * smoothstep(0.30, 0.56, height) * (1.0 - smoothstep(0.74, 0.90, height));
+  pale += 0.7 * exp(-behind * behind) * smoothstep(0.74, 0.82, height) * (1.0 - smoothstep(0.84, 0.92, height));
+  pale *= patches;
+  // Creases of sitting fan out from between the legs.
+  float fan = 0.0;
+  for (int i = 0; i < 5; ++i) {
+    float k = float(i);
+    float line = 0.800 + 0.017 * k + (0.10 + 0.13 * k) * across + 0.010 * (noise3(vec3(across * 26.0, k * 5.0, own.z)) - 0.5);
+    float wide = 0.0034 + 0.0016 * noise3(vec3(across * 40.0, k * 3.0 + 9.0, own.y));
+    float off = (height - line) / wide;
+    float from = 0.022 + 0.010 * fract(k * 0.618 + own.x);
+    fan += exp(-off * off) * smoothstep(from, from + 0.030, across) * (1.0 - smoothstep(0.105, 0.155, across)) * (0.5 + 0.5 * fract(k * 0.382 + own.z));
+  }
+  pale += 0.75 * fan * smoothstep(0.03, 0.06, side);
+  vec3 thread = mix(vec3(dot(dyed, vec3(0.2126, 0.7152, 0.0722))), dyed, 0.75) * 1.35 + vec3(0.075, 0.085, 0.095);
+  // Yarns that stand out lose their dye first.
+  return mix(color, thread, clamp(pale * much * (0.55 + 0.9 * slub), 0.0, 0.75));
+}
+#endif
+#ifdef WHOLE_BODY
+// Creases that cloth keeps from being worn, finer than the folds of the mesh:
+// ridges that run into each other, `size` (m) apart. Height from 0 to 1.
+float creases(vec3 p, float size) {
+  vec3 seed = uSkinMottleOffset;
+  vec3 bent = p + (vec3(noise3(p * 13.0 + seed), noise3(p * 13.0 + seed + 19.0), noise3(p * 13.0 + seed + 41.0)) - 0.5) * 0.045;
+  // They lean one way here and another way there.
+  vec3 q = vec3(bent.x * 0.8 + bent.y * 0.6, (bent.y * 0.8 - bent.x * 0.6) * 0.45, bent.z * 0.7) / size + seed;
+  vec3 r = vec3(bent.x * 0.7 - bent.y * 0.7, (bent.y * 0.7 + bent.x * 0.7) * 0.45, bent.z * 0.7) / size + seed + 7.0;
+  vec4 off = 2.0 * vec4(noise3(q * 0.55), noise3(r * 0.55), noise3(q * 1.2 + 9.0), noise3(r * 1.2 + 9.0)) - 1.0;
+  // Round on top: cloth is no paper.
+  vec4 far = 1.14 - sqrt(off * off + 0.02);
+  float way = smoothstep(0.35, 0.65, noise3(p * 9.0 + seed + 5.0));
+  float broad = mix(far.x, far.y, way), fine = mix(far.z, far.w, way);
+  broad *= broad;
+  return broad * broad * 0.7 + fine * fine * fine * 0.3 * smoothstep(0.1, 0.6, broad);
+}
+// A fold where a noise crosses its middle: round, and steeper on one side.
+float foldAt(float noise, float sharp) {
+  float off = (noise - 0.5) * sharp;
+  off *= off > 0.0 ? 0.7 : 1.5;
+  return exp(-off * off);
+}
+// Folds that run away from a point where cloth is held: some `many` of them in
+// a radian, that wander a little and end at different distances.
+float fan(vec2 way, float many, float seed) {
+  float far = length(way);
+  float turn = atan(way.y, way.x) * many;
+  float wander = noise3(vec3(way * 20.0, seed)) - 0.5;
+  float fold = foldAt(noise3(vec3(turn + wander * 0.9, far * 4.0, seed + 3.0)), 6.5);
+  float length_ = 0.05 + 0.09 * noise3(vec3(turn * 0.7, 2.0, seed + 11.0));
+  return fold * smoothstep(0.010, 0.040, far) * (1.0 - smoothstep(length_, length_ * 2.2, far));
+}
+// How the cloth of tops hangs on somebody: folds from under the arms over the
+// chest, from the tips of the shoulders down, and around the sleeves. `at` is
+// the way to the left, up from the neckline and to the front (m), `turn` that
+// around the arm. Height from 0 to about 1.
+float hanging(vec3 at, float along, float turn) {
+  float side = uSkinMottleOffset.x * 7.0 + (at.x > 0.0 ? 0.0 : 31.0);
+  // Others behind than in front, and no jump between them.
+  float seed = side + at.z * 9.0;
+  vec2 p = vec2(abs(at.x), at.y);
+  float under = fan((p - vec2(0.185, -0.150)) * vec2(-1.0, 1.0), 2.6, seed);
+  float over = fan((p - vec2(0.172, -0.012)) * vec2(-1.0, -1.0), 2.8, seed + 17.0);
+  // Below the chest the rest falls straight down, all the way across.
+  float all = uSkinMottleOffset.y * 5.0;
+  float down = foldAt(noise3(vec3(at.x * 13.0 + 1.2 * noise3(vec3(at.xy * 7.0, all)), at.y * 2.4, all + 23.0 + at.z * 9.0)), 4.5);
+  down *= smoothstep(-0.06, -0.22, at.y);
+  float held = smoothstep(0.02, 0.06, p.x);
+  float trunk = 1.0 - (1.0 - under * held) * (1.0 - 0.8 * over * held) * (1.0 - 0.55 * down);
+  float sleeve = along * 24.0 + 1.1 * sin(turn + side) + 1.2 * noise3(vec3(along * 9.0, cos(turn), side));
+  sleeve = foldAt(noise3(vec3(sleeve, cos(turn) * 1.1, sin(turn) * 1.1 + side)), 4.5);
+  return mix(trunk, sleeve, smoothstep(-0.01, 0.03, along));
+}
+// Broad folds of tops where they rest: from the sides of the neck over the
+// collarbones, and slack cloth across the chest. The same place, 0 to 1.
+float resting(vec3 at) {
+  float all = uSkinMottleOffset.y * 5.0 + at.z * 6.0;
+  vec2 p = vec2(abs(at.x), at.y);
+  float neck = fan((p - vec2(0.060, 0.022)) * vec2(1.0, -1.0), 2.2, all + (at.x > 0.0 ? 47.0 : 71.0));
+  neck *= smoothstep(0.004, 0.045, p.x);
+  vec2 bent = at.xy + 0.07 * (vec2(noise3(vec3(at.xy * 9.0, all + 3.0)), noise3(vec3(at.xy * 9.0, all + 13.0))) - 0.5);
+  // They sag: lower in the middle than below the shoulders.
+  float sag = bent.y + 1.3 * bent.x * bent.x * (1.0 - 6.0 * bent.x * bent.x);
+  float slack = foldAt(noise3(vec3(bent.x * 5.0, (bent.y * 1.5 - sag * 0.5) * 15.0, all + 61.0)), 4.2);
+  slack *= smoothstep(-0.015, -0.060, at.y) * (1.0 - smoothstep(0.12, 0.19, p.x)) * smoothstep(0.25, 0.6, noise3(vec3(at.xy * 6.0, all + 29.0)));
+  return 1.0 - (1.0 - 0.8 * neck) * (1.0 - slack);
+}
 #endif
 // Height (m) over the line of the collar, which rises to the sides and the back
 // of the neck on new faces. Must match `Bust::above_collar`.
 float overCollar(vec3 p) {
+  vec2 off = p.xz - uCollarTurn.zw;
+  p.xz = uCollarTurn.zw + vec2(off.x * uCollarTurn.y - off.y * uCollarTurn.x, off.y * uCollarTurn.y + off.x * uCollarTurn.x);
   float height = p.y + 0.12 * (p.z - uCollarPlane.y);
   if (uSkinDetail2.z > 0.5) height -= 4.0 * p.x * p.x + 0.12 * max(uCollarPlane.y - p.z, 0.0);
   return height - uCollarPlane.x;
@@ -169,9 +297,18 @@ float hairPartMask() {
   // A slightly wandering, uneven line rather than a ruled one; the strands
   // part along the same bends.
   float phase = uHairPart.y * 9000.0;
-  float bend = 0.0009 * sin(p.z * 190.0 + phase) + 0.0005 * sin(p.z * 470.0 + 1.7 * phase);
+  float bend = uSkinDetail2.z > 0.5
+    ? 0.0006 * sin(p.z * 85.0 + phase) + 0.00015 * sin(p.z * 260.0 + 1.7 * phase)
+    : 0.0009 * sin(p.z * 190.0 + phase) + 0.0005 * sin(p.z * 470.0 + 1.7 * phase);
   float distance_ = abs(p.x - (uHairPart.y + uHairPart.z * p.z) - bend + (noise3(p * 160.0) - 0.5) * 0.0009);
-  return mix(1.0, smoothstep(0.0002, 0.0009 + 0.0005 * noise3(p * 70.0 + 3.1), distance_), along * 0.9);
+  float wide = 0.0009 + 0.0005 * noise3(p * 70.0 + 3.1);
+  if (uSkinDetail2.z > 0.5) {
+    // The hair lies down on the scalp over some millimeters.
+    float uneven = 0.6 * noise3(p * vec3(200.0, 200.0, 420.0)) + 0.4 * noise3(p * vec3(300.0, 300.0, 1100.0) + 5.0);
+    float bare = smoothstep(-0.0005, 0.0015, distance_ + 0.0017 * (uneven - 0.36));
+    return mix(1.0, bare, along * 0.9);
+  }
+  return mix(1.0, smoothstep(0.0002, wide, distance_), along * 0.9);
 }
 // Key-light visibility from the fixed-volume depth map: blocker search, then a
 // contact-hardening PCF kernel (PCSS). Near the terminator a larger bias leaves
@@ -181,7 +318,12 @@ float hairPartMask() {
 // receivers pass a wider minimum kernel: eyelashes are thinner than their
 // penumbra, so their stochastic shadow-map coverage must average into soft
 // partial streaks.
+#ifdef WHOLE_BODY
+// Body and clothes stand by the same light as the face.
+float skinSoftness() { return uSkinDetail2.z; }
+#else
 float skinSoftness() { return uComponent == 0 ? uSkinDetail2.z : 0.0; }
+#endif
 float keyShadow(vec3 worldNormal, float nl, float wrap, float minPenumbraTexels, float selfBias) {
   if (uShadowParams.x < 0.5) return 1.0;
   // Facing away beyond the diffuse wrap: no light reaches it, skip the map.
@@ -205,6 +347,17 @@ float keyShadow(vec3 worldNormal, float nl, float wrap, float minPenumbraTexels,
     float depth = texture(uShadowDepth, coord.xy + VOGEL8[i] * search).r;
     if (depth < receiver) { blockerSum += depth; blockerCount += 1.0; }
   }
+#ifdef WHOLE_BODY
+  // So few looks miss what is just at their rim, which would draw a line.
+  float found = 1.0;
+  if (soft > 0.5) {
+    for (int i = 0; i < 16; ++i) {
+      float depth = texture(uShadowDepth, coord.xy + VOGEL16[i].yx * search * 1.25).r;
+      if (depth < receiver) { blockerSum += depth; blockerCount += 1.0; }
+    }
+    found = min(blockerCount / 3.0, 1.0);
+  }
+#endif
   if (blockerCount < 0.5) return 1.0;
   float penumbra = clamp((receiver - blockerSum / blockerCount) * uShadowParams.z * mix(1.0, 2.0, soft), texel * minPenumbraTexels, mix(0.007, 0.014, soft) / diameter);
   vec2 pixel = floor(gl_FragCoord.xy);
@@ -224,7 +377,11 @@ float keyShadow(vec3 worldNormal, float nl, float wrap, float minPenumbraTexels,
     float theta = float(i) * 2.39996323;
     lit += texture(uShadowMap, vec3(coord.xy + rotation * vec2(cos(theta), sin(theta)) * radius, receiver));
   }
+#ifdef WHOLE_BODY
+  return mix(1.0, lit / 32.0, found);
+#else
   return lit / 32.0;
+#endif
 }
 // Key-light visibility for thin strands (eyelashes): a fixed 4-tap bilinear
 // PCF around a lookup pushed towards the light, without a blocker search.
@@ -323,22 +480,36 @@ float charlieSheen(vec3 n, vec3 l, vec3 v, float roughness) {
 }
 // Photographed cloth on whatever way the surface looks: the slope of its
 // threads as a way in the space of the figure.
-vec3 clothSides() {
-  vec3 facing = abs(normalize(cross(dFdx(vObject), dFdy(vObject))));
+vec3 clothSides(vec3 place) {
+  vec3 facing = abs(normalize(cross(dFdx(place), dFdy(place))));
   vec3 share = pow(facing + 1e-3, vec3(6.0));
   return share / (share.x + share.y + share.z);
 }
 vec4 clothWeave(vec3 place, float layer, float size) {
-  vec3 share = clothSides();
+  vec3 share = clothSides(place);
   vec3 p = place / size;
   vec2 x = texture(uFabrics, vec3(p.z, -p.y, layer)).rg - 128.0 / 255.0;
   vec2 y = texture(uFabrics, vec3(p.x, -p.z, layer)).rg - 128.0 / 255.0;
   vec2 z = texture(uFabrics, vec3(p.x, -p.y, layer)).rg - 128.0 / 255.0;
   return vec4(2.0 * (vec3(0.0, x.y, x.x) * share.x + vec3(y.x, 0.0, y.y) * share.y + vec3(z.xy, 0.0) * share.z), 0.0);
 }
+#ifdef WHOLE_BODY
+// A way along a surface before the pose, after it: `rest` is the place of the
+// pixel before.
+vec3 posedWay(vec3 way, vec3 rest) {
+  vec3 rx = dFdx(rest), ry = dFdy(rest);
+  float a = dot(rx, rx), b = dot(rx, ry), c = dot(ry, ry);
+  float area = a * c - b * b;
+  if (area < 1e-6 * a * c) return vec3(0.0);
+  float u = dot(way, rx), v = dot(way, ry);
+  vec3 moved = (dFdx(vObject) * (u * c - v * b) + dFdy(vObject) * (v * a - u * b)) / area;
+  // Cloth that hangs far from its pattern is no coarser for that.
+  return moved * min(1.0, length(way) / max(length(moved), 1e-9));
+}
+#endif
 // Its tone (a logarithm) and roughness, relative to their mean.
 vec4 clothTone(vec3 place, float layer, float size) {
-  vec3 share = clothSides();
+  vec3 share = clothSides(place);
   vec3 p = place / size;
   vec2 tone = texture(uFabrics, vec3(p.z, -p.y, layer)).ba * share.x;
   tone += texture(uFabrics, vec3(p.x, -p.z, layer)).ba * share.y;
@@ -528,6 +699,15 @@ vec3 uniformColor(vec3 base, int print, float turn, float radius, float down, fl
   // Shoulders and the top of the sleeves.
   return mix(base, trim, covering(sleeve ? 0.045 - along : 0.115 - down - 0.10 * radius, pixel));
 }
+// Way (m) down from the neckline over the cloth of a top. The shoulders are
+// flat: by height alone, a pattern would be as broad as they are.
+float laid(float aside, float front, float down) {
+  const float ROUND = 0.07;
+  float top = uShoulders.x + uShoulders.y * (sqrt(pow(aside - 0.07, 2.0) + 0.0004) + aside - 0.07) * 0.5;
+  float below = max(down - top, 0.0);
+  if (below >= ROUND) return down + ROUND * 0.5708;
+  return top + ROUND * atan(abs(front - uShoulders.z) + 1e-5, ROUND - below);
+}
 // Colors of street tops: `turn` goes once around the trunk, `radius` is the way
 // from its middle and `down` that from the collar (m); `along` and `around` are
 // the same on the sleeves.
@@ -536,10 +716,12 @@ vec3 garmentColor(float turn, float radius, float down, float along, float aroun
   int print = int(uGarmentTrim.w + 0.5);
   if (print > 0) return uniformColor(base, print, turn, radius, down, along, pixel);
   if (uGarment.w < 0.5) return base;
-  bool sleeve = along > 0.05;
-  // Around the trunk it is a length from the middle of the front or the back to
-  // the seams at the sides, which gets shorter towards the neck.
-  vec2 at = sleeve ? vec2(around * 0.42, along) : vec2(min(abs(turn), 0.5 - abs(turn)) * 6.2831853 * min(1.4 * radius, 0.15), down);
+  bool sleeve = along > 0.0;
+  // Cloth is cut from flat pieces: its threads go straight up from the hem to
+  // the shoulders, and only at the sides, under the arms, around the trunk.
+  float across = radius * abs(sin(turn * 6.2831853));
+  float side = min(abs(turn), 0.5 - abs(turn)) * 6.2831853 * 0.15;
+  vec2 at = sleeve ? vec2(around * 0.42, along) : vec2(mix(across, side, smoothstep(0.08, 0.17, across) * smoothstep(0.17, 0.27, down)), laid(across, radius * cos(turn * 6.2831853), down));
   if (uGarment.w < 1.5) {
     // Shirts have thin stripes that go down, the others broad ones around.
     if (vSurface.x > 14.5 && vSurface.x < 15.5) {
@@ -567,8 +749,9 @@ float scarAt(vec3 p) {
   return 1.0 - smoothstep(0.55, 1.5, abs(length(off) + wander) / wide);
 }
 vec3 scarred(vec3 skin, float scar) {
-  vec3 fresh = mix(skin * vec3(1.55, 1.30, 1.28) + vec3(0.045, 0.024, 0.022), skin * vec3(1.06, 0.82, 0.82) + vec3(0.085, 0.045, 0.045), uSkinLightness);
-  return mix(skin, fresh, scar * 0.92);
+  // Old ones: paler than the skin around them, a little rosy on fair skin.
+  vec3 healed = mix(skin * vec3(1.42, 1.28, 1.26) + vec3(0.030, 0.018, 0.016), skin * vec3(1.05, 0.93, 0.93) + vec3(0.040, 0.026, 0.026), uSkinLightness);
+  return mix(skin, healed, scar * 0.85);
 }
 // Skin without pigment. `region` is how likely it is at the place, and `p` is
 // the same on both sides of the body.
@@ -752,9 +935,15 @@ vec3 scanPlace() {
   return vec3(uv + moved * 0.03, edge.x * edge.y);
 }
 // Folds of the skin where muscles press it together: height (valleys below
-// zero) of all of them at their present depth.
-float wrinkleHeight(vec2 uv, vec2 dx, vec2 dy) {
-  return dot((textureGrad(uWrinkleMap, (uv - SCAN_REGION.xy) / SCAN_REGION.z, dx, dy) - 128.0 / 255.0) * 2.0, uWrinkles);
+// zero) of all of them at their present depth, twice.
+vec2 wrinkleHeight(vec2 uv, vec2 dx, vec2 dy) {
+  vec2 at = (uv - SCAN_REGION.xy) / SCAN_REGION.z;
+  float height = dot((textureGrad(uWrinkleMap, vec3(at, 0.0), dx, dy) - 128.0 / 255.0) * 2.0, uWrinkles);
+  if (uWrinklesAge.y <= 0.0) return vec2(height);
+  // The second picture has what comes with the years. Those lines are too
+  // shallow to be as dark: the last value is for the color.
+  vec4 fine = (textureGrad(uWrinkleMap, vec3(at, 1.0), dx, dy) - 128.0 / 255.0) * 2.0 * uWrinklesAge;
+  return height + vec2(dot(fine, vec4(1.0)), dot(fine, vec4(0.70, 0.42, 0.55, 0.75)));
 }
 // Fine relief of the skin, -1..1: shares of forehead, cheek, nose and chin, 4 cm a tile.
 const vec2 MICRO_TILES = vec2(13.3, 12.2);
@@ -1083,7 +1272,7 @@ void main() {
     if (uSkinDetail2.z > 0.5) {
       // Lashes are darker than the hair of the head, whatever its color.
       float fair = dot(fibre, vec3(0.2126, 0.7152, 0.0722));
-      fibre *= mix(1.0, 0.45, smoothstep(0.004, 0.05, fair));
+      fibre *= mix(0.7, 0.32, smoothstep(0.004, 0.05, fair));
       fibre = mix(fibre, fibre * 1.2, vSurface.x * 0.6);
     } else
     fibre = mix(fibre, fibre * 1.35 + vec3(0.01, 0.008, 0.006), vSurface.x * 0.6);
@@ -1190,10 +1379,10 @@ void main() {
       }
       lipCreases = clamp(lipLine, -0.9, 0.4);
       vec2 foldX = dFdx(vUv) / SCAN_REGION.z, foldY = dFdy(vUv) / SCAN_REGION.z;
-      float folds = wrinkleHeight(vUv, foldX, foldY);
-      dx += (wrinkleHeight(vUv + dFdx(vUv), foldX, foldY) - folds) * 0.00055;
-      dy += (wrinkleHeight(vUv + dFdy(vUv), foldX, foldY) - folds) * 0.00055;
-      wrinkled = clamp(-folds, 0.0, 1.0) * open;
+      vec2 folds = wrinkleHeight(vUv, foldX, foldY);
+      dx += (wrinkleHeight(vUv + dFdx(vUv), foldX, foldY).x - folds.x) * 0.00055;
+      dy += (wrinkleHeight(vUv + dFdy(vUv), foldX, foldY).x - folds.x) * 0.00055;
+      wrinkled = clamp(-folds.y, 0.0, 1.0) * open;
       vec3 tone = (textureGrad(uSkinTone, scan.xy, scanX, scanY).rgb - 128.0 / 255.0) * 2.0 * scan.z;
       vec3 slope = sign(determinant) * (dx * r1 + dy * r2);
       float smooth_ = 1.0 - clamp(vEyeMask.y + vB.w, 0.0, 1.0);
@@ -1355,9 +1544,9 @@ void main() {
       albedo = mix(albedo, vec3(0.36, 0.105, 0.095), vA.y);
       aoFloor = max(aoFloor, 0.4 * vA.y);
       specularWeight *= 1.0 - vA.y;
-      if (uSkinDetail2.w > 0.5) {
+      if (uSkinDetail2.w > 0.0) {
         // Closed lips meet in a soft dark line, whatever lies behind it.
-        float inside = max(smoothstep(0.05, 0.5, vA.y), seam);
+        float inside = max(smoothstep(0.05, 0.5, vA.y), seam) * uSkinDetail2.w;
         lipInside = inside;
         // The deeper, the darker: a soft shade instead of a drawn line.
         float deep = 1.0 - smoothstep(0.0, 0.0017, abs(vTemplate.y - mix(0.2320, 0.2307, clamp(pow(vTemplate.x / 0.0255, 2.0), 0.0, 1.0))));
@@ -1424,25 +1613,56 @@ void main() {
       // that fade out before they would alias. Buzz cuts and fades show it.
       float coverage = hairCoverage(vC.x, vC.y);
       float part = hairPartMask();
+      vec3 skinUnder = albedo;
       float density = coverage * part;
       float footprint = max(length(dFdx(vObject)), length(dFdy(vObject)));
       float follicles = mix(noise3(vObject * 2600.0) * 0.7 + noise3(vObject * 900.0) * 0.3, 0.5, smoothstep(0.00022, 0.0007, footprint));
       // Roots are darker than sunlit or bleached lengths.
-      vec3 roots = uHair * mix(0.62, 0.36, uSkinDetail2.z * smoothstep(0.03, 0.2, uHair.g));
+      float light = uSkinDetail2.z * smoothstep(0.006, 0.06, uHair.g);
+      vec3 roots = uHair * mix(0.62, mix(1.25, 0.85, smoothstep(0.06, 0.25, uHair.g)), light);
       // Where the hair is dense (not on buzz cuts) no skin shows between the roots.
-      float dense = smoothstep(0.75, 1.0, density) * step(0.7, uHairPart.w);
+      float dense = smoothstep(mix(0.75, 0.42, uSkinDetail2.z * uHairStyle.z), 1.0, density) * step(0.7, uHairPart.w);
+      // The sides of a mohawk are a buzz cut.
+      float clipped = uHairlineShape.w > 0.0 ? smoothstep(0.8, 1.2, abs(vTemplate.x) / uHairlineShape.w) : 0.0;
+      dense *= 1.0 - clipped;
+      // Clippers leave a dot for each hair.
+      float cut = uSkinDetail2.z * max(uHairStyle.z, 0.55 * clipped) * (1.0 - dense) * (1.0 - smoothstep(0.00022, 0.0007, footprint));
+      follicles = mix(follicles, 2.6 * smoothstep(0.50, 0.72, noise3(vObject * 2300.0)), 0.75 * cut);
+      if (uSkinDetail2.z > 0.5) {
+        // What shows between the strands are more of them, lying the same way
+        // and in their shade: across the head from a parting and at the
+        // sides, and to the front from elsewhere.
+        float aside = max(step(0.5, uHairPart.x), smoothstep(0.35, 0.75, abs(normalize(vWorldNormal).x)));
+        vec3 q = vObject;
+        float front = noise3(vec3(q.x * 2100.0, (q.z - q.y) * 130.0, 3.0)) * 0.6 + noise3(vec3(q.x * 800.0, (q.z - q.y) * 60.0, 8.0)) * 0.4;
+        float side = noise3(vec3(q.z * 2100.0, (abs(q.x) - q.y) * 130.0, 3.0)) * 0.6 + noise3(vec3(q.z * 800.0, (abs(q.x) - q.y) * 60.0, 8.0)) * 0.4;
+        float streak = smoothstep(0.25, 0.8, mix(front, side, aside));
+        roots *= mix(1.0, mix(mix(0.28, 0.62, light), 1.35, streak), dense * (1.0 - smoothstep(0.0003, 0.0009, footprint) * 0.6));
+        occlusion *= 1.0 - mix(0.45, 0.15, light) * dense;
+      }
+      // Fair and grey roots hide no skin: it shows between them, in their shade.
+      float fair = uSkinDetail2.z * smoothstep(0.10, 0.40, uHair.g);
+      vec3 pale = mix(vec3(dot(albedo, vec3(0.299, 0.587, 0.114))), albedo, 0.5);
+      // Blond ones keep their own color; only grey ones take that of the skin.
+      float tinted = smoothstep(0.15, 0.5, (uHair.r - uHair.b) / max(uHair.r, 1e-3));
+      // Light goes through many of them, which leaves it warmer than one hair,
+      // and some of the skin still shows: without that, blond turns olive.
+      vec3 warm = mix(pow(uHair, vec3(1.0, 1.15, 1.35)), skinUnder, 0.35) * 0.78;
+      roots = mix(roots, mix(pale * mix(vec3(0.68), uHair, 0.35), warm, tinted), fair);
       albedo = mix(albedo, roots, clamp(density * mix(uHairPart.w * mix(0.72, 1.18, follicles), 1.0, dense), 0.0, 1.0));
       // The parting: a narrow line of paler, unexposed scalp in the shade of
       // the hair on both sides (darker and less saturated than the face).
       float parting = coverage * (1.0 - part);
-      albedo = mix(albedo, mix(vec3(dot(albedo, vec3(0.299, 0.587, 0.114))), albedo, 0.3) * 0.55, parting * 0.9);
+      vec3 scalp = mix(vec3(dot(albedo, vec3(0.299, 0.587, 0.114))), albedo, 0.3) * 0.55;
+      if (uSkinDetail2.z > 0.5) scalp = mix(vec3(dot(skinUnder, vec3(0.299, 0.587, 0.114))), skinUnder, 0.8) * mix(mix(0.56, 0.76, follicles), 0.82, light);
+      albedo = mix(albedo, scalp, parting * 0.9);
       roughness = mix(roughness, 0.62, max(density, parting));
       // ...deep in the shade of the hair walls on both sides of it.
       if (uSkinDetail2.z > 0.5) {
         // Roots on both sides cover most of it.
-        albedo = mix(albedo, roots, parting * 0.6);
+        albedo = mix(albedo, roots, parting * 0.35);
       }
-      occlusion *= 1.0 - 0.8 * parting;
+      occlusion *= 1.0 - mix(0.8, 0.45, uSkinDetail2.z) * parting;
     }
 
   } else if (uComponent == 1) {
@@ -1537,7 +1757,8 @@ void main() {
       enamel *= mix(vec3(1.0), vec3(0.62, 0.45, 0.38), gap * 0.7);
       occlusion *= 1.0 - 0.2 * gap;
       vec3 gums = vec3(0.42, 0.16, 0.15) * (0.85 + 0.3 * noise3(vTemplate * 900.0));
-      albedo = mix(gums, enamel, vA.z) * mix(1.0, 0.5, back) * mix(1.0, 0.62, lower);
+      // What light reaches the molars has been red from the lips and the tongue.
+      albedo = mix(gums, enamel, vA.z) * mix(vec3(1.0), vec3(0.62, 0.36, 0.3), back) * mix(1.0, 0.62, lower);
       roughness = mix(0.3, 0.15 + 0.05 * noise3(vTemplate * vec3(300.0, 900.0, 300.0)), vA.z);
       specularWeight = mix(1.0, 0.3, back);
       aoFloor = mix(0.3, 0.12, back);
@@ -1630,6 +1851,13 @@ void main() {
     float coated = lens * uSkinDetail2.z;
     fresnel *= mix(1.0, 1.5, coated);
     reflected *= mix(vec3(1.0), vec3(0.82, 1.0, 0.93), coated);
+    if (coated > 0.5) {
+      // Seen from the side the whole lens would mirror the lamp: the coating
+      // keeps part of it, and a real lamp is not even up to its edge.
+      fresnel = min(fresnel, 0.3);
+      float bright = max(max(reflected.r, reflected.g), reflected.b) * fresnel;
+      reflected /= 1.0 + max(bright - 0.15, 0.0) * 4.0;
+    }
     vec3 premultiplied = reflected * fresnel * mix(1.0, 0.9, lens) * lidFade + vec3(0.01, 0.012, 0.016) * haze;
     float a = clamp(fresnel * mix(1.0, 0.7, lens) * lidFade + 0.06 * haze + 0.012 * (lens - haze), 0.0, 1.0);
 #ifdef STYLED
@@ -1649,6 +1877,8 @@ void main() {
       a = body + fresnel * (1.0 - body);
     }
     color = vec4(max(premultiplied, vec3(0.0)), a);
+    // What the skin behind it scatters gets through as little as the rest.
+    if (lens > 0.5 && uSkinDetail2.z > 0.5) scattered = vec4(vec3(0.0), a);
     return;
   } else if (uComponent == 7) {
     albedo = uFrame.rgb;
@@ -1680,6 +1910,12 @@ void main() {
         roughness = mix(kind > 2.5 ? 0.3 : 0.2, 0.7, small);
         f0 = 0.045 * (1.0 - 0.5 * small);
       }
+      // Temples bend towards the ears: a flat one would show nothing but a
+      // lamp, all of it white.
+      float temple = smoothstep(0.050, 0.058, abs(vObject.x)) * smoothstep(0.5, 0.8, abs(normalize(vWorldNormal).x)) * step(kind, 3.5);
+      float bend = clamp((vObject.z - 0.035) * 11.0, -0.9, 0.5) * temple;
+      normal = safeNormalize(normal + mat3(uView) * vec3(0.0, -0.25 * temple, bend), normal);
+      roughness = mix(roughness, max(roughness, 0.32), temple);
       // Darker spots in the brown ones.
       float spots = smoothstep(0.42, 0.62, noise3(vObject * 170.0 + 0.6 * noise3(vObject * 400.0)));
       if (kind > 0.5 && kind < 2.5) albedo *= mix(1.0, 0.16, spots * step(0.07, albedo.r));
@@ -1803,6 +2039,18 @@ void main() {
     int material = int(vSurface.x + 0.5);
     float along = vUv.x, height = vUv.y;
     bareBody = material == 0;
+    // Where it is before the pose: what is drawn there goes with the cloth and
+    // the skin when they move.
+    vec3 steady = uSkinDetail2.z > 0.5 ? vec3(vFacialHair, vSurface.w) : vObject;
+    // The neck of the head goes on in the skin under it.
+    if (bareBody && along < 0.0) steady = mix(steady, vObject, smoothstep(1.24, 1.36, height));
+    // Light gets through cloth and is passed on between its layers: under
+    // collars it is dark, but not black.
+    if (!bareBody) aoFloor = vEyeMask.x < -1.5 ? 0.38 : 0.12;
+    // Behind a knee that is bent all the way the cloth turns over: a fold of
+    // it, not a hole.
+    bool turnedOver = gl_FrontFacing && uSkinDetail2.z > 0.5 && along < -1.0 && height > 0.28 && height < 0.72;
+    if (turnedOver) aoFloor = 0.55;
     float footprint = max(length(dFdx(vObject)), length(dFdy(vObject)));
     float relief = 0.0; // height of the surface (m)
     float threadsOfSkin = 0.0;
@@ -1839,8 +2087,8 @@ void main() {
     if (bareBody) {
       // The tones that the neck has as well.
       albedo *= vec3(0.93, 0.965, 0.975) * mix(0.84, 1.0, uSkinLightness);
-      albedo *= 0.965 + 0.07 * (noise3(vObject * 900.0) * 0.6 + noise3(vObject * 180.0) * 0.4);
-      vec3 p = vObject + uSkinMottleOffset * 0.1;
+      albedo *= 0.965 + 0.07 * (noise3(steady * 900.0) * 0.6 + noise3(steady * 180.0) * 0.4);
+      vec3 p = steady + uSkinMottleOffset * 0.1;
       albedo *= 1.0 + vec3(0.10, -0.06, -0.12) * (noise3(p * 34.0) - 0.5);
       albedo *= 1.0 + vec3(0.13, 0.17, 0.18) * (noise3(p * 95.0 + 5.0) - 0.5) * 0.7;
       // vTemplate: palms, joints and nails. Palms have little pigment.
@@ -1861,7 +2109,9 @@ void main() {
 #endif
       // Pores and fine lines of real skin, as on the cheeks but softer, and
       // none of its oil.
-      vec4 pores = bodyMicro(vObject);
+      vec4 pores = bodyMicro(steady);
+      // The skin of the throat is as fine as that of the neck.
+      pores.x *= along < 0.0 && height > 1.1 ? 0.4 : 1.0;
       threadsOfSkin = pores.x * (1.0 - 0.6 * palm) * (1.0 - nail);
       albedo *= 1.0 + vec3(0.12, 0.18, 0.2) * clamp(threadsOfSkin, -0.9, 0.4);
       relief = threadsOfSkin * 0.00016 * (1.0 - smoothstep(0.0004, 0.0014, footprint));
@@ -1913,9 +2163,9 @@ void main() {
       if (canvas) cloth = vec3(1.0, 0.055, 0.8);
 #endif
       if (shoe && vEyeMask.x > 0.95) cloth = vec3(3.0, 0.05, vEyeMask.x > 1.5 && vEyeMask.x < 3.5 ? 0.5 : 0.0);
-      vec4 weave = clothWeave(vObject, cloth.x, cloth.y);
+      vec4 weave = clothWeave(steady, cloth.x, cloth.y);
       vec3 threads = weave.xyz * cloth.z;
-      vec4 tones = clothTone(vObject, cloth.x, cloth.y);
+      vec4 tones = clothTone(steady, cloth.x, cloth.y);
       sheen = 0.0;
       clothSheen = vec2(0.35, 0.45); // strength and roughness of the fibres
       specularWeight = 0.45;
@@ -1950,7 +2200,9 @@ void main() {
           // The zip goes on up to the edge.
           float teeth = 1.0 - smoothstep(0.0024, 0.0030 + footprint, vSurface.y);
           albedo = mix(albedo, uGarment.rgb * 0.55, 1.0 - smoothstep(0.0075, 0.0080 + footprint, vSurface.y));
-          albedo = mix(albedo, vec3(0.32), teeth);
+          // The rows of points of the collar are 14.5 mm apart.
+          float tooth = step(0.5, fract(vEyeMask.y * 0.0145 / 0.0030 + step(0.0, vTemplate.x) * 0.5));
+          albedo = mix(albedo, vec3(0.42, 0.42, 0.43) * mix(1.0, 0.45, tooth * (1.0 - smoothstep(0.0008, 0.0018, footprint))), teeth);
           relief = 0.0010 * teeth;
           sewn = min(abs(vEyeMask.y - 3.4) * 0.01, abs(vSurface.y - 0.0165));
         }
@@ -2032,7 +2284,7 @@ void main() {
         albedo = mix(mix(shell, uKitPrimary, panel * 0.85), vec3(0.72, 0.71, 0.67), latex);
         albedo = mix(albedo, uKitSecondary * 0.8 + 0.01, strap);
         sewn = min(abs(vTemplate.z - 0.500), latex > 0.05 && latex < 0.95 ? 0.0 : 1.0);
-        relief = 0.0010 * strap + (noise3(vObject * 420.0) - 0.5) * 0.0003 * latex;
+        relief = 0.0010 * strap + (noise3(steady * 420.0) - 0.5) * 0.0003 * latex;
         roughness = mix(0.7, 0.9, latex);
         clothSheen = vec2(0.2, 0.4);
       } else if (material == 18) {
@@ -2058,9 +2310,16 @@ void main() {
         float round_ = atan(vTemplate.z, vTemplate.y) / 6.2831853;
         albedo = garmentColor(turn, length(vec2(x, vEyeMask.y)), down, along, round_, footprint) * dyed;
         sewn = min(abs(along), abs(vEyeMask.x - 0.020));
+        // Seams over the shoulders; those of shirts are further in front.
+        // As wide on the screen where they lie flat as where they are steep.
+        float crest = vEyeMask.y - (material == 15 ? 0.034 : 0.004);
+        float steep = length(vec2(dFdx(crest), dFdy(crest))) / max(footprint, 1e-6);
+        if (along < 0.0 && down < 0.09) sewn = min(sewn, abs(crest) / clamp(steep, 0.15, 1.0));
         float pressed = 0.0; // buttons and zips
         if (warm) {
-          float cuff = max(smoothstep(0.449, 0.451, along), 1.0 - smoothstep(0.044, 0.046, over));
+          // From afar the step of the ribs is finer than a pixel: it softens.
+          float step_ = max(0.001, 1.6 * footprint);
+          float cuff = max(smoothstep(0.450 - step_, 0.450 + step_, along), 1.0 - smoothstep(0.045 - step_, 0.045 + step_, over));
           float rib = 0.5 + 0.5 * cos((along > 0.0 ? round_ * 40.0 : turn * 250.0) * 6.2831853);
           float seen = cuff * (1.0 - smoothstep(0.0012, 0.0024, footprint));
           vec3 ribbed = material == 17 ? uGarmentTrim.rgb : uGarment.rgb;
@@ -2074,7 +2333,7 @@ void main() {
             float side = mix(0.135, 0.085, smoothstep(0.30, 1.0, high));
             float inside = min(min(side - abs(x), (1.0 - high) * 0.165), high * 0.165);
             sewn = min(sewn, abs(inside));
-            relief += 0.0012 * smoothstep(0.0, 0.002, inside);
+            relief += 0.0012 * smoothstep(0.0, 2.0 * step_, inside);
             float slit = high > 0.28 && high < 1.0 ? abs(side - abs(x)) : 1.0;
             albedo *= 1.0 - 0.5 * (1.0 - smoothstep(0.0008, 0.0026, slit));
           }
@@ -2152,7 +2411,7 @@ void main() {
         bool warm = vSurface.y > 0.3;
         if (warm) {
           float cuff = max(smoothstep(0.449, 0.451, along), along < -0.05 ? 1.0 - smoothstep(0.888, 0.890, height) : 0.0);
-          float rib = 0.5 + 0.5 * cos((along > 0.0 ? vObject.z : vObject.x + vObject.z) * 6.2831853 / 0.004);
+          float rib = 0.5 + 0.5 * cos((along > 0.0 ? steady.z : steady.x + steady.z) * 6.2831853 / 0.004);
           float seen = cuff * (1.0 - smoothstep(0.0012, 0.0024, footprint));
           albedo *= 1.0 - 0.2 * (1.0 - rib) * seen - 0.05 * cuff;
           relief = rib * 0.0005 * seen + 0.0008 * cuff;
@@ -2164,18 +2423,19 @@ void main() {
         specularWeight = 0.3;
       } else if (material == 6) {
         // Denim: worn pale on the thighs, along seams and at hems.
-        float worn = smoothstep(0.35, 0.75, noise3(vObject * vec3(9.0, 4.0, 9.0) + uSkinMottleOffset)) * smoothstep(0.35, 0.55, height) * (1.0 - smoothstep(0.7, 0.85, height));
+        float worn = smoothstep(0.35, 0.75, noise3(steady * vec3(9.0, 4.0, 9.0) + uSkinMottleOffset)) * smoothstep(0.35, 0.55, height) * (1.0 - smoothstep(0.7, 0.85, height));
         float edge = min(min(abs(vEyeMask.x), abs(height - vSurface.y)), abs(height - vSurface.y - 0.018));
         vec4 made = trouserSeams();
         edge = min(edge, made.x);
-        worn = max(worn * 0.8, exp(-edge / 0.004) * smoothstep(0.3, 0.7, noise3(vObject * 160.0)));
+        worn = max(worn * 0.8, exp(-edge / 0.004) * smoothstep(0.3, 0.7, noise3(steady * 160.0)));
         albedo = mix(albedo, albedo * 1.6 + 0.03, worn * 0.5);
+        albedo = washed(albedo, steady, height, footprint);
         sewn = min(min(abs(vEyeMask.x), abs(height - vSurface.y - 0.018)), made.x);
         relief += 0.0009 * made.z;
         // Thread in a light brown beside the seams.
         float stitch = 1.0 - smoothstep(0.0003, 0.0007, min(abs(abs(vEyeMask.x) - 0.004), abs(height - vSurface.y - 0.014)));
-        stitch *= step(0.35, fract((abs(vEyeMask.x) < 0.008 ? height : vObject.x + vObject.z) / 0.0032));
-        stitch = max(stitch, (1.0 - smoothstep(0.0003, 0.0007, made.y)) * step(0.35, fract((height + vObject.x) / 0.0032)));
+        stitch *= step(0.35, fract((abs(vEyeMask.x) < 0.008 ? height : steady.x + steady.z) / 0.0032));
+        stitch = max(stitch, (1.0 - smoothstep(0.0003, 0.0007, made.y)) * step(0.35, fract((height + steady.x) / 0.0032)));
         stitch *= 1.0 - smoothstep(0.0006, 0.0016, footprint);
         albedo = mix(albedo, vec3(0.42, 0.24, 0.09), stitch * 0.7);
         clothSheen = vec2(0.3, 0.4);
@@ -2239,7 +2499,7 @@ void main() {
             float line = abs(height - 0.0205) - 0.0011;
             albedo = mix(accent, albedo, smoothstep(-0.0003, 0.0003 + footprint, line));
             float grip = 1.0 - smoothstep(0.006, 0.0065, height);
-            relief = grip * 0.0004 * step(0.5, fract((vObject.x + vObject.z) / 0.004));
+            relief = grip * 0.0004 * step(0.5, fract((steady.x + steady.z) / 0.004));
             sewn = abs(height - 0.026);
             roughness = 0.62;
           } else {
@@ -2251,7 +2511,7 @@ void main() {
             relief = -0.0007 * (1.0 - smoothstep(0.04, 0.10, abs(groove - 0.25))) * smoothstep(0.55, 0.35, along);
             roughness = 0.68;
           }
-          albedo *= 0.96 + 0.08 * noise3(vObject * 120.0);
+          albedo *= 0.96 + 0.08 * noise3(steady * 120.0);
         } else {
           float throat = smoothstep(0.35, 0.55, part);
           // Pieces sewn on: around the heel, the toes and the eyelets, and a
@@ -2268,7 +2528,7 @@ void main() {
           float border = min(min(abs(along + height * 0.55 - 0.196), abs(along - max(height - 0.03, 0.0) * 1.6 + across * 0.35 - 0.794)) * 0.26, abs(across + 0.16 * abs(along - 0.40) - 0.0365) + (height < 0.045 || along > 0.68 ? 1.0 : 0.0));
           if (material == 4) {
             albedo = mix(albedo, accent, side * 0.9);
-            roughness = 0.4 + 0.08 * noise3(vObject * 300.0);
+            roughness = 0.4 + 0.08 * noise3(steady * 300.0);
             // Fine ribs where the ball is met.
             float ribs = smoothstep(0.60, 0.64, along) * (1.0 - toe) * step(0.02, height);
             relief = 0.00025 * ribs * sin(along * 520.0) + 0.0004 * sewnOn;
@@ -2318,15 +2578,52 @@ void main() {
           roughness = mix(roughness, 0.9, throat);
         }
       }
+#ifdef STYLED
+      if (!shoe && !band && material != 3) {
+        // How much (m), and how far apart (m).
+        vec2 worn = vec2(0.0045, 0.036);
+        if (material == 1 || material == 2) worn = vec2(0.0010, 0.034);
+        if (material == 15) worn = vec2(0.0075, 0.032);
+        if (material == 13 || material == 14 || material == 18) worn = vec2(0.0045, 0.052);
+        if (material == 17) worn = vec2(0.0052, 0.036);
+        if (material == 6 || material == 7) worn = vec2(0.0030, 0.034);
+        if (plain) worn.x *= 0.35;
+        // Most where arms and legs bend, little where it is stretched.
+        float bends = 0.0;
+        if (along > 0.0) bends = max(1.0 - smoothstep(0.02, 0.10, along), exp(-pow((along - 0.27) / 0.06, 2.0)));
+        else if (material == 6 || material == 7 || material == 18) bends = max(max(exp(-pow((height - 0.50) / 0.06, 2.0)), exp(-pow((height - 0.86) / 0.05, 2.0))), 1.0 - smoothstep(vSurface.y + 0.02, vSurface.y + 0.14, height));
+        else bends = exp(-pow((height - 1.02) / 0.09, 2.0));
+        float patchy = smoothstep(0.30, 0.72, noise3(steady * 8.0 + uSkinMottleOffset));
+        // Legs are heavier cloth, and have the folds of the mesh.
+        float amount = 0.30 + 0.55 * patchy + 0.45 * bends;
+        float crease = creases(steady, worn.y) * (1.0 - smoothstep(0.003, 0.007, footprint));
+        relief += worn.x * amount * crease;
+        // Less light gets between them.
+        albedo *= 1.0 - min(45.0 * worn.x, 0.3) * amount * (0.35 - min(crease, 0.35));
+        bool top = material == 1 ? uStrip.w > 0.5 : material >= 12 && material <= 17;
+        if (top && !plain) {
+          float soft = material == 1 ? 0.0032 : material == 15 ? 0.0062 : 0.0048;
+          if (material == 13 || material == 14) soft = 0.0070;
+          float hangs = hanging(vec3(vTemplate.x, vSurface.y, vEyeMask.y), along, atan(vTemplate.z, vTemplate.y));
+          relief += soft * hangs * (1.0 - smoothstep(0.004, 0.010, footprint));
+          if (along < 0.0) relief += 1.7 * soft * resting(vec3(vTemplate.x, vSurface.y, vEyeMask.y)) * (1.0 - smoothstep(0.004, 0.010, footprint)) * smoothstep(0.0, -0.04, along);
+          // Next to a fold there is less light.
+          albedo *= 1.0 - 60.0 * soft * hangs * (1.0 - hangs) * 0.8;
+        }
+        // Washed cotton sends back some 70 % of the light: with more, white
+        // clothes burn out and lose their folds.
+        albedo *= mix(1.0, 0.72, smoothstep(0.30, 0.85, dot(albedo, vec3(0.2126, 0.7152, 0.0722))));
+      }
+#endif
       float seen = 1.0 - smoothstep(0.0008, 0.0016, footprint);
       if (!band && (!shoe || vEyeMask.x < 0.95 || material == 8)) {
         // Seams: a shallow groove, puckered cloth beside it.
         float seam = (1.0 - smoothstep(0.0005, 0.0014, sewn)) * seen;
         albedo *= 1.0 - 0.3 * seam;
         relief -= 0.0005 * seam;
-        if (!shoe) relief += exp(-sewn / 0.005) * (noise3(vObject * 210.0) - 0.5) * 0.0007 * seen;
+        if (!shoe) relief += exp(-sewn / 0.005) * (noise3(steady * 210.0) - 0.5) * 0.0007 * seen;
       }
-      normal = safeNormalize(normal + mat3(uView) * threads, normal);
+      normal = safeNormalize(normal + mat3(uView) * (uSkinDetail2.z > 0.5 ? posedWay(threads, steady) : threads), normal);
     }
     normal = raised(normal, relief);
 #endif
@@ -2374,6 +2671,12 @@ void main() {
 #endif
   vec3 mirrorNormal = safeNormalize(normal - pits * 0.5, normal);
   float nv = max(dot(normal, viewDirection), 1e-3);
+  if (uSkinDetail2.z > 0.5 && uComponent == 0) {
+    // The points of the neck behind a collar see nothing, and would darken it
+    // well above the cloth: next to it, half of the light is left.
+    float up = overCollar(vObject);
+    aoFloor = max(aoFloor, 0.46 * smoothstep(-0.004, 0.004, up) * (1.0 - smoothstep(0.035, 0.070, up)));
+  }
   float bakedOcclusion = mix(max(clamp(vSurface.z, 0.0, 1.0), aoFloor), 0.6, lipInside);
   // Baked AO carries hair/ears/jaw/collar occlusion; the cavity adds creases
   // finer than the bake and a little micro-shadowing of direct light.
@@ -2390,7 +2693,7 @@ void main() {
   // Under beard and brow strands the skin filters their stochastic key-map
   // coverage over a wider kernel (still the 16-tap path): millimetres below
   // its blockers the penumbra is tiny and the dither would show as blotches.
-  float strandCover = skin ? clamp(max(vFacialHair.x, vFacialHair.y) * 2.0, 0.0, 1.0) : 0.0;
+  float strandCover = skin && uComponent == 0 ? clamp(max(vFacialHair.x, vFacialHair.y) * 2.0, 0.0, 1.0) : 0.0;
   float penumbraTexels = eyeball ? EYE_SHADOW_TEXELS : uComponent == 2 && uSkinDetail2.z > 0.5 ? 3.9 : mix(1.25, 3.9, strandCover);
 #ifdef WHOLE_BODY
   // The map of a whole player is coarser, and its grid shows on plain cloth.
@@ -2472,14 +2775,24 @@ void main() {
     ambientLight = mix(ambientLight, shDiffuse(vec3(0.0, 0.0, 1.0)) * 0.55, inside);
     ambientVisibility = mix(ambientVisibility, 0.45, inside);
   }
+  float mouthShade = 1.0;
+  if (uSkinDetail2.z > 0.5 && uComponent != 1) {
+    // Light falls off on its way in between the lips, and what the camera lets
+    // in for a dark face does not make a mouth any brighter.
+    float within = uComponent == 0 ? smoothstep(0.3, 0.8, vA.y) * (1.0 - uSkinDetail2.w) : uComponent == 2 || uComponent == 3 ? 1.0 : 0.0;
+    float depth = uRegionAnchors[5].z - vTemplate.z;
+    float most = uComponent == 2 ? 0.45 : 0.16;
+    mouthShade = mix(1.0, most, smoothstep(uComponent == 2 ? 0.012 : 0.006, 0.036, depth));
+    mouthShade = mix(1.0, mouthShade * mix(uComponent == 2 ? 0.62 : 0.6, 1.0, uSkinLightness), within);
+  }
   vec3 diffuse = albedo * (diffuseLight + ambientLight * multiBounce(ambientVisibility, albedo));
   // Skin: dual GGX lobes (sharp 25% / broad 75%); other materials keep one
   // lobe at their previous strength.
   vec2 lobeRoughness = skin ? vec2(roughness * 0.72, min(roughness * 1.3, 1.0)) : vec2(roughness);
   // On dark skin little light comes from below, so the same film of oil
   // stands out more: there most of it is the broad shine of the skin itself.
-  float broadWeight = skin ? mix(0.88, 0.8, uSkinLightness) - 0.08 * clamp(regions.z * uSkinRegions.w, 0.0, 1.0) : 1.0;
-  float specularScale = skin ? mix(0.74, 0.98, smoothstep(0.1, 0.7, uSkinLightness)) : mix(0.55, 1.0, metal);
+  float broadWeight = skin ? mix(0.80, 0.8, uSkinLightness) - 0.08 * clamp(regions.z * uSkinRegions.w, 0.0, 1.0) : 1.0;
+  float specularScale = skin ? mix(1.02, 0.98, smoothstep(0.1, 0.7, uSkinLightness)) : mix(0.55, 1.0, metal);
   vec3 f0Color = mix(vec3(f0), metalColor, metal);
   vec3 lightDirections[2] = vec3[2](uKeyDirection, uRimDirection);
   vec3 lightColors[2] = vec3[2](uKeyColor * shadow * microShadow, uRimColor * rimVisibility * rimShine);
@@ -2531,11 +2844,11 @@ void main() {
     diffuse *= 1.0 - 0.12 * clothSheen.x;
   }
   float rimSheen = pow(1.0 - nv, 3.0) * sheen;
-  vec3 radiance = (diffuse + specular + fuzz) * occlusion + uHair * rimSheen * 0.25 * ambientVisibility;
+  vec3 radiance = (diffuse + specular + fuzz) * occlusion * mouthShade + uHair * rimSheen * 0.25 * ambientVisibility;
   if (any(isnan(radiance)) || any(isinf(radiance))) radiance = albedo * 0.5;
   color = vec4(max(radiance, vec3(0.0)), 1.0);
   if (skin && uSkinDetail2.z > 0.5) {
-    vec3 light = (diffuseLight + ambientLight * multiBounce(ambientVisibility, albedo)) * occlusion;
+    vec3 light = (diffuseLight + ambientLight * multiBounce(ambientVisibility, albedo)) * occlusion * mouthShade;
     float level = clamp(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0) * (1.0 - lipInside);
 #ifdef WHOLE_BODY
     level = clamp(level, 0.0, 1.0);

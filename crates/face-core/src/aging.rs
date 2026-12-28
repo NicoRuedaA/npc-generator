@@ -323,11 +323,24 @@ pub(crate) fn settle(
     // Eyes open as far in a smaller head.
     let usual = usual + 0.8 * childhood.min(1.3);
     let open = own.map(|one| usual + 0.4 * (one - mean));
-    let [up, down] = expression.lids();
-    let wanted = [
-        open.map(|open| UPPER * open + up * open / 8.9),
-        open.map(|open| (1.0 - UPPER) * open + down * open / 8.9),
+    // The muscles go as far as they do, but no lid falls over the pupil.
+    let held = lids(&now, heights);
+    let part = |eye: usize, own: f64, rest: f64, held: f64| {
+        let most = 0.62 * open[eye];
+        own * open[eye] + ((held - rest) * open[eye] / 8.9).clamp(-most * own, most)
+    };
+    let mut wanted = [
+        [0, 1].map(|eye| part(eye, UPPER, upper[eye], held[0][eye])),
+        [0, 1].map(|eye| part(eye, 1.0 - UPPER, lower[eye], held[1][eye])),
     ];
+    if let Expression::Own(muscles) = expression {
+        // In a blink the upper lid comes all the way down to the lower one.
+        for (eye, name) in ["eyes_closed_r", "eyes_closed_l"].into_iter().enumerate() {
+            let closed = (2.0 * muscles.get(name) - 1.0).clamp(0.0, 1.0);
+            wanted[1][eye] = lerp(wanted[1][eye], 0.45 * open[eye], closed);
+            wanted[0][eye] = lerp(wanted[0][eye], -wanted[1][eye] - 0.1, closed);
+        }
+    }
     for _ in 0..4 {
         let now = lids(&measure(positions), heights);
         let [upper, lower] = [0, 1].map(|lid| [0, 1].map(|eye| now[lid][eye] - wanted[lid][eye]));
@@ -337,8 +350,8 @@ pub(crate) fn settle(
 
     let own = (0.4 * (corners(&rest) + 2.5)).clamp(-0.9, 0.9);
     // Lips that close afterwards draw their middle up by about as much.
-    let closing = if expression.opens_mouth() { 0.0 } else { 0.5 };
-    let wanted = own + closing - 0.1 - 1.4 * years + expression.corners();
+    let closing = 0.5 * (1.0 - expression.opening());
+    let wanted = own + closing + 0.7 - 1.2 * years + corners(&now) - corners(&rest);
     let sides = [false, true].map(|left| Side::new(landmarks, left));
     for _ in 0..3 {
         let missing = wanted - corners(&measure(positions));
@@ -414,62 +427,6 @@ pub(crate) fn limit_mouth(
             * (1.0 - smoothstep(12.0 * MM, 32.0 * MM, (y - line[1]).abs()))
             * smoothstep(-60.0 * MM, -35.0 * MM, z - line[2]);
         position[0] += (position[0] - middle) * (shrink - 1.0) * near;
-    }
-}
-
-/// A smile that reaches the eyes: the cheeks bunch up under them.
-pub(crate) fn raise_cheeks(
-    amount: f64,
-    landmarks: &[Vec3],
-    template: &[Vec3],
-    positions: &mut [Vec3],
-) {
-    if amount == 0.0 {
-        return;
-    }
-    let sides = [true, false].map(|left| Side::new(landmarks, left));
-    for (position, &point) in positions.iter_mut().zip(template) {
-        for side in &sides {
-            let below = smoothstep(1.0 * MM, 7.0 * MM, side.lower_lid[1] - point[1]);
-            let apple = side.place(side.lower_lid, [7.0, -17.0, 0.0]);
-            let apple = bump(point, apple, millimeters([14.0, 10.0, 24.0])) * below;
-            // The fold from the nose to the mouth stays behind.
-            let fold = lerp3(side.nostril, side.mouth_corner, 0.4);
-            let fold = side.place(fold, [4.0, 0.0, 0.0]);
-            let fold = bump(point, fold, millimeters([4.5, 13.0, 16.0]));
-            let push = add(scale([0.8, 2.4, 3.0], apple), scale([0.0, 0.0, -1.1], fold));
-            *position = add(*position, millimeters(side.push(scale(push, amount))));
-        }
-    }
-}
-
-/// Raise the inner and outer halves of the brows (mm); the lids stay.
-pub(crate) fn move_brows(
-    [inner, outer]: [f64; 2],
-    landmarks: &[Vec3],
-    template: &[Vec3],
-    positions: &mut [Vec3],
-) {
-    if inner == 0.0 && outer == 0.0 {
-        return;
-    }
-    let sides = [true, false].map(|left| Side::new(landmarks, left));
-    let ends = [[22, 25], [21, 18]];
-    for (position, &point) in positions.iter_mut().zip(template) {
-        let mut rise = 0.0;
-        let mut pinch = 0.0;
-        for (side, [near, far]) in sides.iter().zip(ends) {
-            let clear = smoothstep(-2.0 * MM, 15.0 * MM, point[1] - side.upper_lid[1]);
-            let near = bump(point, landmarks[near], millimeters([11.0, 10.0, 24.0])) * clear;
-            let far = bump(point, landmarks[far], millimeters([13.0, 10.0, 24.0])) * clear;
-            // Between the brows both sides overlap; the skin must not fold.
-            let half = smoothstep(-6.0 * MM, 6.0 * MM, side.sign * point[0]);
-            let near = near * half;
-            rise += inner * near + outer * far;
-            // Lowered brows also draw together.
-            pinch += side.sign * 0.35 * inner.min(0.0) * near;
-        }
-        *position = add(*position, millimeters([pinch, rise, 0.0]));
     }
 }
 

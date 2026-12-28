@@ -18,7 +18,7 @@ void main() {
   vec3 position = aPosition;
   vCoverage = 1.0;
   vRandom = 0.0;
-  vSocket = uSkipSocket == 1 && uClip.z > 0.5 ? aFieldB.w : 0.0;
+  vSocket = uSkipSocket == 1 && uClip.z > 0.5 && uClip.z < 1.5 ? aFieldB.w : 0.0;
   if (uStrand == 1) {
     vec3 tangent = normalize(aNormal);
     vec3 side = cross(tangent, uLightDirection);
@@ -31,6 +31,14 @@ void main() {
     position += side * halfWidth * (aUv.x * 2.0 - 1.0);
   }
   vClip = uClip.z > 0.5 ? position.y + 0.12 * (position.z - uClip.y) - (uClip.x - 0.001) : 1.0;
+  // Cloth over the line of the collar is not drawn, and casts nothing either;
+  // see `overCollar` and the first lines of the body in mesh.frag.
+  if (uClip.z > 1.5 && aUv.x < 0.0 && aSurface.z > -0.5) {
+    vec2 off = position.xz - uCollarTurn.zw;
+    vec2 at = uCollarTurn.zw + vec2(off.x * uCollarTurn.y - off.y * uCollarTurn.x, off.y * uCollarTurn.y + off.x * uCollarTurn.x);
+    float height = position.y + 0.12 * (at.y - uClip.y) - 4.0 * at.x * at.x - 0.12 * max(uClip.y - at.y, 0.0);
+    vClip = uClip.x - height;
+  } else if (uClip.z > 1.5) vClip = 1.0;
   gl_Position = uLightMatrix * vec4(position, 1.0);
   gl_Position = targetClip(gl_Position);
 }

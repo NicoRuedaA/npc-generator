@@ -53,6 +53,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uSkinScan; // side (1 or -1: mirrored), relief, tone, shine
   vec3 uRegionAnchors[8]; // template space: nose tip, alae R/L, lower lids R/L, mouth, chin, brow center
   vec2 uCollarPlane;
+  vec4 uCollarTurn; // sine and cosine of its turn, place (x, z) of the axis
   vec3 uAgeAnchors[9];
   int uComponent;
   vec3 uSkin;
@@ -64,7 +65,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uHairStyle; // hairline, back, fade, thickness
   vec4 uHairStyle2; // top, texture, pattern(0 plain,1 curly,2 braids,3 bun), visible
   vec4 uHairPart; // parting type (0 none, 1 side, 2 centre), x at z = 0 (m), dx/dz, painted root density
-  vec2 uHairlineShape; // retreat at the temples and advance in the middle (mm)
+  vec4 uHairlineShape; // retreat at the temples, advance in the middle and height of the end of the sideburns (mm); half-width of a mohawk (m), or 0
   float uBareCrown; // radius (m) of the part of the crown without hair
   float uHairlineSoftness; // width scale of the painted hairline transition (1 = default)
   vec3 uBeardRoot; // beard root colour (linear)
@@ -73,6 +74,7 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec2 uTake; // rounding of the coverage (-1: one take), shift of the noise
   vec4 uFlags; // freckles, scar, ageShading, dip of the upper lip
   vec4 uWrinkles; // depth of the folds of forehead, brows, eyes and cheeks
+  vec4 uWrinklesAge; // those of old skin: around the lips, on the cheeks, under the eyes, chin and forehead
   vec4 uSkinOwn; // place of the finest relief (2), of the scan (2)
   vec4 uStrip; // pattern of the shirt, sleeves, meters for each unit, 1 if any of this is used
   vec3 uKitHem; // stripe of the shorts
@@ -90,5 +92,6 @@ layout(std140, set = 0, binding = 0) uniform Uniforms {
   vec4 uTattooPlaces; // way around and along the arms: right, left
   vec4 uGarment; // color of a top in the street, its pattern
   vec4 uGarmentTrim; // color of that pattern, and what a uniform has on it
+  vec4 uShoulders; // way (m) down from the neckline to the top of the shoulders, 7 cm beside the middle, and more by the meter; how far they are in front
   vec4 uWorn; // colored ink, vitiligo (1 to 3), dark lenses, a number of the player
 };

@@ -44,6 +44,8 @@ pub(super) enum Cord {
     Twist,
     /// Three-strand plait.
     Plait,
+    /// Three thick strands of tied hair, bound over their loose end.
+    Tress,
 }
 
 /// Closed locks, each from a parting of its own.
@@ -802,8 +804,8 @@ pub(super) static GROOMS: [Groom; 32] = [
     Groom {
         cords: Some(Cords {
             cord: Cord::Loc,
-            spacing: 0.0125,
-            length: [74.0, 60.0, 56.0, 58.0, 36.0],
+            spacing: 0.0108,
+            length: [80.0, 62.0, 60.0, 66.0, 46.0],
             hem: None,
             half_width_mm: 3.7,
             period_mm: 24.0,
@@ -811,8 +813,8 @@ pub(super) static GROOMS: [Groom; 32] = [
             fiber_mm: 0.16,
             end: 0.8,
         }),
-        lift: [58.0, 30.0],
-        gravity: 0.35,
+        lift: [44.0, 18.0],
+        gravity: 0.7,
         follow: 0.3,
         layer: [0.35, 1.0],
         ..PARTED
@@ -841,8 +843,8 @@ pub(super) static GROOMS: [Groom; 32] = [
     Groom {
         cords: Some(Cords {
             cord: Cord::Twist,
-            spacing: 0.0120,
-            length: [92.0, 74.0, 66.0, 66.0, 40.0],
+            spacing: 0.0106,
+            length: [92.0, 74.0, 68.0, 72.0, 48.0],
             hem: None,
             half_width_mm: 3.5,
             period_mm: 11.0,
@@ -850,8 +852,8 @@ pub(super) static GROOMS: [Groom; 32] = [
             fiber_mm: 0.17,
             end: 0.7,
         }),
-        lift: [50.0, 26.0],
-        gravity: 0.45,
+        lift: [42.0, 18.0],
+        gravity: 0.7,
         follow: 0.3,
         layer: [0.35, 1.0],
         ..PARTED
@@ -946,7 +948,7 @@ pub(super) static GROOMS: [Groom; 32] = [
         segments: 12,
         part: Parting::Center,
         tail: Some(Tail {
-            strands: 90,
+            strands: 230,
             length_mm: 250.0,
             half_width_mm: 16.0,
             plaited: true,

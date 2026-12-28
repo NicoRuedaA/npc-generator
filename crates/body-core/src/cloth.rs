@@ -4,7 +4,9 @@
 //! that keep it from stretching (Kim et al. 2012, "Long Range Attachments").
 //! Always in the same order, so that a player always gets the same folds.
 
-use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use face_core::table::Table;
 
 use crate::math::{Vec3, add, dot, length, lerp, scale, smoothstep, sub};
 
@@ -32,15 +34,84 @@ pub struct Support {
     points: Vec<Vec3>,
     normals: Vec<Vec3>,
     parts: Vec<u8>,
-    cells: HashMap<[i32; 3], Vec<u32>>,
+    /// Made when a point is first looked for.
+    grid: OnceLock<Grid>,
+}
+
+/// The points of a body by the cell that they are in.
+#[derive(Clone, Default)]
+struct Grid {
+    /// The first cell, and how many there are each way.
+    first: [i32; 3],
+    size: [i32; 3],
+    /// Where the points of every cell start, and the end of the last ones.
+    starts: Vec<u32>,
+    /// In every cell in the order in which they were added.
+    points: Vec<(Vec3, u8, u32)>,
+}
+
+impl Grid {
+    fn new(support: &Support) -> Self {
+        let cells: Vec<[i32; 3]> = support.points.iter().map(|&p| Support::cell(p)).collect();
+        let Some(&one) = cells.first() else {
+            return Self::default();
+        };
+        let (mut first, mut last) = (one, one);
+        for cell in &cells {
+            first = [0, 1, 2].map(|axis| first[axis].min(cell[axis]));
+            last = [0, 1, 2].map(|axis| last[axis].max(cell[axis]));
+        }
+        let size = [0, 1, 2].map(|axis| last[axis] - first[axis] + 1);
+        let count = size.iter().map(|&side| side as usize).product::<usize>();
+        let mut grid = Self {
+            first,
+            size,
+            starts: vec![0; count + 1],
+            points: vec![([0.0; 3], 0, 0); cells.len()],
+        };
+        let places: Vec<usize> = (cells.iter())
+            .map(|&cell| grid.place(cell).expect("a cell of the grid"))
+            .collect();
+        for &place in &places {
+            grid.starts[place + 1] += 1;
+        }
+        for place in 0..count {
+            grid.starts[place + 1] += grid.starts[place];
+        }
+        let mut next = grid.starts.clone();
+        for (v, &place) in places.iter().enumerate() {
+            grid.points[next[place] as usize] = (support.points[v], support.parts[v], v as u32);
+            next[place] += 1;
+        }
+        grid
+    }
+
+    fn place(&self, cell: [i32; 3]) -> Option<usize> {
+        let mut place = 0;
+        for ((at, first), size) in cell.into_iter().zip(self.first).zip(self.size) {
+            if !(0..size).contains(&(at - first)) {
+                return None;
+            }
+            place = place * size as usize + (at - first) as usize;
+        }
+        Some(place)
+    }
+
+    fn cell(&self, cell: [i32; 3]) -> &[(Vec3, u8, u32)] {
+        match self.place(cell) {
+            Some(place) => {
+                &self.points[self.starts[place] as usize..self.starts[place + 1] as usize]
+            }
+            None => &[],
+        }
+    }
 }
 
 impl Support {
     const CELL: f64 = 0.03;
 
     pub fn add(&mut self, point: Vec3, normal: Vec3, part: u8) {
-        let cell = self.cells.entry(Self::cell(point)).or_default();
-        cell.push(self.points.len() as u32);
+        self.grid.take();
         self.points.push(point);
         self.normals.push(normal);
         self.parts.push(part);
@@ -53,31 +124,72 @@ impl Support {
     /// The point next to a place, if there is one within reach that looks more
     /// or less in a direction, when there is one.
     fn nearest(&self, place: Vec3, parts: u8, reach: f64, facing: Option<Vec3>) -> Option<u32> {
-        let [x, y, z] = Self::cell(place);
-        let mut best = (reach * reach, None);
+        self.nearest_by(place, parts, reach, facing, None)
+    }
+
+    /// The same, faster with a point of these parts that is probably near.
+    fn nearest_by(
+        &self,
+        place: Vec3,
+        parts: u8,
+        reach: f64,
+        facing: Option<Vec3>,
+        guess: Option<u32>,
+    ) -> Option<u32> {
+        let grid = self.grid.get_or_init(|| Grid::new(self));
+        let cell = Self::cell(place);
+        // It has to be found again: of points equally far the first one counts.
+        let counts = |&v: &u32| {
+            let normal = self.normals.get(v as usize);
+            let looks = |normal: &Vec3| facing.is_none_or(|facing| dot(*normal, facing) >= 0.4);
+            normal.is_some_and(looks) && self.parts[v as usize] & parts != 0
+        };
+        let guessed = guess.filter(counts).map_or(f64::INFINITY, |v| {
+            let way = sub(self.points[v as usize], place);
+            dot(way, way) * (1.0 + 1e-9) + 1e-18
+        });
+        let mut best = ((reach * reach).min(guessed), None);
+        // How far (squared) the cells of a column are at least, a little less
+        // because of rounding.
+        let apart = |axis: usize, step: i32| {
+            let low = f64::from(cell[axis] + step) * Self::CELL;
+            let away = (low - place[axis]).max(place[axis] - low - Self::CELL);
+            (away - 1e-9).max(0.0).powi(2)
+        };
         for ring in 0..=(reach / Self::CELL) as i32 {
             for i in -ring..=ring {
+                let far = apart(0, i);
+                if far > best.0 {
+                    continue;
+                }
                 for j in -ring..=ring {
-                    for k in -ring..=ring {
-                        if i.abs().max(j.abs()).max(k.abs()) != ring {
+                    let far = far + apart(1, j);
+                    if far > best.0 {
+                        continue;
+                    }
+                    // Only the two ends of a column inside of the ring.
+                    let step = match i.abs().max(j.abs()) == ring {
+                        true => 1,
+                        false => 2 * ring,
+                    };
+                    for k in (-ring..=ring).step_by(step as usize) {
+                        if far + apart(2, k) > best.0 {
                             continue;
                         }
-                        let Some(cell) = self.cells.get(&[x + i, y + j, z + k]) else {
-                            continue;
-                        };
-                        for &v in cell {
-                            if self.parts[v as usize] & parts == 0 {
+                        for &(point, own, v) in grid.cell([cell[0] + i, cell[1] + j, cell[2] + k]) {
+                            if own & parts == 0 {
+                                continue;
+                            }
+                            let way = sub(point, place);
+                            let distance = dot(way, way);
+                            if distance >= best.0 {
                                 continue;
                             }
                             let away = |facing| dot(self.normals[v as usize], facing) < 0.4;
                             if facing.is_some_and(away) {
                                 continue;
                             }
-                            let way = sub(self.points[v as usize], place);
-                            let distance = dot(way, way);
-                            if distance < best.0 {
-                                best = (distance, Some(v));
-                            }
+                            best = (distance, Some(v));
                         }
                     }
                 }
@@ -157,6 +269,8 @@ pub struct Cloth {
     folds: Vec<(u32, u32, f64)>,
     /// The fixed vertex next to every other one, and the way there.
     tethers: Vec<(u32, u32, f64)>,
+    /// The point of the body that every vertex was last next to.
+    near: Vec<Option<u32>>,
 }
 
 /// The way to the next fixed vertex along the edges.
@@ -189,6 +303,51 @@ fn tethers(count: usize, edges: &[(u32, u32, f64)], free: &[f64]) -> Vec<(u32, u
         .collect()
 }
 
+/// The same edges in another order that gives exactly the same: those without a
+/// vertex in common go together, so that the processor works on several at once
+/// instead of waiting for the one before. Edges that move nothing are left out.
+fn side_by_side(edges: &[(u32, u32, f64)], free: &[f64]) -> Vec<(u32, u32, f64)> {
+    let mut turns = vec![0u32; free.len()];
+    let mut order: Vec<(u32, (u32, u32, f64))> = (edges.iter())
+        .filter(|&&(a, b, _)| free[a as usize] + free[b as usize] != 0.0)
+        .map(|&(a, b, rest)| {
+            // Fixed vertices are the same for everyone.
+            let moved = [a, b].map(|v| v as usize).into_iter();
+            let moved = moved.filter(|&v| free[v] != 0.0);
+            let turn = moved.clone().map(|v| turns[v]).max().unwrap_or(0) + 1;
+            moved.for_each(|v| turns[v] = turn);
+            (turn, (a, b, rest))
+        })
+        .collect();
+    order.sort_by_key(|&(turn, _)| turn);
+    order.into_iter().map(|(_, edge)| edge).collect()
+}
+
+/// Bring the ends of edges to their distance.
+fn pull(points: &mut [Vec3], free: &[f64], edges: &[(u32, u32, f64)], strength: f64) {
+    for &(a, b, rest) in edges {
+        let (a, b) = (a as usize, b as usize);
+        let way = sub(points[b], points[a]);
+        let now = length(way);
+        if now < 1e-9 {
+            continue;
+        }
+        let move_ = scale(way, (now - rest) / now * strength / (free[a] + free[b]));
+        points[a] = add(points[a], scale(move_, free[a]));
+        points[b] = sub(points[b], scale(move_, free[b]));
+    }
+}
+
+/// Where a vertex lies on the body.
+#[derive(Clone, Copy)]
+struct Contact {
+    vertex: u32,
+    skin: Vec3,
+    normal: Vec3,
+    /// How much of its speed it loses there.
+    rub: f64,
+}
+
 /// Cloth as it was cut.
 pub struct Pattern<'a> {
     pub points: &'a [Vec3],
@@ -208,7 +367,8 @@ impl Cloth {
         free: Vec<f64>,
         touches: Vec<u8>,
     ) -> Self {
-        let mut sides: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut sides: Table<(u32, u32), u32> = Table::default();
+        sides.reserve(triangles.len() * 7 / 4);
         let (mut edges, mut folds) = (Vec::new(), Vec::new());
         let apart = |a: u32, b: u32| {
             let (a, b) = (a as usize, b as usize);
@@ -228,6 +388,7 @@ impl Cloth {
         }
         Self {
             before: points.clone(),
+            near: vec![None; points.len()],
             tethers: tethers(points.len(), &edges, &free),
             points,
             free,
@@ -237,19 +398,6 @@ impl Cloth {
         }
     }
 
-    fn pull(&mut self, (a, b, rest): (u32, u32, f64), strength: f64) {
-        let (a, b) = (a as usize, b as usize);
-        let total = self.free[a] + self.free[b];
-        let way = sub(self.points[b], self.points[a]);
-        let now = length(way);
-        if total == 0.0 || now < 1e-9 {
-            return;
-        }
-        let move_ = scale(way, (now - rest) / now * strength / total);
-        self.points[a] = add(self.points[a], scale(move_, self.free[a]));
-        self.points[b] = sub(self.points[b], scale(move_, self.free[b]));
-    }
-
     /// Take cloth that starts inside the body out of it, where the body looks
     /// the same way as the cloth, whose normals these are.
     pub fn take_out(&mut self, normals: &[[f32; 3]], body: &Support, thickness: f64) {
@@ -257,7 +405,9 @@ impl Cloth {
         for _ in 0..3 {
             for v in (0..self.points.len()).filter(|&v| self.free[v] > 0.0) {
                 let facing = Some(normals[v].map(f64::from));
-                let Some(n) = body.nearest(self.points[v], self.touches[v], DEEP, facing) else {
+                let (place, parts) = (self.points[v], self.touches[v]);
+                self.near[v] = body.nearest_by(place, parts, DEEP, facing, self.near[v]);
+                let Some(n) = self.near[v] else {
                     continue;
                 };
                 let (skin, normal) = (body.points[n as usize], body.normals[n as usize]);
@@ -278,7 +428,9 @@ impl Cloth {
         for _ in 0..4 {
             // Most of it is far enough outside, and moves no more.
             close.retain(|&v| {
-                let Some(n) = body.nearest(self.points[v], self.touches[v], REACH, None) else {
+                let (place, parts) = (self.points[v], self.touches[v]);
+                self.near[v] = body.nearest_by(place, parts, REACH, None, self.near[v]);
+                let Some(n) = self.near[v] else {
                     return false;
                 };
                 let (skin, normal) = (body.points[n as usize], body.normals[n as usize]);
@@ -295,10 +447,12 @@ impl Cloth {
     /// Let it fall and come to rest.
     pub fn settle(&mut self, body: &Support, fabric: Fabric) {
         let count = self.points.len();
-        let mut near: Vec<Option<u32>> = vec![None; count];
+        let falling: Vec<usize> = (0..count).filter(|&v| self.free[v] != 0.0).collect();
         // Where every point was when its place on the body was looked up.
         let mut looked = vec![[f64::INFINITY; 3]; count];
-        let (edges, folds) = (self.edges.clone(), self.folds.clone());
+        let mut contacts: Vec<Contact> = Vec::with_capacity(count);
+        let edges = side_by_side(&self.edges, &self.free);
+        let folds = side_by_side(&self.folds, &self.free);
         for step in 0..fabric.steps {
             // It comes to rest in the last third.
             let damping = if step * 3 > fabric.steps * 2 {
@@ -306,10 +460,7 @@ impl Cloth {
             } else {
                 0.992
             };
-            for v in 0..count {
-                if self.free[v] == 0.0 {
-                    continue;
-                }
+            for &v in &falling {
                 let now = self.points[v];
                 let speed = scale(sub(now, self.before[v]), damping);
                 self.points[v] = add(now, speed);
@@ -317,14 +468,34 @@ impl Cloth {
                 self.before[v] = now;
             }
             if step % 12 == 0 {
-                for v in (0..count).filter(|&v| self.free[v] > 0.0) {
+                for &v in falling.iter().filter(|&&v| self.free[v] > 0.0) {
                     let way = sub(self.points[v], looked[v]);
                     if dot(way, way) < STILL * STILL {
                         continue;
                     }
                     looked[v] = self.points[v];
-                    near[v] = body.nearest(self.points[v], self.touches[v], REACH, None);
+                    let (place, parts) = (self.points[v], self.touches[v]);
+                    self.near[v] = body.nearest_by(place, parts, REACH, None, self.near[v]);
                 }
+                contacts.clear();
+                contacts.extend(self.near.iter().enumerate().filter_map(|(v, near)| {
+                    let point = (*near)?;
+                    let normal = body.normals[point as usize];
+                    // It rubs on the body, and most on arms: sleeves stay on
+                    // raised ones.
+                    let arms = part::LEFT_ARM | part::RIGHT_ARM;
+                    let arm = body.parts[point as usize] & arms != 0;
+                    Some(Contact {
+                        vertex: v as u32,
+                        skin: body.points[point as usize],
+                        normal,
+                        // Shirts rest on the shoulders.
+                        rub: match arm {
+                            true => 0.8,
+                            false => 0.15 + 0.6 * smoothstep(0.55, 0.85, normal[1]),
+                        },
+                    })
+                }));
             }
             for &(v, from, longest) in &self.tethers {
                 let way = sub(self.points[v as usize], self.points[from as usize]);
@@ -334,28 +505,15 @@ impl Cloth {
                     self.points[v as usize] = add(self.points[from as usize], kept);
                 }
             }
-            for &edge in &edges {
-                self.pull(edge, 0.95);
-            }
-            for &fold in &folds {
-                self.pull(fold, fabric.stiffness);
-            }
-            for (v, near) in near.iter().enumerate() {
-                let Some(n) = *near else { continue };
-                let (skin, normal) = (body.points[n as usize], body.normals[n as usize]);
-                let deep = fabric.thickness - dot(sub(self.points[v], skin), normal);
+            pull(&mut self.points, &self.free, &edges, 0.95);
+            pull(&mut self.points, &self.free, &folds, fabric.stiffness);
+            for contact in &contacts {
+                let v = contact.vertex as usize;
+                let deep =
+                    fabric.thickness - dot(sub(self.points[v], contact.skin), contact.normal);
                 if deep > 0.0 && deep < REACH {
-                    self.points[v] = add(self.points[v], scale(normal, deep));
-                    // It rubs on the body, and most on arms: sleeves stay on
-                    // raised ones.
-                    let arm = body.parts[n as usize] & (part::LEFT_ARM | part::RIGHT_ARM) != 0;
-                    // Shirts rest on the shoulders.
-                    let rub = if arm {
-                        0.8
-                    } else {
-                        0.15 + 0.6 * smoothstep(0.55, 0.85, normal[1])
-                    };
-                    self.before[v] = lerp(self.before[v], self.points[v], rub);
+                    self.points[v] = add(self.points[v], scale(contact.normal, deep));
+                    self.before[v] = lerp(self.before[v], self.points[v], contact.rub);
                 }
             }
         }

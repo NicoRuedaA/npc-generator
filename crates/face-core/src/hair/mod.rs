@@ -17,7 +17,7 @@ use collision::{CLEARANCE, HeadMap, NECK_AXIS, NeckField, ShoulderField, atan2, 
 pub use groom::Parting;
 pub(crate) use groom::Tie;
 use groom::{Comb, GROOMS, Groom, Shape};
-use scalp::Root;
+use scalp::{Growth, Root};
 pub(crate) use scalp::{Scalp, ScalpFields, spaced};
 use structures::BraidRow;
 
@@ -62,9 +62,10 @@ impl HairStyle {
         (self.recession * temple - self.peak * middle) * forehead
     }
 
-    /// Strength of [`Self::hairline_shape`] at the temples and in the middle.
-    pub fn hairline_personality(&self) -> [f64; 2] {
-        [self.recession, self.peak]
+    /// Strength of [`Self::hairline_shape`] at the temples and in the middle,
+    /// and how far down the sideburns come (mm on the average head).
+    pub fn hairline_personality(&self) -> [f64; 3] {
+        [self.recession, self.peak, self.sideburn]
     }
 
     fn threshold_at(&self, front: f64) -> f64 {
@@ -193,6 +194,22 @@ impl HairStyle {
     pub fn scalp_tint(&self) -> f64 {
         GROOMS[self.index].scalp_tint
     }
+
+    /// Whether it hangs loose over the ears.
+    pub(crate) fn covers_ears(&self) -> bool {
+        let groom = &GROOMS[self.index];
+        let loose = groom.tail.is_none() && groom.bun.is_none();
+        let loose = loose && groom.cords.is_none() && groom.braids.is_none();
+        self.varied && loose && groom.length[2] > 100.0
+    }
+
+    /// Half-width (m) of the strip that is left between clipped sides, or 0.
+    pub fn strip(&self) -> f64 {
+        match GROOMS[self.index].shape {
+            Shape::Strip(half_width, _) if self.varied => half_width,
+            _ => 0.0,
+        }
+    }
 }
 
 /// Parting line on the average head: `x = x0 + slope * z`.
@@ -234,15 +251,18 @@ struct Guide {
     side: f64,
     /// Whether it goes to a tie, or to which of two.
     group: u8,
+    /// Whether it stays behind the ear.
+    behind: bool,
 }
 
 struct Stylist<'a> {
-    scalp: &'a Scalp,
+    growth: &'a Growth,
     style: &'a HairStyle,
     groom: &'a Groom,
     head: &'a Head<'a>,
     map: HeadMap<'a>,
-    neck: Option<NeckField>,
+    /// With the ears, and without them for the hair behind them.
+    neck: Option<[NeckField; 2]>,
     shoulders: Option<ShoulderField>,
     seed: u32,
     salt: u32,
@@ -294,22 +314,42 @@ pub(crate) fn grow(
     } else {
         groom.count
     };
-    let accepted: Vec<usize> = (0..scalp.roots.len())
+    let growth = scalp.growth(style.varied);
+    let accepted: Vec<usize> = (0..growth.roots.len())
         .filter(|&slot| {
-            let density = stylist.density(&scalp.roots[slot]);
+            let density = stylist.density(&growth.roots[slot]);
             density > 0.0 && hash_unit(seed, slot as u32, salt) < density
         })
         .take(wanted)
         .collect();
 
-    let mut guides: Vec<Option<Guide>> = scalp.guides.iter().map(|_| None).collect();
+    let mut guides: Vec<Option<Guide>> = growth.guides.iter().map(|_| None).collect();
     let mut strands = StrandBuilder::default();
     strands.cover = head.cover;
     for (order, &slot) in accepted.iter().enumerate() {
-        for (guide, _) in scalp.roots[slot].guides {
+        for (guide, _) in growth.roots[slot].guides {
             guides[guide].get_or_insert_with(|| stylist.grow_guide(guide));
         }
-        stylist.add_strand(&mut strands, &guides, slot, order < reduced);
+        stylist.add_strand(&mut strands, &guides, slot, order < reduced, None);
+    }
+    if stylist.fine && groom.cords.is_none() && groom.braids.is_none() {
+        // Few hairs lie over the roots next to a parting or the forehead, and
+        // the scalp would show: more of them grow there, as far as others hide
+        // where they end.
+        let mut taken = vec![false; growth.roots.len()];
+        accepted.iter().for_each(|&slot| taken[slot] = true);
+        for (slot, root) in growth.roots.iter().enumerate() {
+            let draw = |salt: u32| hash_unit(seed, slot as u32, salt);
+            let more = stylist.density(root) * stylist.open(root);
+            if taken[slot] || draw(salt ^ 0x27d4_eb2f) >= more {
+                continue;
+            }
+            for (guide, _) in root.guides {
+                guides[guide].get_or_insert_with(|| stylist.grow_guide(guide));
+            }
+            let short = lerp(0.016, 0.036, draw(salt ^ 0x1656_67b1));
+            stylist.add_strand(&mut strands, &guides, slot, false, Some(short));
+        }
     }
     if let Some(cords) = &groom.cords {
         stylist.cords(&mut strands, cords, detail);
@@ -371,10 +411,12 @@ impl<'a> Stylist<'a> {
                 &scalp.map,
                 head.positions,
                 head.normals,
-                groom.hang > 0.0,
+                [groom.hang > 0.0, style.varied],
                 volume,
             ),
-            neck: falls.then(|| NeckField::new(head.positions, &scalp.neck)),
+            neck: falls.then(|| {
+                [&scalp.neck, &scalp.bare_neck].map(|neck| NeckField::new(head.positions, neck))
+            }),
             shoulders: falls
                 .then(|| ShoulderField::new(head.bust, head.positions, &scalp.shoulders)),
             whorl: [
@@ -388,7 +430,7 @@ impl<'a> Stylist<'a> {
                 .as_ref()
                 .map_or_else(Vec::new, |braids| BraidRow::layout(braids, seed, salt)),
             fine: style.varied && !reduced && longest > 12.0,
-            scalp,
+            growth: scalp.growth(style.varied),
             style,
             groom,
             head,
@@ -414,7 +456,7 @@ impl<'a> Stylist<'a> {
         // Drawn with a comb held by hand; the shader bends the scalp alike.
         let bend = if self.style.varied {
             let phase = part.x0 * 9000.0;
-            0.000_9 * (z * 190.0 + phase).sin() + 0.000_5 * (z * 470.0 + 1.7 * phase).sin()
+            0.000_6 * (z * 85.0 + phase).sin() + 0.000_15 * (z * 260.0 + 1.7 * phase).sin()
         } else {
             0.0
         };
@@ -451,9 +493,23 @@ impl<'a> Stylist<'a> {
     /// Height (mm) of a root above the hairline of this style.
     fn above(&self, root: &Root) -> f64 {
         let region = &root.region;
-        root.scalp
+        let above = root.scalp
             - threshold(self.style, region.hairline_front, region.hairline_back)
-            - self.style.hairline_shape(root.position)
+            - self.style.hairline_shape(root.position);
+        if self.style.varied {
+            // Without a seam where the two meet.
+            let ear = scalp::beside_ear(root.position, self.style.sideburn);
+            let near = (1.0 - (above - ear).abs() / 24.0).max(0.0);
+            above.max(ear) + 6.0 * near * near
+        } else {
+            above
+        }
+    }
+
+    /// Whether the hair of a root stays behind the ear.
+    fn behind_ear(&self, root: &Root) -> bool {
+        let [_, y, z] = root.position;
+        self.style.varied && (-0.040..0.014).contains(&z) && (0.230..0.303).contains(&y)
     }
 
     /// Length (mm) of the cut at a root.
@@ -480,7 +536,11 @@ impl<'a> Stylist<'a> {
             let lowest = root.position[1] - hem;
             length = length.min((lowest * 1000.0).max(side * 0.3));
         }
-        let low = 1.0 - smoothstep(0.0, 40.0, self.above(root));
+        let mut low = 1.0 - smoothstep(0.0, 40.0, self.above(root));
+        if self.style.varied {
+            // Fades get short well above the ear.
+            low = low.sqrt();
+        }
         length
             * lerp(
                 1.0,
@@ -507,13 +567,15 @@ impl<'a> Stylist<'a> {
         // A few fine hairs are left on a bare crown.
         density *= lerp(0.03, 1.0, self.crown(root.position));
         let low = 1.0 - smoothstep(0.0, 45.0, above);
-        density *= 1.0 - 0.82 * self.style.fade * root.region.off_front * low;
+        // Clippers leave all hairs, but short: only the classic ones thin out.
+        let fewer = if self.style.varied { 0.20 } else { 0.82 };
+        density *= 1.0 - fewer * self.style.fade * root.region.off_front * low;
         // Bare line along the parting.
         let mut gap = self.part_distance(root.position);
         if self.style.varied {
             // Never a ruled line: it wanders, and roots grow on it.
             let wander = value_noise(root.position.map(|value| value * 240.0), self.seed ^ 7);
-            gap += 0.001_1 * smoothstep(0.35, 0.75, wander);
+            gap += 0.001_2 * smoothstep(0.20, 0.65, wander);
         }
         match groom.part {
             Parting::None => {}
@@ -531,6 +593,14 @@ impl<'a> Stylist<'a> {
             density *= lerp(1.0, 0.05, smoothstep(0.6, 1.1, gap));
         }
         density
+    }
+
+    /// How much a root is in sight, with no hair from others over it.
+    fn open(&self, root: &Root) -> f64 {
+        let [_, y, z] = root.position;
+        let front = root.region.hairline_front * (1.0 - smoothstep(30.0, 65.0, self.above(root)));
+        let part = 1.0 - smoothstep(0.010, 0.030, self.part_distance(root.position));
+        front.max(part * self.part_weight(y, z))
     }
 
     /// Hair that stays bound to its own tie: see [`Guide::group`].
@@ -627,7 +697,7 @@ impl<'a> Stylist<'a> {
 
     /// Grow a guide step by step through the combing field.
     fn grow_guide(&self, index: usize) -> Guide {
-        let root = &self.scalp.roots[self.scalp.guides[index]];
+        let root = &self.growth.roots[self.growth.guides[index]];
         let length_mm = (self.length(root) * (1.0 + self.groom.jitter) * 1.12).max(1.5);
         self.grow_from(root, index as u32, length_mm)
     }
@@ -654,7 +724,11 @@ impl<'a> Stylist<'a> {
         let top = smoothstep(0.34, 0.39, origin[1]);
         let crown = (-length(sub(origin, self.whorl)) / 0.022).exp() * 30.0;
         let near_part = 1.0 - smoothstep(0.002, 0.009, self.part_distance(root.position));
-        let flat = 1.0 - 0.65 * self.part_weight(root.position[1], root.position[2]) * near_part;
+        let lying = match self.style.varied && groom.curl.is_some() {
+            true => 0.10,
+            false => 0.65,
+        };
+        let flat = 1.0 - lying * self.part_weight(root.position[1], root.position[2]) * near_part;
         let lift =
             lerp(groom.lift[1], groom.lift[0], top) + crown + (random(0x1b87_3593) - 0.5) * 12.0;
         let (lift_sin, lift_cos) = (lift * flat).to_radians().sin_cos();
@@ -674,7 +748,9 @@ impl<'a> Stylist<'a> {
             radius,
             side,
             group,
+            behind: self.behind_ear(root),
         };
+        let behind = guide.behind;
         let mut point = origin;
         let mut heading = add(scale(tangent, lift_cos), scale(normal, lift_sin));
         let mut falling = false;
@@ -691,7 +767,7 @@ impl<'a> Stylist<'a> {
             let follow =
                 groom.follow * smoothstep(0.0, 0.006, s) * if falling { 0.35 } else { 1.0 };
             heading = lerp3(heading, flow, follow);
-            if falling && groom.hem.is_some() {
+            if falling && !behind && groom.hem.is_some() {
                 // Hair behind the ears spreads to the front, so that the sides
                 // and the back hang as one curtain.
                 let (x, z) = (point[0] - NECK_AXIS[0], point[2] - NECK_AXIS[1]);
@@ -716,8 +792,38 @@ impl<'a> Stylist<'a> {
             let offset = sub(point, HEAD_CENTER);
             let r = length(offset);
             let lookup = self.map.lookup(offset);
-            let surface = self.map.radius(&lookup, reach(s));
-            let volume = self.map.volume(&lookup) * bump;
+            let surface = self.map.radius(&lookup, reach(s), behind);
+            let mut volume = self.map.volume(&lookup) * bump;
+            if self.style.varied && !falling {
+                // From a parting it gets its volume little by little, instead
+                // of in a hump on each side.
+                let near = self.part_weight(point[1], point[2]);
+                let wide = match groom.part {
+                    // A dome of curls, not a hill on each side.
+                    _ if groom.curl.is_some() => 0.115,
+                    Parting::Center => 0.085,
+                    _ => 0.046,
+                };
+                let away = smoothstep(-0.004, wide, self.part_distance(point));
+                volume *= lerp(1.0, lerp(0.30, 1.0, away), near);
+                if groom.curl.is_some() && groom.gravity > 0.3 {
+                    // Its own weight presses long curls down on the head: they
+                    // are widest beside the ears, without corners on top.
+                    let corner =
+                        smoothstep(0.25, 0.75, up[1]) * smoothstep(0.10, 0.50, up[0].abs());
+                    volume *= 1.0 - 0.42 * corner;
+                }
+                // Combed to the sides it lies down on them by its own weight,
+                // most of all where the shorter part of it goes.
+                if groom.comb == Comb::SidePart {
+                    let (all, most) = if side > 0.0 {
+                        (0.72, 0.55)
+                    } else {
+                        (1.0, 0.48)
+                    };
+                    volume *= all * (1.0 - most * smoothstep(0.30, 0.78, up[0].abs()));
+                }
+            }
             let lowest = CLEARANCE + layer * volume * smoothstep(0.0, ramp, s);
             let highest = CLEARANCE + volume * 1.08 + 0.0015;
             let mut height = r - surface;
@@ -728,7 +834,7 @@ impl<'a> Stylist<'a> {
             }
             point = add(HEAD_CENTER, scale(offset, (surface + height) / r));
             if let Some(neck) = &self.neck {
-                neck.keep_outside(&mut point, 0.0015);
+                neck[usize::from(behind)].keep_outside(&mut point, 0.0015);
             }
             let mut resting = None;
             if let Some(shoulders) = &self.shoulders
@@ -756,7 +862,12 @@ impl<'a> Stylist<'a> {
                         .knot(side)
                         .is_some_and(|bun| length(sub(point, bun.center)) < bun.radius * 0.92);
                 // Short cuts are trimmed around the ears.
-                let on_ear = groom.hang <= 0.0 && s > 0.004 && self.map.over_ear(offset);
+                let on_ear = groom.hang <= 0.0
+                    && s > 0.004
+                    && self.map.over_ear(offset)
+                    && (!behind
+                        || length(sub(point, HEAD_CENTER))
+                            > self.map.radius(&lookup, 0.0, false) - 0.004);
                 if in_face && groom.blunt {
                     // Cut where it meets the line, not at the last step.
                     let fell = (previous[1] - point[1]).max(1e-6);
@@ -779,7 +890,7 @@ impl<'a> Stylist<'a> {
     fn soften_hairline(&self, strands: &mut StrandBuilder) {
         const STEPS: usize = 4;
         let salt = self.salt ^ 0x5bd1_e995;
-        for (slot, root) in self.scalp.roots.iter().enumerate() {
+        for (slot, root) in self.growth.roots.iter().enumerate() {
             let front = root.region.hairline_front;
             let above = self.above(root);
             if front < 0.05 || !(-7.0..5.0).contains(&above) {
@@ -821,7 +932,7 @@ impl<'a> Stylist<'a> {
                     ),
                 );
                 if p > 0 {
-                    self.map.keep_outside(&mut point, reach(s), 0.000_15);
+                    self.map.keep_outside(&mut point, reach(s), 0.000_15, false);
                 }
                 point
             });
@@ -844,10 +955,15 @@ impl<'a> Stylist<'a> {
         guides: &[Option<Guide>],
         slot: usize,
         reduced: bool,
+        // Length (m) that it is seen for.
+        short: Option<f64>,
     ) {
         let groom = self.groom;
-        let root = &self.scalp.roots[slot];
-        let segments = groom.segments;
+        let root = &self.growth.roots[slot];
+        let segments = match short {
+            Some(_) => groom.segments.min(5),
+            None => groom.segments,
+        };
         let (origin, _) = self.root_frame(root);
         let mut random = RandomStream::new(self.seed, slot as u32, self.salt);
         let [
@@ -928,6 +1044,7 @@ impl<'a> Stylist<'a> {
         let kept = self.crown(root.position);
         wanted *= lerp(0.45, 1.0, kept);
         let group = self.group(root);
+        let behind = self.behind_ear(root);
         let near = root.guides.map(|(guide, weight)| {
             let guide = guides[guide]
                 .as_ref()
@@ -935,7 +1052,10 @@ impl<'a> Stylist<'a> {
             (
                 guide,
                 weight
-                    * if (parted && guide.side != side) || guide.group != group {
+                    * if (parted && guide.side != side)
+                        || guide.group != group
+                        || guide.behind != behind
+                    {
                         0.02
                     } else {
                         1.0
@@ -964,7 +1084,8 @@ impl<'a> Stylist<'a> {
                 0.7 + 0.3 * cut_draw
             };
         }
-        let total_length = wanted.min(cut).min(longest).max(0.0006);
+        let whole = wanted.min(cut).min(longest).max(0.0006);
+        let total_length = whole.min(short.unwrap_or(whole));
 
         let from_center = sub(origin, HEAD_CENTER);
         let root_radius = length(from_center);
@@ -973,10 +1094,16 @@ impl<'a> Stylist<'a> {
             .iter()
             .map(|(guide, _)| rotation(guide.direction, up))
             .collect();
-        let leader =
-            (0..blended).find(|&k| (!parted || near[k].0.side == side) && near[k].0.group == group);
+        let leader = (0..blended).find(|&k| {
+            let guide = near[k].0;
+            (!parted || guide.side == side) && guide.group == group && guide.behind == behind
+        });
         let clump = leader.map_or(0.0, |_| {
-            let clump = groom.clump * (0.7 + 0.6 * clump_draw) * if baby { 0.2 } else { 1.0 };
+            let mut clump = groom.clump * (0.7 + 0.6 * clump_draw) * if baby { 0.2 } else { 1.0 };
+            if self.style.varied && self.style.fade > 0.0 {
+                // Stubble does not hold together.
+                clump *= smoothstep(3.0, 13.0, wanted);
+            }
             // Single hairs next to the face stay with their lock.
             if by_face && !baby && groom.hang > 0.0 && groom.curl.is_none() {
                 clump.max(0.75)
@@ -1028,7 +1155,7 @@ impl<'a> Stylist<'a> {
             }
             radius /= sum;
             let pull = if led.1 > 0.0 {
-                clump * u.powf(groom.clump_power)
+                clump * (s / whole).powf(groom.clump_power)
             } else {
                 0.0
             };
@@ -1059,8 +1186,17 @@ impl<'a> Stylist<'a> {
         let clump_id = root.guides[leader.unwrap_or(0)].0 as u32;
         let shared = |salt: u32| hash_unit(self.seed, clump_id, self.salt ^ salt);
         let curl = groom.curl.map(|[radius, pitch]| {
-            let pitch = pitch / 1000.0 * (0.8 + 0.4 * shared(0x94d0_49bb));
             let phase = (shared(0x4cf5_ad43) + 0.25 * curl_phase) * TAU;
+            if self.style.varied && groom.gravity > 0.3 {
+                // No two ringlets are as wide or as tight, and neighbours that
+                // turn together would show as rows.
+                let own = lock(0x5e21_b4c7);
+                let wide = lerp(0.55, 1.5, own) * (0.8 + 0.4 * curl_radius);
+                let pitch = pitch / 1000.0 * lerp(0.62, 1.5, 0.6 * own + 0.4 * lock(0x1f83_d9ab));
+                let phase = phase + lock(0x6a09_e667) * TAU;
+                return (radius / 1000.0 * wide, phase, TAU / pitch);
+            }
+            let pitch = pitch / 1000.0 * (0.8 + 0.4 * shared(0x94d0_49bb));
             (
                 radius / 1000.0 * (0.75 + 0.5 * curl_radius),
                 phase,
@@ -1097,6 +1233,9 @@ impl<'a> Stylist<'a> {
         }
         let margin =
             0.006 + (-layer).max(0.0) + curl.map_or(0.0, |(radius, ..)| radius) + frizz * 1.5;
+        // Curls that stand out have air between them, but nobody sees the head
+        // through them: they close inside, and only their tips are open.
+        let closed = self.style.varied && groom.curl.is_some() && groom.gravity < 0.3;
         let mut boost = vec![0f32; segments + 1];
         for p in 1..=segments {
             let u = p as f64 / segments as f64;
@@ -1110,8 +1249,14 @@ impl<'a> Stylist<'a> {
             let mut across = a1 * u2 + a2 * u3;
             let mut rise = b1 * u2 + b2 * u3 + if flyaway { frizz * 0.5 * u2 } else { 0.0 };
             if let Some((radius, phase, rate)) = curl {
-                let (sin, cos) = (phase + s * rate).sin_cos();
-                let ramp = smoothstep(0.0, 0.006, s);
+                // The weight below stretches long curls: they close downwards.
+                let hung = if self.style.varied && groom.gravity > 0.3 {
+                    0.72 + 0.5 * u
+                } else {
+                    1.0
+                };
+                let (sin, cos) = (phase + s * rate * hung).sin_cos();
+                let ramp = smoothstep(0.0, 0.006, s) * hung;
                 across += radius * ramp * cos;
                 rise += radius * ramp * sin;
             }
@@ -1130,12 +1275,13 @@ impl<'a> Stylist<'a> {
             let free = point[1];
             let height = heights[p];
             if crossed || height < margin || (free < 0.315 && height < 0.02) {
-                self.map.keep_outside(&mut point, reach(s), CLEARANCE);
+                self.map
+                    .keep_outside(&mut point, reach(s), CLEARANCE, behind);
             }
             if let Some(neck) = &self.neck
                 && free < 0.28
             {
-                neck.keep_outside(&mut point, 0.001);
+                neck[usize::from(behind)].keep_outside(&mut point, 0.001);
             }
             if let Some(shoulders) = &self.shoulders
                 && point[1] < 0.24
@@ -1143,17 +1289,29 @@ impl<'a> Stylist<'a> {
                 let top = shoulders.height(point[0], point[2]);
                 if top > 0.0 && point[1] < top + 0.003 {
                     point[1] = top + 0.003;
-                    self.map.keep_outside(&mut point, 1.0, CLEARANCE);
+                    self.map.keep_outside(&mut point, 1.0, CLEARANCE, behind);
                 }
             }
             // No painted scalp shows behind hanging hair: widen its strands.
             let off_scalp =
                 (1.0 - smoothstep(0.27, 0.3, point[1])).max(smoothstep(0.012, 0.025, height));
-            boost[p] = (hang * off_scalp * smoothstep(0.015, 0.035, s)) as f32;
+            boost[p] = if closed && hang > 0.0 {
+                2.6 * smoothstep(0.004, 0.016, s) * (1.0 - smoothstep(0.45, 0.95, u))
+            } else {
+                hang * off_scalp * smoothstep(0.015, 0.035, s)
+            } as f32;
             points[p] = point;
         }
         if self.style.varied && groom.curl.is_none() && (baby || flyaway || hang > 0.0) {
             smooth(&mut points);
+            if hang > 0.0 && !behind {
+                // Straighter strands cut through the edge of the ears.
+                for point in &mut points[1..] {
+                    if self.map.over_ear(sub(*point, HEAD_CENTER)) {
+                        self.map.keep_outside(point, 1.0, CLEARANCE, false);
+                    }
+                }
+            }
         }
         let width_scale = if baby {
             0.55
@@ -1184,7 +1342,10 @@ impl<'a> Stylist<'a> {
                 KIND_SCALP
             },
             half_width: groom.width / 1000.0 * (0.8 + 0.4 * width_draw) * width_scale,
-            taper: Taper::Quadratic(0.82),
+            taper: match short {
+                Some(_) => Taper::Start(total_length / whole),
+                None => Taper::Quadratic(0.82),
+            },
             shade: [0.5 + 0.3 * layer_draw, 0.62 + 0.38 * layer_draw],
         };
         let boost = (hang > 0.0).then_some(&boost[..]);

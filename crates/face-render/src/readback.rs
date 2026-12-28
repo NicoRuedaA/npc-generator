@@ -19,6 +19,7 @@ impl std::error::Error for ReadbackError {}
 /// A portrait on its way to main memory.
 pub struct Readback {
     buffer: wgpu::Buffer,
+    copied: wgpu::SubmissionIndex,
     /// Set once the copy has ended, to whether it worked.
     arrived: Arc<OnceLock<bool>>,
     row: usize,
@@ -52,7 +53,7 @@ impl Readback {
             },
             texture.size(),
         );
-        queue.submit([encoder.finish()]);
+        let copied = queue.submit([encoder.finish()]);
         let arrived = Arc::new(OnceLock::new());
         let signal = arrived.clone();
         buffer.map_async(wgpu::MapMode::Read, .., move |result| {
@@ -61,6 +62,7 @@ impl Readback {
         });
         Self {
             buffer,
+            copied,
             arrived,
             row: row as usize,
             stride: stride as usize,
@@ -76,10 +78,14 @@ impl Readback {
         })
     }
 
-    /// Wait for the RGBA pixels, top row first.
+    /// Wait for the RGBA pixels, top row first, but not for anything drawn
+    /// after them.
     pub fn wait(self, device: &wgpu::Device) -> Result<Vec<u8>, ReadbackError> {
         device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(self.copied.clone()),
+                timeout: None,
+            })
             .map_err(|_| ReadbackError::DeviceLost)?;
         self.try_take().unwrap_or(Err(ReadbackError::DeviceLost))
     }

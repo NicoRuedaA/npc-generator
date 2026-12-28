@@ -11,7 +11,8 @@ use crate::math::{
 use crate::mesh::Mesh;
 use crate::model::Model;
 use crate::random::{Randomizer, hash_seed};
-use crate::{Profile, Trait};
+use crate::table::Table;
+use crate::{Presentation, Profile, Trait};
 
 /// Lid contact angles per eye.
 pub const CONTACT_SAMPLES: usize = 32;
@@ -71,7 +72,7 @@ pub struct Sphere {
 }
 
 impl Sphere {
-    fn fit(positions: &[Vec3], vertices: &[usize]) -> Self {
+    pub(crate) fn fit(positions: &[Vec3], vertices: &[usize]) -> Self {
         let samples = vertices.iter().map(|&vertex| {
             let p = positions[vertex];
             ([2.0 * p[0], 2.0 * p[1], 2.0 * p[2], 1.0], dot(p, p))
@@ -83,6 +84,101 @@ impl Sphere {
             radius: (d + dot(center, center)).sqrt(),
         }
     }
+}
+
+/// Turn an eyeball to the side and up (radians).
+fn turn_ball(positions: &mut [Vec3], ball: &[usize], center: Vec3, [yaw, pitch]: [f64; 2]) {
+    for &vertex in ball {
+        let [x, y, z] = sub(positions[vertex], center);
+        let (y, z) = (
+            y * pitch.cos() + z * pitch.sin(),
+            z * pitch.cos() - y * pitch.sin(),
+        );
+        let turned = [
+            x * yaw.cos() + z * yaw.sin(),
+            y,
+            z * yaw.cos() - x * yaw.sin(),
+        ];
+        positions[vertex] = add(center, turned);
+    }
+}
+
+/// An eyeball that nothing bends: what moves the skin around the eyes would
+/// take points of it along, which turns the iris up and makes it oval.
+pub(crate) struct Eyeball {
+    pub ball: Vec<usize>,
+    pub sclera: Vec<usize>,
+    pub pupil: Vec<usize>,
+}
+
+impl Eyeball {
+    /// Turn it until it looks straight ahead.
+    pub fn look_ahead(&self, positions: &mut [Vec3]) {
+        let center = Sphere::fit(positions, &self.sclera).center;
+        let [x, y, z] = sub(average(positions, &self.pupil), center);
+        let turn = [-x.atan2(z), -y.atan2(x.hypot(z))];
+        // First sideways: afterwards the axis lies in the middle plane.
+        turn_ball(positions, &self.ball, center, [turn[0], 0.0]);
+        turn_ball(positions, &self.ball, center, [0.0, turn[1]]);
+    }
+
+    pub fn shape(&self, positions: &[Vec3]) -> Vec<Vec3> {
+        self.ball.iter().map(|&v| positions[v]).collect()
+    }
+
+    /// Lay a closed lid over the ball and its cornea, which would shine through:
+    /// `lids` are the points of the skin around the eye, and how thick (m) what
+    /// lies between each of them and the ball is.
+    pub fn cover(&self, share: f64, lids: &[(usize, f64)], positions: &mut [Vec3]) {
+        let ball = Sphere::fit(positions, &self.sclera);
+        let far = |v: usize| length(sub(positions[v], ball.center));
+        let dome: Vec<usize> = (self.ball.iter().copied())
+            .filter(|&v| far(v) > ball.radius * 1.012)
+            .collect();
+        if share <= 0.0 || dome.len() < 8 {
+            return;
+        }
+        let cornea = Sphere::fit(positions, &dome);
+        let ahead = normalize_or(sub(cornea.center, ball.center), [0.0, 0.0, 1.0]);
+        for &(v, thick) in lids {
+            let offset = sub(positions[v], ball.center);
+            let distance = length(offset);
+            let way = scale(offset, 1.0 / distance.max(1e-9));
+            let front = smoothstep(0.35, 0.6, dot(way, ahead));
+            let missing = outside(&ball, &cornea, way) + thick - distance;
+            if front > 0.0 && missing > 0.0 {
+                positions[v] = add(positions[v], scale(way, missing * front * share));
+            }
+        }
+    }
+
+    /// Give it a shape that it had, where it was or where its socket is now.
+    pub fn restore(&self, shape: &[Vec3], follow: bool, positions: &mut [Vec3]) {
+        let now = follow.then(|| Sphere::fit(positions, &self.sclera).center);
+        for (&v, &point) in self.ball.iter().zip(shape) {
+            positions[v] = point;
+        }
+        if let Some(now) = now {
+            let shift = sub(now, Sphere::fit(positions, &self.sclera).center);
+            for &v in &self.ball {
+                positions[v] = add(positions[v], shift);
+            }
+        }
+    }
+}
+
+/// Distance from the center of an eyeball to its surface, cornea included,
+/// along a direction.
+fn outside(ball: &Sphere, cornea: &Sphere, direction: Vec3) -> f64 {
+    let to_cornea = sub(ball.center, cornea.center);
+    let b = dot(direction, to_cornea);
+    let discriminant = b * b - (dot(to_cornea, to_cornea) - cornea.radius.powi(2));
+    let dome = if discriminant >= 0.0 {
+        discriminant.sqrt() - b
+    } else {
+        0.0
+    };
+    ball.radius.max(dome)
 }
 
 fn average(positions: &[Vec3], vertices: &[usize]) -> Vec3 {
@@ -347,22 +443,10 @@ impl EyeTopology {
 
     /// Turn both eyeballs to the side and up (degrees).
     pub fn turn(&self, positions: &mut [Vec3], [side, up]: [f64; 2]) {
-        let (yaw, pitch) = (side.to_radians(), up.to_radians());
+        let turn = [side.to_radians(), up.to_radians()];
         for eye in &self.eyes {
             let center = Sphere::fit(positions, &eye.sclera).center;
-            for &vertex in &eye.ball {
-                let [x, y, z] = sub(positions[vertex], center);
-                let (y, z) = (
-                    y * pitch.cos() + z * pitch.sin(),
-                    z * pitch.cos() - y * pitch.sin(),
-                );
-                let turned = [
-                    x * yaw.cos() + z * yaw.sin(),
-                    y,
-                    z * yaw.cos() - x * yaw.sin(),
-                ];
-                positions[vertex] = add(center, turned);
-            }
+            turn_ball(positions, &eye.ball, center, turn);
         }
     }
 
@@ -424,15 +508,7 @@ pub struct EyeRig {
 impl EyeRig {
     /// Radius of the eyeball surface, cornea included, along a direction.
     fn envelope(&self, direction: Vec3) -> f64 {
-        let to_cornea = sub(self.ball.center, self.cornea.center);
-        let b = dot(direction, to_cornea);
-        let discriminant = b * b - (dot(to_cornea, to_cornea) - self.cornea.radius.powi(2));
-        let dome = if discriminant >= 0.0 {
-            discriminant.sqrt() - b
-        } else {
-            0.0
-        };
-        self.ball.radius.max(dome)
+        outside(&self.ball, &self.cornea, direction)
     }
 }
 
@@ -598,7 +674,7 @@ impl Fitted {
 
 /// Lid skin vertices by grid cell.
 struct SkinGrid {
-    cells: HashMap<[i32; 3], Vec<(Vec3, Vec3)>>,
+    cells: Table<[i32; 3], Vec<(Vec3, Vec3)>>,
 }
 
 impl SkinGrid {
@@ -611,7 +687,7 @@ impl SkinGrid {
     }
 
     fn new(positions: &[Vec3], normals: &[[f32; 3]], vertices: &[usize]) -> Self {
-        let mut cells: HashMap<_, Vec<_>> = HashMap::new();
+        let mut cells: Table<_, Vec<_>> = Table::default();
         for &vertex in vertices {
             let point = positions[vertex];
             cells
@@ -680,6 +756,8 @@ struct LashStyle {
     pull: f64,
     /// Lashes keep their width longer the higher this is.
     taper: f64,
+    /// How much each differs from the next: classic lashes hardly do.
+    uneven: f64,
 }
 
 const UPPER_LASHES: LashStyle = LashStyle {
@@ -695,6 +773,7 @@ const UPPER_LASHES: LashStyle = LashStyle {
     root_depth: [-1.15, -0.65],
     pull: LASH_CLUMP_PULL,
     taper: 0.8,
+    uneven: 0.0,
 };
 
 const LOWER_LASHES: LashStyle = LashStyle {
@@ -710,16 +789,26 @@ const LOWER_LASHES: LashStyle = LashStyle {
     root_depth: [-1.15, -0.7],
     pull: LASH_CLUMP_PULL,
     taper: 0.8,
+    uneven: 0.0,
 };
 
 impl LashStyle {
-    /// Lashes of new faces: more of them, thinner and less stuck together.
-    fn finer(self, fill: f64) -> Self {
+    /// Lashes of new faces: more of them, thinner and no two alike. Without
+    /// make-up they are shorter and hang straighter.
+    fn finer(self, fill: f64, presentation: Presentation) -> Self {
+        let (long, curl) = match presentation {
+            Presentation::Feminine => (0.98, 0.94),
+            Presentation::Neutral => (0.88, 0.78),
+            Presentation::Masculine => (0.80, 0.62),
+        };
         Self {
             count: (self.count as f64 * 1.5 * fill).round() as usize,
-            half_width_mm: self.half_width_mm.max(0.042),
-            pull: 0.62,
-            taper: 2.2,
+            half_width_mm: if self.lower { 0.030 } else { 0.046 },
+            length_mm: self.length_mm.map(|length| length * long),
+            curl_deg: self.curl_deg * curl,
+            pull: 0.80,
+            taper: 1.7,
+            uneven: 1.0,
             ..self
         }
     }
@@ -784,14 +873,19 @@ fn grow_lash(
         style.length_mm[0],
         style.length_mm[1],
         profile.clamp(0.0, 1.0),
-    ) * (0.84 + 0.26 * draws[2])
-        / 1000.0;
-    let splay = lerp(style.splay_deg[0], style.splay_deg[1], t) + (draws[3] - 0.5) * 10.0;
+    ) * lerp(
+        0.84 + 0.26 * draws[2],
+        0.52 + 0.60 * draws[2].sqrt(),
+        style.uneven,
+    ) / 1000.0;
+    let splay = lerp(style.splay_deg[0], style.splay_deg[1], t)
+        + (draws[3] - 0.5) * lerp(10.0, 26.0, style.uneven);
     let (splay_sin, splay_cos) = splay.to_radians().sin_cos();
-    let (tilt_sin, tilt_cos) = (style.tilt_deg + (draws[4] - 0.5) * 10.0)
+    let (tilt_sin, tilt_cos) = (style.tilt_deg + (draws[4] - 0.5) * lerp(10.0, 18.0, style.uneven))
         .to_radians()
         .sin_cos();
-    let curl = (style.curl_deg * (0.82 + 0.3 * draws[5])).to_radians();
+    let curl = (style.curl_deg * lerp(0.82 + 0.3 * draws[5], 0.62 + 0.6 * draws[5], style.uneven))
+        .to_radians();
     let unit = |vector| normalize_or(vector, [0.0, 0.0, 1.0]);
     let tilted = unit(add(scale(forward, tilt_cos), scale(away, -tilt_sin)));
     let direction = unit(add(scale(tilted, splay_cos), scale(tangent, splay_sin)));
@@ -878,7 +972,7 @@ impl Eyes {
         for (eye, fitted) in topology.eyes.iter().zip(&fitted) {
             for (lid, style) in [(&eye.upper, &UPPER_LASHES), (&eye.lower, &LOWER_LASHES)] {
                 let style = if let Some(variation) = profile.variation() {
-                    style.finer(fill(variation, Trait::LashDensity))
+                    style.finer(fill(variation, Trait::LashDensity), profile.presentation())
                 } else {
                     *style
                 };
@@ -938,11 +1032,16 @@ fn add_lashes(
             .iter()
             .fold([0.0; 3], |sum, lash| add(sum, lash.points[LASH_SEGMENTS]));
         let tip = scale(sum, 1.0 / size as f64);
+        // Some hardly lean on each other.
+        let pull = match style.uneven > 0.0 {
+            true => style.pull * clumps.next_f64(),
+            false => style.pull,
+        };
         for lash in clump {
             let offset = sub(tip, lash.points[LASH_SEGMENTS]);
             for (index, point) in lash.points.iter_mut().enumerate() {
                 let u = index as f64 / LASH_SEGMENTS as f64;
-                *point = add(*point, scale(offset, style.pull * u * u));
+                *point = add(*point, scale(offset, pull * u * u));
             }
         }
     }

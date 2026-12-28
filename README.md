@@ -18,8 +18,11 @@ cargo run -p face-app -- batch --team 25 --colors 1d4ed8,facc15 --body yes
 cargo run -p face-app -- batch --presentation feminine --age 18-35 --skin 5-8 --hair box-braids-01
 cargo run -p face-app -- batch --lighting stadium --turn 0 --lens 1.5
 cargo run -p face-app -- batch --expression smile --gaze left
+cargo run -p face-app -- batch --expression smile,eyes_closed_l=1   # single muscles
+cargo run -p face-app -- batch --body no                      # a plain shirt, faster
 cargo run -p face-app -- batch --body yes --size 1024      # head to toe
 cargo run -p face-app -- batch --body yes --clothes street --pose walking
+cargo run -p face-app -- batch --count 1 --body yes --pose running --film 3   # 90 pictures
 cargo run -p face-app -- batch --town yes --body yes          # people of a town
 cargo run -p face-app -- batch --town yes --age 6-12
 cargo run -p face-app -- batch --town yes --trade waiter --body yes
@@ -51,7 +54,7 @@ The same two people at 6, 10, 14, 20, 35, 50, 65 and 80 years:
 
 ![The ten trades](docs/trades.jpg)
 
-A portrait shows the uniform only by its color and its hat; the rest needs the whole body. `docs/plan-npcs.md`, in Spanish, lists all the figures with their sources and the assumptions.
+Portraits show the uniform down to the chest; the rest needs the whole body. `docs/plan-npcs.md`, in Spanish, lists all the figures with their sources and the assumptions.
 
 9. INE, *Estadística Continua de Población*, 1 January 2026, [table 56937](https://www.ine.es/jaxiT3/Tabla.htm?t=56937).
 10. WHO, [Height-for-age (5-19 years)](https://www.who.int/tools/growth-reference-data-for-5to19-years/indicators/height-for-age).
@@ -81,6 +84,8 @@ There are ten poses (`Pose::ALL`): standing, ready, waving, celebrating, talking
 
 ![Nine poses](docs/poses.jpg)
 
+Every pose is also a movement: `Look::moment` says at which millisecond of it somebody is, and `--film` takes 30 pictures a second, with blinking and with lips that move in `talking`. Hips and legs walk and run as measured on people [18, 19], whoever is shorter takes quicker steps, and jumps last as long as gravity says. Long hair goes on where the head has just been: it rises when they come down, and trails behind whoever runs. Outdoors the grass is sharp where they stand, and goes back under their feet in films. `--takes 8` keeps the shutter open: each picture adds up eight moments, so fast arms and legs blur as in a real camera, for eight times the work.
+
 "Whole body" in the editor shows the body, with its clothes, pose and measures:
 
 ![Editor with a whole body](docs/editor-body.jpg)
@@ -99,6 +104,8 @@ Limits: ANSUR II measured US Army personnel, so it does not represent other popu
 4. M. Macklin et al., "Small Steps in Physics Simulation", SCA 2019.
 5. T.-Y. Kim et al., "Long Range Attachments", SCA 2012.
 6. C. Petri et al., *Sports* 12(3):69 (2024), [table 1](https://pmc.ncbi.nlm.nih.gov/articles/PMC10975034): 184 men and 173 women.
+18. C. A. Fukuchi, R. K. Fukuchi and M. Duarte, "A public dataset of overground and treadmill walking kinematics and kinetics in healthy individuals", [data](https://doi.org/10.6084/m9.figshare.5722711).
+19. R. K. Fukuchi, C. A. Fukuchi and M. Duarte, "A public dataset of running biomechanics and the effects of running speed on lower extremity kinematics and kinetics", [data](https://doi.org/10.6084/m9.figshare.4543435).
 
 ## Garments made elsewhere
 
@@ -152,9 +159,11 @@ Glasses come in five models, and players sometimes wear a cap, a knitted hat, a 
 
 ![Five pairs of glasses and five ways to wear a hat](docs/accessories.jpg)
 
-The expression (`Expression::ALL`) and the direction of the eyes (`Gaze::ALL`) belong to the picture. Without a choice, each player has its usual ones:
+The expression (`Expression::ALL`) and the direction of the eyes (`Gaze::ALL`) belong to the picture. Without a choice, each player has its usual expression and looks into the camera:
 
 ![Neutral, alert, soft, focused, smile, angry, sad and tired](docs/expressions.jpg)
+
+Expressions are made of 68 movements of the face, with the names of the OpenXR extension `XR_ANDROID_face_tracking`: `Expression::Own(Muscles)` mixes them freely, and "Muscles of the face" in the editor has a slider for each one. `Expression::alive` adds what a face does by itself: it blinks, and talks when it is `Talking`.
 
 The place and the lens also belong to the picture, not to the face. Photographs of real places light the faces, except classic ones, and are the background outdoors. The stadium at night is a daytime photograph made dark, with drawn floodlights, lamps and boards:
 
@@ -175,13 +184,13 @@ fn show(mut commands: Commands, mut portraits: ResMut<Portraits>, mut images: Re
     let code = profile.to_string(); // save this; `code.parse()` loads it back
     let portrait = Portrait::new(profile)
         .in_light(Lighting::Stadium) // studio by default
-        .looking(Gaze::Left); // mostly ahead by default
+        .looking(Gaze::Left); // into the camera by default
     let image = portraits.request(&mut images, portrait);
     commands.spawn(Sprite::from_image(image)); // the picture appears shortly after
 }
 ```
 
-`Portrait::new(profile).standing(Clothes::Kit, Pose::Waving)` shows the whole player instead, and `Clothes::usual(&profile)` is what goes with each person: a kit for players and clothes for the street for everybody else.
+Portraits of more than 320 pixels show the clothes of the player down to the chest; `.plain()` gives them a plain shirt instead, which is faster. `Portrait::new(profile).standing(Clothes::Kit, Pose::Waving)` shows the whole player instead, and `Clothes::usual(&profile)` is what goes with each person: a kit for players and clothes for the street for everybody else.
 
 `request_live` and `update` change a portrait that is already on screen. `PortraitReady` tells when a picture has arrived. Try `cargo run -p bevy_face --example window`.
 
@@ -199,8 +208,11 @@ let atlas = renderer.bake(faces.topology(), &model, &figure.face, &figure.body, 
 ```
 
 - `Rig` has the joints, their parents and turns, and which joints every point of the skin follows. Clothes and hair have no joints of their own: take those of the closest skin.
+- `Rig::parts` adds 24 twist bones to the 64 joints, so that arms and legs keep their thickness when they turn; `follows_parts` says which ones the skin follows, and `parts_at` how they turn. An engine without them can use `follows`.
+- `BodyGenerator::motion` gives the movement of a pose as frames for that skeleton, and `seconds` how long it takes and whether it repeats. `Frame::ahead` is how far a walker has come, so that the feet do not slide.
+- `FaceGenerator::shapes` gives the face moved by each muscle, as shapes to mix in the engine (morph targets).
 - `AtlasPart` says which triangles to paint and where on the texture. Hair is not painted; it comes as strands in `Face`.
-- Unfolding, simplifying, animations and files are up to the game. The tool `tools/npcs` of Open City does all of it, from a profile to a GLB with three levels of detail.
+- Unfolding, simplifying and files are up to the game. The tool `tools/npcs` of Open City does all of it, from a profile to a GLB with three levels of detail.
 
 ## Parts
 
@@ -229,6 +241,7 @@ Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that proje
 - `tools/build_skin_scan.py` and `tools/build_expressions.py` build the skin images and the added expressions again from their sources; `tools/build_skin_ages.py` does it with the color of the skin at each age, `tools/build_irises.py` with the irises, `tools/build_marks.py` with the numbers, crests and tattoos, `tools/build_places.py` with the photographs of places, `tools/build_brows.py` with the eyebrows, `tools/build_accessories.py` (in Blender) with the glasses and hats, and `tools/build_identities.py` with the head shapes of `SF4`.
 - `tools/build_fabrics.py` builds the cloth from its photographs, `tools/build_wrinkles.py` draws the folds of the expressions, and `tools/build_thickness.py` measures how thick the head is at each point.
 - `tools/build_body.py` builds the body from Google's GNM Body v4.0, whose head has the same mesh as the generated ones. `tools/fit_body.py` finds the builds and poses that it uses (`tools/body-fits.json`) in ten reference bodies, which are not part of the repository; `tools/body-poses.json` lists the poses. With `--children`, both do the same for children, from four more bodies (`tools/child-fits.json`).
+- `tools/build_motions.py` makes the movements of the poses out of `tools/body-motions.json` and the steps of `tools/gait.json`, which `tools/read_gait.py` averages from the recordings of Fukuchi et al.; `tools/build_moves.py` takes the movements of the face from GNM Head v4.0.
 - `tools/build_childhood.py` builds the way back from the face of an adult to that of a child.
 - `tools/compare_realism.sh <face-app> <folder> [earlier folder]` takes the pictures of a fixed group of faces (`reference/realism-codes.txt`) up close, small, in every place, with every expression, and as whole players in both clothes and all poses, next to earlier ones, and prints the time and the size of the data. It needs ImageMagick.
 
@@ -237,6 +250,8 @@ Recorded from `face-generator` commit `ef3a0a0`. The scripts look for that proje
 - Fine skin detail: "Infinite, 3D Head Scan" by Lee Perry-Smith, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), modified. Keep this credit in anything that includes the generator; details in `crates/face-render/data/LICENSE-SCAN.txt`.
 - Head model, head shapes and expressions: Google GNM Head, Apache-2.0; see `crates/face-core/data/LICENSE-GNM.txt`.
 - Body: Google GNM Body v4.0 (preview), Apache-2.0, modified; see `crates/body-core/data/LICENSE-GNM.txt`. Its builds and poses were fitted to fourteen bodies, four of them of children, and their animations made with [Meshy](https://www.meshy.ai) on a paid plan; none of their meshes or textures are included.
+- Movements of the face: Google GNM Head v4.0, Apache-2.0, modified; the same license file.
+- Steps of walking and running: averages of the recordings by Claudiane A. Fukuchi, Reginaldo K. Fukuchi and Marcos Duarte, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), modified: [walking](https://doi.org/10.6084/m9.figshare.5722711) and [running](https://doi.org/10.6084/m9.figshare.4543435). Keep this credit too; details in `crates/body-core/data/LICENSE-MOTIONS.txt`.
 - Color of the skin at each age: MakeHuman system assets, CC0; see `crates/face-render/data/LICENSE-AGES.txt`.
 - Shape of children's heads: MakeHuman body shapes, CC0; see `crates/face-core/data/LICENSE-CHILDHOOD.txt`.
 - Eyebrows modelled hair by hair: Mindfront for MakeHuman, CC0; see `crates/face-core/data/LICENSE-BROWS.txt`.

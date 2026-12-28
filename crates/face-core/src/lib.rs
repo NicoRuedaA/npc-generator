@@ -16,9 +16,11 @@ mod facial_hair;
 mod feature;
 mod growth;
 mod hair;
+mod life;
 mod math;
 mod mesh;
 mod model;
+mod moves;
 mod outfit;
 mod physique;
 mod population;
@@ -26,6 +28,8 @@ mod profile;
 mod random;
 mod sheet;
 mod strip;
+#[doc(hidden)]
+pub mod table;
 mod team;
 mod variation;
 
@@ -37,8 +41,8 @@ pub use expression::{Expression, Gaze};
 pub use extras::Extra;
 pub use eyes::{CONTACT_SAMPLES, EyeRig, Eyes, IrisDetail, Sphere};
 pub use face::{
-    FIELD_COUNT, Face, FaceGenerator, HeadParts, HeadTopology, NEIGHBORS, Neck, Underlay,
-    bust_neighbors,
+    FIELD_COUNT, Face, FaceGenerator, FaceShape, HeadParts, HeadTopology, NEIGHBORS, Neck,
+    Underlay, bust_neighbors,
 };
 pub use feature::Feature;
 pub use growth::{ADULT, CITIZEN_AGES};
@@ -46,6 +50,7 @@ pub use hair::{HEAD_CENTER, Part, Parting};
 pub use math::{cloth_color, srgb_to_linear};
 pub use mesh::{Detail, Mesh, REDUCED_FRACTION, StrandMesh, StrandVertex};
 pub use model::{Identity, smooth_normals};
+pub use moves::Muscles;
 pub use outfit::{BUST_SEGMENTS, Bust, Glasses};
 pub use physique::{Measure, Physique};
 pub use profile::{Kit, MAX_AGE, MIN_AGE, Presentation, Profile, Rgb};

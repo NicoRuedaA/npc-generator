@@ -76,6 +76,9 @@ fn frames(points: &[Vec3], step: f64) -> Vec<Frame> {
         .collect()
 }
 
+/// Share of the length of a [`Cord::Tress`] where it is bound.
+const TIED_AT: f64 = 0.86;
+
 /// How the hairs of a cord lie.
 struct Rope {
     cord: Cord,
@@ -92,6 +95,8 @@ struct Rope {
     grows: f64,
     root: u32,
     salt: u32,
+    /// Whether it stays behind the ear.
+    behind: bool,
 }
 
 impl Stylist<'_> {
@@ -101,7 +106,7 @@ impl Stylist<'_> {
         let bundles = match rope.cord {
             Cord::Loc => 1,
             Cord::Twist => 2,
-            Cord::Plait => 3,
+            Cord::Plait | Cord::Tress => 3,
         };
         let reduced = ((rope.fibers as f64 * REDUCED_FRACTION).round() as usize).max(3);
         let fibers = match detail {
@@ -112,11 +117,31 @@ impl Stylist<'_> {
             for fiber in 0..fibers {
                 let index = (bundle * 512 + fiber) as u32;
                 let random = |k: u32| hash_unit(rope.salt, index, self.salt ^ k);
-                let turn = random(61) * TAU;
+                let turn = match rope.cord {
+                    // More in the middle of the flat side than a circle has.
+                    Cord::Tress if fiber % 2 == 0 => {
+                        let half_turn = (1.0 - 2.0 * (2.0 * random(61)).fract()).acos();
+                        if random(61) < 0.5 {
+                            half_turn
+                        } else {
+                            -half_turn
+                        }
+                    }
+                    _ => random(61) * TAU,
+                };
                 // Most hairs are where they can be seen.
                 let inside = random(62).powf(0.35);
                 let lumps = random(66) * 40.0;
-                let points: Vec<Vec3> = frames
+                // Some hairs work loose, and none end at the same place.
+                let loose = if random(67) < 0.07 { random(68) } else { 0.0 };
+                let kept = match rope.cord {
+                    Cord::Tress => {
+                        let long = lerp(TIED_AT + 0.05, 1.0, random(69).sqrt());
+                        ((frames.len() as f64 * long) as usize).clamp(3, frames.len())
+                    }
+                    _ => frames.len(),
+                };
+                let points: Vec<Vec3> = frames[..kept]
                     .iter()
                     .map(|frame| {
                         let way = frame.way;
@@ -151,12 +176,35 @@ impl Stylist<'_> {
                                     (2.0 * weave).sin() * half * 0.28 + turn.sin() * radius,
                                 )
                             }
+                            Cord::Tress => {
+                                let weave = round + bundle as f64 * (TAU / 3.0);
+                                let place = [way * 34.0, bundle as f64 * 5.0, 1.0];
+                                let lump = 0.88 + 0.24 * value_noise(place, rope.salt);
+                                // The band draws the strands together, and
+                                // they open again under it.
+                                let u = way / total;
+                                let free = 1.0 - smoothstep(TIED_AT - 0.07, TIED_AT, u);
+                                let tuft = 0.30 + 0.32 * smoothstep(TIED_AT, TIED_AT + 0.09, u)
+                                    - 0.22 * smoothstep(TIED_AT + 0.09, 1.0, u);
+                                let wander = value_noise([way * 60.0, lumps, 5.0], rope.salt);
+                                let own = turn + 0.12 * round;
+                                let radius = inside * lump + loose * (0.25 + 0.6 * wander);
+                                // Flat strands, that lie on each other where
+                                // they cross.
+                                let (wide, thick) =
+                                    (lerp(tuft, 0.45, free), lerp(tuft, 0.27, free));
+                                (
+                                    half * (weave.sin() * 0.55 * free + own.cos() * radius * wide),
+                                    half * ((2.0 * weave).sin() * 0.29 * free
+                                        + own.sin() * radius * thick),
+                                )
+                            }
                         };
                         let mut point = add(
                             frame.center,
                             add(scale(frame.across, across), scale(frame.out, out)),
                         );
-                        self.map.keep_outside(&mut point, 1.0, 0.0004);
+                        self.map.keep_outside(&mut point, 1.0, 0.0004, rope.behind);
                         point
                     })
                     .collect();
@@ -165,7 +213,10 @@ impl Stylist<'_> {
                     random: random(63),
                     kind: KIND_BRAID,
                     half_width: rope.fiber * (0.75 + 0.5 * random(64)),
-                    taper: Taper::Blunt,
+                    taper: match rope.cord {
+                        Cord::Tress => Taper::Quadratic(0.45),
+                        _ => Taper::Blunt,
+                    },
                     shade: [0.5 + 0.45 * inside * (0.7 + 0.3 * random(65)); 2],
                 };
                 strands.add_placed(fiber < reduced, &points, look, None);
@@ -175,7 +226,7 @@ impl Stylist<'_> {
 
     /// Locs, twists or box braids from a grid of partings.
     pub(super) fn cords(&self, strands: &mut StrandBuilder, cords: &Cords, detail: Detail) {
-        let own: Vec<&super::Root> = (self.scalp.roots.iter())
+        let own: Vec<&super::Root> = (self.growth.roots.iter())
             .filter(|root| self.above(root) > 3.0 && self.density(root) > 0.2)
             .collect();
         let bases = super::spaced(own.iter().map(|root| root.position), cords.spacing);
@@ -183,7 +234,8 @@ impl Stylist<'_> {
         for (number, &base) in bases.iter().enumerate() {
             let root = own[base];
             let random = |k: u32| hash_unit(self.seed, number as u32, self.salt ^ k);
-            let long = self.cut_length(root, cords.length) * lerp(0.82, 1.12, random(71));
+            // Shorter ones would stand on their ends.
+            let long = self.cut_length(root, cords.length).max(34.0) * lerp(0.82, 1.12, random(71));
             // Those at the forehead are the shortest that do not fall on it.
             let index = 0x4_0000 + number as u32;
             let guide =
@@ -204,8 +256,8 @@ impl Stylist<'_> {
             let raised = path.iter().enumerate().map(|(k, &point)| {
                 let mut point = point;
                 let rest = half * if k == 0 { 0.2 } else { 0.8 };
-                self.map.keep_outside(&mut point, 1.0, rest);
-                self.shoulders_hold(&mut point, half);
+                self.map.keep_outside(&mut point, 1.0, rest, guide.behind);
+                self.shoulders_hold(&mut point, half, guide.behind);
                 point
             });
             let mut path: Vec<Vec3> = raised.collect();
@@ -219,7 +271,7 @@ impl Stylist<'_> {
             let step = match cords.cord {
                 Cord::Loc => 0.0055,
                 Cord::Twist => period / 9.0,
-                Cord::Plait => period / 7.0,
+                Cord::Plait | Cord::Tress => period / 7.0,
             };
             let rope = Rope {
                 cord: cords.cord,
@@ -232,6 +284,7 @@ impl Stylist<'_> {
                 grows: 0.006,
                 root: root.vertex(),
                 salt: self.seed ^ (number as u32).wrapping_mul(0x9e37_79b1),
+                behind: guide.behind,
             };
             self.rope(strands, &frames(&path, step), &rope, detail);
             places.push((root.position, path[1.min(path.len() - 1)]));
@@ -245,7 +298,7 @@ impl Stylist<'_> {
     /// between them.
     fn pull_to_cords(&self, strands: &mut StrandBuilder, places: &[(Vec3, Vec3)], spacing: f64) {
         const STEPS: usize = 3;
-        for (slot, root) in self.scalp.roots.iter().enumerate() {
+        for (slot, root) in self.growth.roots.iter().enumerate() {
             let random = |k: u32| hash_unit(self.seed, slot as u32, self.salt ^ k);
             if self.above(root) < 1.0 || random(81) > 0.75 * self.crown(root.position) {
                 continue;
@@ -270,7 +323,7 @@ impl Stylist<'_> {
                 let mut point = lerp3(origin, end, t);
                 if p > 0 {
                     self.map
-                        .keep_outside(&mut point, t, 0.0003 + 0.0016 * t * t);
+                        .keep_outside(&mut point, t, 0.0003 + 0.0016 * t * t, false);
                 }
                 point
             });
@@ -287,11 +340,11 @@ impl Stylist<'_> {
     }
 
     /// Keep a point over the shoulders and out of the neck.
-    fn shoulders_hold(&self, point: &mut Vec3, room: f64) {
+    fn shoulders_hold(&self, point: &mut Vec3, room: f64, behind: bool) {
         if let Some(neck) = &self.neck
             && point[1] < 0.28
         {
-            neck.keep_outside(point, room);
+            neck[usize::from(behind)].keep_outside(point, room);
         }
         if let Some(shoulders) = &self.shoulders
             && point[1] < 0.26
@@ -336,9 +389,10 @@ impl Stylist<'_> {
                 point = cover.under(point);
             }
             let own = room * smoothstep(0.0, 0.05, way);
-            self.map.keep_outside(&mut point, 1.0, CLEARANCE + own);
+            self.map
+                .keep_outside(&mut point, 1.0, CLEARANCE + own, false);
             if let Some(neck) = &self.neck {
-                neck.keep_outside(&mut point, own);
+                neck[0].keep_outside(&mut point, own);
             }
             let mut resting = false;
             if let Some(shoulders) = &self.shoulders {
@@ -372,18 +426,19 @@ impl Stylist<'_> {
             if tail.plaited {
                 let period = half * 5.0;
                 let rope = Rope {
-                    cord: Cord::Plait,
+                    cord: Cord::Tress,
                     half_width: half,
                     period,
                     phase: number as f64 * PI,
                     fibers: tail.strands,
-                    fiber: self.groom.width / 1000.0 * 1.5,
-                    end: 0.55,
+                    fiber: self.groom.width / 1000.0 * 2.1,
+                    end: 0.72,
                     grows: 0.02,
                     root: knot.root,
                     salt,
+                    behind: false,
                 };
-                self.rope(strands, &frames(&path, period / 14.0), &rope, detail);
+                self.rope(strands, &frames(&path, period / 20.0), &rope, detail);
             } else {
                 self.loose_tail(strands, tail, &frames(&path, 0.009), knot, salt, detail);
             }
@@ -437,8 +492,8 @@ impl Stylist<'_> {
                         frame.center,
                         add(scale(frame.across, across), scale(frame.out, out)),
                     );
-                    self.map.keep_outside(&mut point, 1.0, CLEARANCE);
-                    self.shoulders_hold(&mut point, 0.002);
+                    self.map.keep_outside(&mut point, 1.0, CLEARANCE, false);
+                    self.shoulders_hold(&mut point, 0.002, false);
                     point
                 })
                 .collect();

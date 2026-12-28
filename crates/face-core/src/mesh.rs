@@ -16,6 +16,10 @@ pub struct Mesh {
     pub surface: Vec<[f32; 4]>,
     /// Bodies: linear color of the clothes.
     pub colors: Vec<[f32; 3]>,
+    /// Bodies of new faces: where each point is before the pose (m), so that
+    /// what is drawn on cloth and skin goes with them. Can end before the
+    /// others do.
+    pub rests: Vec<[f32; 3]>,
     /// Lashes and tear line: head vertex whose ambient occlusion each vertex takes.
     pub roots: Vec<u32>,
     pub indices: Vec<u32>,
@@ -104,6 +108,8 @@ pub(crate) enum Taper {
     Quadratic(f64),
     /// Constant width with a short blunt tip.
     Blunt,
+    /// Pointed as well, but only this much of a longer strand, for its colors.
+    Start(f64),
 }
 
 #[derive(Default)]
@@ -153,13 +159,17 @@ impl StrandBuilder<'_> {
             if length(along) > 1e-12 {
                 tangent = normalize_or(along, tangent);
             }
-            let t = p as f64 / last as f64;
+            let mut t = p as f64 / last as f64;
             let half_width = look.half_width
                 * match look.taper {
+                    Taper::Start(_) => 1.0 - 0.85 * t * t,
                     Taper::Quadratic(taper) => 1.0 - taper * t * t,
                     Taper::Blunt if t > 0.96 => (1.0 - t) / 0.04,
                     Taper::Blunt => 1.0,
                 };
+            if let Taper::Start(part) = look.taper {
+                t *= part;
+            }
             let ramp = crate::math::smoothstep(0.0, 0.45, t);
             let visibility = look.shade[0] + (look.shade[1] - look.shade[0]) * ramp;
             let extra = boost.map_or(0.0, |boost| boost[p]);

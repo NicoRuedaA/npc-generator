@@ -10,3 +10,14 @@ fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
 fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return vec4f(textureLoad(source, vec2i(position.xy), 0), 0.0, 0.0, 1.0);
 }
+
+// Of whatever is nearest in the pixel: the background between the hairs of a
+// beard must not blur them.
+@fragment
+fn nearest(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    var depth = 1.0;
+    for (var k = 0; k < 4; k += 1) {
+        depth = min(depth, textureLoad(source, vec2i(position.xy), k));
+    }
+    return vec4f(depth, 0.0, 0.0, 1.0);
+}

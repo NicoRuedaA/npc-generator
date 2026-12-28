@@ -61,6 +61,8 @@ pub(super) struct Groom {
     /// Bare patches, 0..1, and their place.
     patchiness: f64,
     patches: u32,
+    /// See [`BeardStyle::youth`].
+    youth: f64,
 }
 
 /// Parts of a beard that the fields for full beards and goatees do not draw.
@@ -112,6 +114,7 @@ const BASE: Groom = Groom {
     moustache: true,
     patchiness: 0.0,
     patches: 0,
+    youth: 0.0,
 };
 
 /// Hair in front of the ears on a shaved face.
@@ -366,6 +369,14 @@ fn personal(mut groom: Groom, style: &BeardStyle) -> Groom {
     groom.height *= style.length_scale.sqrt();
     groom.patchiness = style.patchiness;
     groom.patches = style.seed;
+    groom.youth = style.youth;
+    // First beards are short, thin and light.
+    let young = |most: f64| lerp(1.0, most, style.youth);
+    groom.length = groom.length.map(|length| length * young(0.6));
+    groom.fill *= young(0.5);
+    groom.width *= young(0.72);
+    groom.underlay *= young(0.35);
+    groom.follicles *= young(0.5);
     if style.varied {
         // More, finer hairs that thin out towards an uneven edge.
         groom.fill = (groom.fill * if groom.stubble { 1.7 } else { 2.5 }).min(1.0);
@@ -375,6 +386,15 @@ fn personal(mut groom: Groom, style: &BeardStyle) -> Groom {
         groom.fine += 0.14;
         if !groom.stubble {
             groom.segments += 2;
+            // No two hairs stand alike. Flat on the skin and side by side they
+            // would add up to a black line along the cheek.
+            groom.lift = [groom.lift[0] * 1.05, (groom.lift[1] * 1.7).min(62.0)];
+            groom.angle_jitter = (groom.angle_jitter * 2.0).min(26.0);
+            groom.jitter = (groom.jitter * 1.6).min(0.5);
+            groom.frizz += 0.35;
+            let short = 1.0 - smoothstep(2.0, 7.0, groom.height);
+            groom.height *= lerp(1.0, 1.7, short);
+            groom.cheek_volume = lerp(groom.cheek_volume, 1.0, 0.45 * short);
         }
     }
     groom
@@ -413,7 +433,9 @@ impl Groom {
                 * spot.posterior
                 * smoothstep(0.08, 0.42, front + (noise - 0.5) * 0.14)
                 * lerp(0.72, 1.0, smoothstep(-16.0, -4.0, self.reach - upper))
-                * lerp(0.78, 1.0, smoothstep(0.0, 14.0, lower + self.reach));
+                * lerp(0.78, 1.0, smoothstep(0.0, 14.0, lower + self.reach))
+                // The lip and the chin come first, and the cheeks years later.
+                * lerp(1.0, smoothstep(0.45, 0.85, front), 0.85 * self.youth);
         }
         let mut moustache = smoothstep(5.0, 9.0, dy)
             * (1.0 - smoothstep(19.5, 23.0, dy + adx * 0.14 + jitter * 0.3))
@@ -797,10 +819,20 @@ impl Barber<'_> {
     fn plant(&self, strands: &mut StrandBuilder, salt: u32, varied: bool) {
         let (barber, groom, skin) = (self, self.groom, self.skin);
         let fill = groom.fill * lerp(0.6, 1.0, groom.density);
+        // The lip has the densest hair of the face, and it faces the light.
+        let denser = |spot: &BeardSpot| {
+            let lip = smoothstep(4.0, 9.0, spot.dy) * smoothstep(0.55, 0.8, spot.front);
+            let chin = smoothstep(-46.0, -30.0, spot.dy) * smoothstep(0.6, 0.85, spot.front);
+            let grown = smoothstep(1.5, 5.0, groom.length[3]);
+            1.0 + grown * lip.max(0.35 * chin)
+        };
         let accepted = self.zone.accept(
             skin,
             salt,
-            |spot| groom.density_at(spot) * fill,
+            |spot| match varied {
+                true => (groom.density_at(spot) * fill * denser(spot)).min(1.0),
+                false => groom.density_at(spot) * fill,
+            },
             |follicle| barber.above_collar(barber.place(follicle).0),
         );
         let mut seeds: Vec<Option<Option<Vec<Vec3>>>> = vec![None; self.hair.clump_seeds.len()];
@@ -819,7 +851,9 @@ impl Barber<'_> {
                 lift: d[1],
                 angle: d[2],
                 layer: lerp(0.35, 1.0, d[3]),
-                lip_stop: lerp(LIP_STOP[0], LIP_STOP[1], d[4]),
+                // Some of a grown moustache hangs over the edge of the lip.
+                lip_stop: lerp(LIP_STOP[0], LIP_STOP[1], d[4])
+                    + if varied { 0.22 * d[4] } else { 0.0 },
                 frizz: d[6],
                 a1: d[7],
                 a2: d[8],
@@ -863,11 +897,22 @@ impl Barber<'_> {
                 (_, true) => (KIND_STRAY, 0.75),
                 _ => (KIND_TERMINAL, 1.0),
             };
+            // The lip has the coarsest hair too.
+            let coarse = if varied {
+                lerp(
+                    1.0,
+                    1.35,
+                    smoothstep(4.0, 9.0, follicle.spot.dy)
+                        * smoothstep(0.55, 0.8, follicle.spot.front),
+                )
+            } else {
+                1.0
+            };
             let look = StrandLook {
                 root: self.zone.vertex(follicle),
                 random,
                 kind,
-                half_width: groom.width / 1000.0 * (0.8 + 0.4 * width) * width_scale,
+                half_width: groom.width / 1000.0 * (0.8 + 0.4 * width) * width_scale * coarse,
                 taper: Taper::Quadratic(groom.taper),
                 shade: [0.5 + 0.35 * d[3], 0.78 + 0.22 * d[3]],
             };

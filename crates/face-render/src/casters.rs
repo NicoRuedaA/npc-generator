@@ -82,6 +82,7 @@ impl<'a> Stage<'a> {
             .set("uMinHalfWidth", &[min_half_width])
             .set("uStrandWidthScale", &[1.0])
             .set("uCoverageScale", &[1.0])
+            .set("uCollarTurn", &face.collar_turn)
             .set_int("uSkipSocket", &[casters.skip_socket.into()])
             .set_int("uStrand", &[0]);
         let mut draws = Vec::new();
@@ -127,14 +128,14 @@ impl<'a> Stage<'a> {
         // Thin frames would draw hard lines over the cheeks; the soft
         // occlusion under them is enough.
         let frames = face.frames.as_ref().filter(|_| !face.varied);
-        for mesh in [
-            Some(&face.bust),
-            face.bun.as_ref(),
-            frames,
-            face.hat.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
+        let mut dressed = plain.clone();
+        if face.varied && face.standing.is_some() {
+            dressed.set("uClip", &[face.collar[0], face.collar[1], 2.0]);
+        }
+        draws.push(solid(&pipelines.mesh, &face.bust, arena.push(&dressed)));
+        for mesh in [face.bun.as_ref(), frames, face.hat.as_ref()]
+            .into_iter()
+            .flatten()
         {
             draws.push(solid(&pipelines.mesh, mesh, uniforms));
         }

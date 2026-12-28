@@ -10,11 +10,14 @@ use crate::eyes::{EyeTopology, EyeballVertices, Eyes};
 use crate::facial_hair::{FacialFields, FacialHair, Skin, beard_underlay, brow_underlay};
 use crate::feature::Feature;
 use crate::hair::{self, Part, Scalp, ScalpFields, Tie};
-use crate::math::{Vec3, add, dot, length, lerp3, normalize_or, scale, sub, wide};
+use crate::math::{
+    Vec3, add, dot, length, lerp3, luminance, normalize_or, scale, smoothstep, sub, wide,
+};
 use crate::mesh::{Detail, Mesh, StrandMesh};
 use crate::model::{Model, smooth_normals};
 use crate::outfit::{BUST_SEGMENTS, Bun, Bust, Glasses};
-use crate::{Expression, Gaze, Profile, Randomizer, hash_seed};
+use crate::variation::Trait;
+use crate::{Expression, Gaze, Muscles, Presentation, Profile, Randomizer, hash_seed};
 
 /// Neighbors averaged per vertex when smoothing ambient occlusion.
 pub const NEIGHBORS: usize = 8;
@@ -134,6 +137,16 @@ pub struct Face {
     pub eyes: Eyes,
 }
 
+/// What a muscle does to a head when it goes all the way.
+#[derive(Clone, Debug)]
+pub struct FaceShape {
+    /// One of [`Muscles::names`].
+    pub name: &'static str,
+    /// Points of the surface of the head that move, and how far (m). They move
+    /// all vertices that have their number in [`HeadTopology::sources`].
+    pub moved: Vec<(u32, [f32; 3])>,
+}
+
 /// Generates faces. Building one takes a moment, so share it.
 pub struct FaceGenerator {
     model: Model,
@@ -164,6 +177,34 @@ impl Default for FaceGenerator {
 
 fn triangles(indices: &[u32]) -> &[[u32; 3]] {
     indices.as_chunks::<3>().0
+}
+
+impl Face {
+    /// How deep the skin folds: on the forehead, between the brows, next to the
+    /// eyes and on the cheeks, by the expression and the years; and in the fine
+    /// lines that only old skin has: around the lips, on the cheeks, under the
+    /// eyes, and on chin and forehead.
+    pub fn wrinkles(&self) -> [[f64; 4]; 2] {
+        let age = f64::from(self.profile.age());
+        let Some(variation) = self.profile.variation() else {
+            return [self.expression.wrinkles(age), [0.0; 4]];
+        };
+        // Some look older than others of the same age.
+        let own = variation.amount(Trait::Wrinkles) - 0.5;
+        let looks = age + 0.45 * own * (age - 24.0).max(0.0);
+        let old = ((looks - 46.0) / 38.0).clamp(0.0, 1.2);
+        let old = old * old * (2.2 - 1.1 * old);
+        // Skin that grows a beard is thicker there, and a smile pulls it flat.
+        let lips = match self.profile.presentation() {
+            Presentation::Masculine => 0.7,
+            Presentation::Feminine => 1.25,
+            Presentation::Neutral => 1.0,
+        } * (1.0 - 0.7 * self.expression.smiling()[0]);
+        [
+            self.expression.wrinkles(looks),
+            [3.2 * lips, 2.4, 1.8, 1.7].map(|most| most * old),
+        ]
+    }
 }
 
 impl FaceGenerator {
@@ -381,6 +422,51 @@ impl FaceGenerator {
         self.build(profile, expression, gaze, detail, None).0
     }
 
+    /// What every muscle does to the head of a player, from a neutral face: the
+    /// shapes that a game mixes so that somebody blinks, speaks or laughs. The
+    /// lids of everybody close as far as their eyes are open.
+    pub fn shapes(&self, profile: &Profile) -> Vec<FaceShape> {
+        let still = (self.model).positions(profile, Expression::Own(Muscles::default()));
+        let shape = |name: &'static str| {
+            if profile.variation().is_none() {
+                // Classic faces have only the expressions of the original.
+                let mut moves = self.model.moves.iter();
+                let movement = moves.find(|one| one.name == name);
+                let steps = movement.into_iter().flat_map(|one| one.steps());
+                let moved = steps.map(|(v, step)| (v as u32, crate::math::narrow(step)));
+                return FaceShape {
+                    name,
+                    moved: moved.collect(),
+                };
+            }
+            let muscles = Muscles::default().with(name, 1.0);
+            let own = Expression::Own(muscles.expect("a muscle that exists"));
+            let points = self.model.positions(profile, own);
+            let moved = points.iter().zip(&still).enumerate();
+            let moved = moved.map(|(v, (&now, &before))| (v as u32, sub(now, before)));
+            FaceShape {
+                name,
+                moved: (moved.filter(|(_, step)| dot(*step, *step) > 1e-10))
+                    .map(|(v, step)| (v, crate::math::narrow(step)))
+                    .collect(),
+            }
+        };
+        let names = Muscles::names();
+        let workers = std::thread::available_parallelism().map_or(4, usize::from);
+        std::thread::scope(|scope| {
+            let shape = &shape;
+            let parts: Vec<_> = (names.chunks(names.len().div_ceil(workers)))
+                .map(|names| {
+                    scope.spawn(move || names.iter().map(|name| shape(name)).collect::<Vec<_>>())
+                })
+                .collect();
+            parts
+                .into_iter()
+                .flat_map(|part| part.join().expect("shapes of a face"))
+                .collect()
+        })
+    }
+
     /// From the chin to the top of the head (m), without the hair.
     pub fn head_height(&self, profile: &Profile) -> f64 {
         let [chin, top] = self.head_ends(profile);
@@ -423,6 +509,7 @@ impl FaceGenerator {
             self.eyes.turn(&mut points, gaze.angles());
             if profile.variation().is_some() {
                 self.model.follow_gaze(gaze.angles()[1], &mut points);
+                self.model.cover_eyes(expression, &mut points);
             }
         }
         let shift = neck.map_or([0.0; 3], |neck| neck.join(&mut points));
@@ -430,14 +517,20 @@ impl FaceGenerator {
             .into_iter()
             .map(|point| wide(crate::math::narrow(point)))
             .collect();
-        let point_normals = smooth_normals(&points, &self.all);
-        let terms = surface_terms(&points, &point_normals, &self.all);
+        let varied = profile.variation().is_some();
+        let surface = |points: &[Vec3]| {
+            let point_normals = smooth_normals(points, &self.all);
+            let terms = surface_terms(points, &point_normals, &self.all, varied);
+            let positions: Vec<[f32; 3]> = sources
+                .iter()
+                .map(|&s| crate::math::narrow(points[s as usize]))
+                .collect();
+            let normals: Vec<[f32; 3]> =
+                sources.iter().map(|&s| point_normals[s as usize]).collect();
+            (point_normals, terms, positions, normals)
+        };
+        let (point_normals, terms, positions, normals) = surface(&points);
         let landmarks = self.model.landmarks(&points);
-        let positions: Vec<[f32; 3]> = sources
-            .iter()
-            .map(|&s| crate::math::narrow(points[s as usize]))
-            .collect();
-        let normals: Vec<[f32; 3]> = sources.iter().map(|&s| point_normals[s as usize]).collect();
 
         let wearer = Wearer {
             points: &points,
@@ -472,6 +565,19 @@ impl FaceGenerator {
             })
             .unzip();
         let cover = cover.as_ref();
+        // Long hair under a hat presses the ears down.
+        let covered = appearance.hair_style.as_ref();
+        let tucked = cover.filter(|_| covered.is_some_and(|style| style.covers_ears()));
+        let tucked = tucked.map(|cover| -> Vec<Vec3> {
+            let ears = points.iter().zip(&self.is_ear);
+            ears.map(|(&point, &ear)| if ear { cover.tuck(point) } else { point })
+                .collect()
+        });
+        let (point_normals, terms, positions, normals) = match &tucked {
+            Some(points) => surface(points),
+            None => (point_normals, terms, positions, normals),
+        };
+        let points = tucked.as_deref().unwrap_or(&points);
         let scar = scar(profile, &landmarks);
         if let Some(style) = &mut appearance.hair_style {
             let on_top = (0..positions.len())
@@ -487,8 +593,8 @@ impl FaceGenerator {
             style.extent = extent;
         }
         let (envelope_positions, envelope_normals) =
-            self.envelope(&appearance, &points, &positions, &normals, cover);
-        let bust = Bust::fit(&self.neck, &points, &self.skin, profile);
+            self.envelope(&appearance, points, &positions, &normals, cover);
+        let bust = Bust::fit(&self.neck, points, &self.skin, profile);
         let skin = Skin {
             positions: &positions,
             normals: &normals,
@@ -532,7 +638,13 @@ impl FaceGenerator {
             }
             None => (StrandMesh::default(), None),
         };
-        let [beard_tint, beard_follicles] = beard_underlay(&appearance.beard_style);
+        let [mut beard_tint, beard_follicles] = beard_underlay(&appearance.beard_style);
+        if profile.variation().is_some() {
+            // White and blond hair casts no shade through the skin.
+            let light = luminance(appearance.beard.mean().map(crate::math::srgb_to_linear));
+            let light = smoothstep(0.07, 0.26, light);
+            beard_tint *= 1.0 - 0.75 * light.max(appearance.beard.grey_fraction);
+        }
         let face = Face {
             expression,
             skin_regions: SkinRegions::of(profile),
@@ -550,7 +662,7 @@ impl FaceGenerator {
                 if profile.variation().is_some() {
                     Glasses::wear(&wearer, choice("glasses"))
                 } else {
-                    Glasses::fit(&self.model, &points, &landmarks)
+                    Glasses::fit(&self.model, points, &landmarks)
                 }
             }),
             hat,
@@ -560,7 +672,7 @@ impl FaceGenerator {
             eyes: Eyes::fit(
                 &self.eyes,
                 profile,
-                &points,
+                points,
                 &point_normals,
                 &self.representative,
             ),
@@ -768,7 +880,13 @@ fn scar(profile: &Profile, landmarks: &[Vec3]) -> Option<[Vec3; 2]> {
 }
 
 /// Crease depth (0..1) and smoothed curvature (1/mm) per model vertex.
-fn surface_terms(points: &[Vec3], normals: &[[f32; 3]], triangles: &[[u32; 3]]) -> Vec<[f32; 2]> {
+fn surface_terms(
+    points: &[Vec3],
+    normals: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+    varied: bool,
+) -> Vec<[f32; 2]> {
+    let mut lengths = vec![0.0; points.len()];
     let mut cavity = vec![0.0; points.len()];
     let mut curvature = vec![0.0; points.len()];
     let mut weights = vec![0.0f64; points.len()];
@@ -783,6 +901,7 @@ fn surface_terms(points: &[Vec3], normals: &[[f32; 3]], triangles: &[[u32; 3]]) 
             let along = dot(edge, wide(normals[vertex]));
             cavity[vertex] += along / size;
             curvature[vertex] -= 2.0 * along / squared;
+            lengths[vertex] += size;
             weights[vertex] += 1.0;
         }
     }
@@ -799,7 +918,13 @@ fn surface_terms(points: &[Vec3], normals: &[[f32; 3]], triangles: &[[u32; 3]]) 
     }
     (0..points.len())
         .map(|vertex| {
-            let crease = (cavity[vertex] / weights[vertex].max(1.0) - 0.015) * 3.0;
+            let mut crease = (cavity[vertex] / weights[vertex].max(1.0) - 0.015) * 3.0;
+            if varied {
+                // The occlusion sees what is wider than a crease already, and
+                // large triangles would show.
+                let size = lengths[vertex] / weights[vertex].max(1.0);
+                crease *= 1.0 - smoothstep(0.0022, 0.0048, size);
+            }
             let bend = (smooth[vertex] / around[vertex]).abs() / 1000.0;
             [crease.clamp(0.0, 1.0) as f32, bend.min(1.0) as f32]
         })

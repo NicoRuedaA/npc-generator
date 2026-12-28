@@ -9,6 +9,7 @@ layout(location = 1) out vec4 scattered;
 // Brows: 0.25 in uStrandReal. Their hairs lie side by side, and as cylinders
 // all of them would shine at once, like one piece of grey metal.
 bool brow() { return uStrandReal > 0.1 && uStrandReal < 0.5; }
+bool beard() { return uStrandDither > 0.0 && uStrandReal < 0.1; }
 // Longitudinal fibre lobe: a normalized Gaussian in sin(theta_i) + sin(theta_r).
 // Absorption of a fibre whose many reflections add up to a colour, and back,
 // for an azimuthal roughness of 0.3 (Chiang et al. 2016, equation 9).
@@ -20,7 +21,9 @@ float fibreLobe(float x, float width) { return exp(-0.5 * x * x / (width * width
 // other hairs on its way: brown hair must not look grey where it shines.
 vec3 sheenTint(vec3 albedo) {
   float level = max(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 1e-3);
-  return mix(vec3(1.0), min(albedo / level, vec3(1.8)), 0.3);
+  vec3 tint = min(albedo / level, vec3(2.2));
+  tint /= max(dot(tint, vec3(0.2126, 0.7152, 0.0722)), 1e-3);
+  return mix(vec3(1.0), tint, 0.62);
 }
 // 1 for black hair of new faces, 0 from brown on.
 float blackness(vec3 albedo) {
@@ -108,11 +111,19 @@ void main() {
   float body = kind < 0.5 || kind > 2.5 ? uStrandOpacity.x : uStrandOpacity.y;
   // Scalp strands fade over their last ~8 mm (uHairFibre.w), wisps over 20%.
   float alpha = clamp(mix(vStrand.w, 1.0, body) * (kind > 2.5 ? 1.0 : 1.0 - smoothstep(kind < 0.5 ? uHairFibre.w : 0.8, 1.0, t)), 0.0, 1.0);
+  if (beard() || brow()) {
+    // At the edge of the face dozens of hairs lie one behind another, each as
+    // wide as a pixel at least: they would add up to a black outline. There
+    // each keeps no more than its own width.
+    vec3 outwards = normalize((vObject - uHairCenter + vec3(0.0, 0.05, 0.0)) / vec3(0.0050, 0.0120, 0.0090));
+    float facing = dot(normalize(mat3(uView) * outwards), normalize(-vViewPosition));
+    alpha *= brow() ? mix(0.35, 1.0, smoothstep(0.1, 0.8, facing)) : mix(0.16, 1.0, smoothstep(0.05, 0.6, facing));
+  }
   if (uStrandDither > 0.0) {
     // Coverage always fills the same samples first, so equal thin strands on
     // top of each other stay a see-through haze. Uneven coverage closes it.
     float draw = fract(interleavedNoise(floor(gl_FragCoord.xy)) + random * 17.13);
-    alpha = clamp(alpha + (draw - 0.5) * uStrandDither, 0.0, 1.0);
+    alpha = clamp(alpha + (draw - 0.5) * min(uStrandDither, beard() ? alpha * 2.0 : 1.0), 0.0, 1.0);
   }
   vec3 viewDirection = normalize(-vViewPosition);
   vec3 tangent = normalize(vTangent);
@@ -140,6 +151,8 @@ void main() {
     } else {
       vec3 place = vObject - uHairCenter;
       float temple = smoothstep(0.045, 0.066, abs(place.x)) * (1.0 - smoothstep(0.045, 0.082, place.y));
+      // Of long hair only what hangs in front of the ears, ever less behind.
+      temple *= smoothstep(-0.030, 0.045, place.z);
       sigma = mix(sigma, absorption(uHairGrey), step(fract(random * 5.7), temple * 0.85));
     }
   }
@@ -159,22 +172,32 @@ void main() {
   // Hair without pigment is coarser: no metal in grey locks.
   float roughness = uHairFibre.z * mix(1.0, 1.45, greyShare);
   vec3 keyLit = hairShadow(vObject, 3.2, pigment);
+  float fair = smoothstep(0.03, 0.24, dot(pigment, vec3(0.2126, 0.7152, 0.0722)));
   if (uStrandDither > 0.0 && uStrandReal < 0.5) {
     // Short hairs reach out of the skin's own shade; they must not glow there.
     keyLit *= smoothstep(-0.05, 0.4, dot(volumeView, uKeyDirection));
+    if (beard()) {
+      // Light goes on through white and blond beards: they are bright, not the
+      // grey that single hairs over skin add up to.
+      keyLit = mix(keyLit, vec3(smoothstep(-0.05, 0.4, dot(volumeView, uKeyDirection))), 0.45 * fair);
+      pigment *= 1.0 + 0.45 * fair;
+    }
   }
   if (uStrandReal > 0.5) {
-    // Light seeps through the outer locks: soft tips, dark depths.
+    // Light seeps through the outer locks: soft tips, dark depths. Fair hair
+    // passes most of it on, and stays fair down to the roots.
     float depth = 1.0 - vAmbient;
-    pigment *= mix(1.22, 0.72, smoothstep(0.1, 0.75, depth));
+    pigment *= mix(1.25, mix(0.55, 0.82, fair), smoothstep(0.08, 0.75, depth));
     tt = mix(tt, sqrt(pigment), 0.55);
     trt = mix(trt, pigment, 0.35);
-    keyLit = mix(keyLit, vec3(1.0), 0.12);
+    keyLit = mix(keyLit, vec3(1.0), mix(0.12, 0.20, fair));
   }
   // Every hair of a brow has a tone of its own. The nose shades the skin of the
   // lip, but hairs that stand out of it still see the room.
   if (brow()) pigment *= 0.75 + 0.7 * fract(random * 11.7);
   float ambient = uStrandDither > 0.0 && uStrandReal < 0.5 ? mix(vAmbient, 1.0, 0.35) : vAmbient;
+  if (uStrandReal > 0.5) ambient = mix(ambient, 1.0, 0.18 * fair);
+  else if (uStrandDither > 0.0 && beard()) ambient = mix(ambient, 1.0, 0.45 * fair);
   float rimLit = dot(volumeView, uRimDirection) < -0.6 ? 0.0 : rimVisibility(vObject, volumeWorld);
   vec3 radiance = uKeyColor * keyLit * hairFibre(tangent, viewDirection, uKeyDirection, pigment, tt, trt, volumeView, shift, roughness)
     + uRimColor * rimLit * hairFibre(tangent, viewDirection, uRimDirection, pigment, tt, trt, volumeView, shift, roughness);

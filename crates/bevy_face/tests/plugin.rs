@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use bevy::window::ExitCondition;
-use bevy_face::{Camera, Clothes, FacePlugin, Portrait, Portraits, Pose, Presentation, Profile};
+use bevy_face::{
+    Camera, Clothes, FacePlugin, Gaze, Portrait, Portraits, Pose, Presentation, Profile,
+};
 
 fn app() -> App {
     let mut app = App::new();
@@ -114,4 +116,21 @@ fn draws_whole_players() {
         assert_ne!(picture, before);
         before = picture;
     }
+}
+
+#[test]
+fn portraits_wear_the_clothes_of_the_player() {
+    let mut app = app();
+    let profile = Profile::someone(11);
+    let portrait = Portrait::new(profile).sized(400, 400);
+    let [dressed, plain] = [portrait, portrait.plain()].map(|portrait| {
+        let image = with_portraits(&mut app, |p, images| p.request(images, portrait));
+        wait(&mut app, &image).data.unwrap()
+    });
+    assert_ne!(dressed, plain);
+    // Eyes and shoulders follow the camera, unless they were told otherwise.
+    let front = portrait.from_camera(Camera::FRONT);
+    assert_eq!((front.gaze, front.trunk), (Camera::FRONT.met(), 0));
+    let aside = portrait.looking(Gaze::Left).from_camera(Camera::FRONT);
+    assert_eq!(aside.gaze, Gaze::Left);
 }

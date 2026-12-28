@@ -58,13 +58,22 @@ pub(crate) struct ScalpFields<'a> {
     pub lip: &'a [f32],
 }
 
-pub(crate) struct Scalp {
+/// Where hair grows.
+pub(super) struct Growth {
     /// In a fixed random order: any prefix covers the scalp evenly.
-    pub(super) roots: Vec<Root>,
+    pub roots: Vec<Root>,
     /// Roots of the guide strands the others are interpolated from.
-    pub(super) guides: Vec<usize>,
+    pub guides: Vec<usize>,
+}
+
+pub(crate) struct Scalp {
+    /// That of classic faces, and the one with sideburns and all the hair
+    /// behind the ears.
+    growths: [Growth; 2],
     pub(super) map: HeadMapTable,
     pub(super) neck: Vec<u32>,
+    /// The same without the ears.
+    pub(super) bare_neck: Vec<u32>,
     pub(super) shoulders: Vec<[u32; 3]>,
     /// Points (azimuth, height) of the average hairline.
     pub(super) hairline: [[f64; 2]; 8],
@@ -79,6 +88,60 @@ impl Scalp {
         forehead_top: f64,
         ear_top: f64,
     ) -> Self {
+        let at = |vertex: u32| wide(positions[vertex as usize]);
+        // The jersey hides the shoulders, but the neck stays a collider inside it.
+        let from_neck = |v: u32| (at(v)[0] - NECK_AXIS[0]).hypot(at(v)[2] - NECK_AXIS[1]);
+        let in_neck = |v: u32| from_neck(v) < 0.075 && at(v)[1] > 0.09;
+        let mut colliders: Vec<[u32; 3]> = skin
+            .iter()
+            .copied()
+            .filter(|t| {
+                t.iter().any(|&v| at(v)[1] >= HIDDEN_BELOW) || t.iter().all(|&v| in_neck(v))
+            })
+            .collect();
+        colliders.extend(cornea);
+        let on_shoulder = |v: u32| (0.1..0.21).contains(&at(v)[1]) && from_neck(v) > 0.045;
+        let mut neck: Vec<u32> = skin
+            .as_flattened()
+            .iter()
+            .copied()
+            .filter(|&v| from_neck(v) < 0.1)
+            .collect();
+        neck.sort_unstable();
+        neck.dedup();
+        let (f, e) = (forehead_top, ear_top);
+        Self {
+            growths: [false, true].map(|whole| Growth::build(positions, skin, fields, whole)),
+            map: HeadMapTable::build(positions, &colliders, skin, fields.ear),
+            bare_neck: (neck.iter().copied())
+                .filter(|&vertex| fields.ear[vertex as usize] < 0.2)
+                .collect(),
+            neck,
+            shoulders: skin
+                .iter()
+                .copied()
+                .filter(|triangle| triangle.iter().all(|&v| on_shoulder(v)))
+                .collect(),
+            hairline: [
+                [0.0, f + 0.004],
+                [0.55, f - 0.002],
+                [0.95, f - 0.02],
+                [1.25, e - 0.01],
+                [1.55, e + 0.006],
+                [1.95, e + 0.004],
+                [2.35, e - 0.03],
+                [std::f64::consts::PI, e - 0.06],
+            ],
+        }
+    }
+
+    pub(super) fn growth(&self, varied: bool) -> &Growth {
+        &self.growths[usize::from(varied)]
+    }
+}
+
+impl Growth {
+    fn build(positions: &[[f32; 3]], skin: &[[u32; 3]], fields: &ScalpFields, whole: bool) -> Self {
         let read = |field: &[f32], vertex: u32| f64::from(field[vertex as usize]);
         let at = |vertex: u32| wide(positions[vertex as usize]);
         let grows_hair = |vertex: u32| {
@@ -89,7 +152,8 @@ impl Scalp {
                 && read(fields.eye_socket, vertex) < 0.3
                 && read(fields.mouth_sock, vertex) < 0.3
                 && read(fields.lip, vertex) < 0.3
-                && read(fields.scalp, vertex) > lowest - 7.0
+                && (read(fields.scalp, vertex) > lowest - 7.0
+                    || whole && beside_ear(at(vertex), LONGEST_SIDEBURN) > -7.0)
         };
         let mut patches = Vec::new();
         let mut total_area = 0.0;
@@ -145,49 +209,50 @@ impl Scalp {
         let guides = spaced(roots.iter().map(|root| root.position), GUIDE_SPACING);
         link_guides(&mut roots, &guides);
 
-        // The jersey hides the shoulders, but the neck stays a collider inside it.
-        let from_neck = |v: u32| (at(v)[0] - NECK_AXIS[0]).hypot(at(v)[2] - NECK_AXIS[1]);
-        let in_neck = |v: u32| from_neck(v) < 0.075 && at(v)[1] > 0.09;
-        let mut colliders: Vec<[u32; 3]> = skin
-            .iter()
-            .copied()
-            .filter(|t| {
-                t.iter().any(|&v| at(v)[1] >= HIDDEN_BELOW) || t.iter().all(|&v| in_neck(v))
-            })
-            .collect();
-        colliders.extend(cornea);
-        let on_shoulder = |v: u32| (0.1..0.21).contains(&at(v)[1]) && from_neck(v) > 0.045;
-        let mut neck: Vec<u32> = skin
-            .as_flattened()
-            .iter()
-            .copied()
-            .filter(|&v| from_neck(v) < 0.1)
-            .collect();
-        neck.sort_unstable();
-        neck.dedup();
-        let (f, e) = (forehead_top, ear_top);
-        Self {
-            roots,
-            guides,
-            map: HeadMapTable::build(positions, &colliders, skin, fields.ear),
-            neck,
-            shoulders: skin
-                .iter()
-                .copied()
-                .filter(|triangle| triangle.iter().all(|&v| on_shoulder(v)))
-                .collect(),
-            hairline: [
-                [0.0, f + 0.004],
-                [0.55, f - 0.002],
-                [0.95, f - 0.02],
-                [1.25, e - 0.01],
-                [1.55, e + 0.006],
-                [1.95, e + 0.004],
-                [2.35, e - 0.03],
-                [std::f64::consts::PI, e - 0.06],
-            ],
-        }
+        Self { roots, guides }
     }
+}
+
+/// Height (mm on the average head) that the longest sideburns come down to.
+const LONGEST_SIDEBURN: f64 = 276.0;
+
+/// How far (mm) a place of the average head is inside of the hairline around
+/// the ear: down the sideburn, close over the ear, down behind it and over to
+/// the nape. The shader paints the scalp the same way.
+pub(super) fn beside_ear([_, y, z]: Vec3, sideburn: f64) -> f64 {
+    let (z, y) = (z * 1000.0, y * 1000.0);
+    if !(-70.0..70.0).contains(&z) || !(228.0..350.0).contains(&y) {
+        return -100.0;
+    }
+    let line = [
+        [57.0, 322.0],
+        [53.0, sideburn],
+        [38.0, sideburn],
+        [35.0, 296.0],
+        [30.0, 303.0],
+        [10.0, 305.0],
+        [3.0, 300.0],
+        [-1.0, 288.0],
+        [-5.0, 270.0],
+        [-9.0, 252.0],
+        [-22.0, 244.0],
+        [-62.0, 241.0],
+        [-62.0, 348.0],
+        [57.0, 348.0],
+    ];
+    let (mut least, mut inside) = (f64::INFINITY, false);
+    let mut last = line[line.len() - 1];
+    for next in line {
+        let (along, up) = (next[0] - last[0], next[1] - last[1]);
+        let (from, over) = (z - last[0], y - last[1]);
+        let t = ((from * along + over * up) / (along * along + up * up)).clamp(0.0, 1.0);
+        least = least.min((from - along * t).hypot(over - up * t));
+        if (last[1] > y) != (next[1] > y) && from < along * over / up {
+            inside = !inside;
+        }
+        last = next;
+    }
+    if inside { least } else { -least }
 }
 
 /// Greedy subset of points at least `spacing` apart.

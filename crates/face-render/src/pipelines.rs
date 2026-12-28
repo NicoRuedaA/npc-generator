@@ -10,7 +10,7 @@ use wgpu::{
 
 use crate::PORTRAIT_FORMAT;
 use crate::model::{MeshVertex, PackedStrand};
-use crate::shaders::{LookPrograms, Program, Programs, add, depth_copy};
+use crate::shaders::{LookPrograms, Program, Programs, add, depth_copy, shrink};
 
 pub const SCENE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
@@ -147,6 +147,7 @@ pub struct Layouts {
     pub smooth: wgpu::BindGroupLayout,
     pub depth_copy: wgpu::BindGroupLayout,
     pub add: wgpu::BindGroupLayout,
+    pub shrink: wgpu::BindGroupLayout,
     pub post: wgpu::BindGroupLayout,
 }
 
@@ -171,8 +172,10 @@ pub struct Pipelines {
     pub occlusion_shadows: ShadowPipelines,
     pub occlusion: wgpu::RenderPipeline,
     pub smooth: wgpu::RenderPipeline,
-    pub depth_copy: wgpu::RenderPipeline,
+    /// For classic faces, and for the others.
+    pub depth_copy: [wgpu::RenderPipeline; 2],
     pub add: wgpu::RenderPipeline,
+    pub shrink: wgpu::RenderPipeline,
     pub bake: wgpu::RenderPipeline,
     pub scatter: wgpu::RenderPipeline,
     pub scatter_finish: wgpu::RenderPipeline,
@@ -194,6 +197,9 @@ struct Setup<'a> {
     /// A second image of the same format.
     pair: bool,
     blend: Option<BlendState>,
+    /// The second image has light and how bright the skin under it is: glass
+    /// in front of them dims both, and adds nothing.
+    dims: bool,
     /// Depth comparison and whether depth is written.
     depth: Option<(CompareFunction, bool)>,
     bias: DepthBiasState,
@@ -214,6 +220,7 @@ impl<'a> Setup<'a> {
             color: None,
             pair: false,
             blend: None,
+            dims: false,
             depth: None,
             bias: DepthBiasState::default(),
             samples: 1,
@@ -232,8 +239,13 @@ impl<'a> Setup<'a> {
             blend: self.blend,
             write_mask: wgpu::ColorWrites::ALL,
         });
-        let images = if self.pair { 2 } else { 1 };
-        let targets: Vec<_> = target.into_iter().cycle().take(images).map(Some).collect();
+        let second = target.clone().filter(|_| self.pair).map(|mut second| {
+            if let (Some(blend), true) = (&mut second.blend, self.dims) {
+                blend.alpha.src_factor = BlendFactor::Zero;
+            }
+            second
+        });
+        let targets: Vec<_> = target.into_iter().chain(second).map(Some).collect();
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(self.name),
             layout: Some(&layout),
@@ -334,7 +346,7 @@ impl Pipelines {
                 true,
                 &[
                     nearest, linear, compare, plain, shadow, plain, shadow, smooth, smooth, smooth,
-                    smooth, linear, smooth, smooth, layered, linear, layered, smooth, layered,
+                    smooth, linear, smooth, smooth, layered, linear, layered, layered, layered,
                     layered, smooth, layered,
                 ],
             ),
@@ -343,6 +355,7 @@ impl Pipelines {
             smooth: bindings(device, "face occlusion smoothing", true, &[nearest, plain]),
             depth_copy: bindings(device, "face depth copy", false, &[samples]),
             add: bindings(device, "face takes", false, &[plain, plain]),
+            shrink: bindings(device, "face shrink", false, &[plain]),
             post: bindings(
                 device,
                 "face finish",
@@ -423,6 +436,7 @@ impl Pipelines {
                         color: over,
                         alpha: over,
                     }),
+                    dims: true,
                     ..mesh(
                         "face glass",
                         &programs.mesh,
@@ -441,6 +455,7 @@ impl Pipelines {
         };
         let copy = depth_copy(device);
         let takes = add(device);
+        let half = shrink(device);
         let sum = |src_factor| {
             let component = BlendComponent {
                 src_factor,
@@ -470,13 +485,15 @@ impl Pipelines {
                 &layouts.smooth,
                 NEIGHBORS,
             ),
-            depth_copy: Setup {
-                vertex: (&copy, "vertex"),
-                fragment: (&copy, "fragment"),
-                color: Some(DISTANCE_FORMAT),
-                ..Setup::new("face depth copy", &programs.blur, &layouts.depth_copy)
-            }
-            .build(device),
+            depth_copy: ["fragment", "nearest"].map(|taken| {
+                Setup {
+                    vertex: (&copy, "vertex"),
+                    fragment: (&copy, taken),
+                    color: Some(DISTANCE_FORMAT),
+                    ..Setup::new("face depth copy", &programs.blur, &layouts.depth_copy)
+                }
+                .build(device)
+            }),
             add: Setup {
                 vertex: (&takes, "vertex"),
                 fragment: (&takes, "fragment"),
@@ -484,6 +501,13 @@ impl Pipelines {
                 pair: true,
                 blend: sum(BlendFactor::Constant),
                 ..Setup::new("face takes", &programs.blur, &layouts.add)
+            }
+            .build(device),
+            shrink: Setup {
+                vertex: (&half, "vertex"),
+                fragment: (&half, "fragment"),
+                color: Some(crate::PORTRAIT_FORMAT),
+                ..Setup::new("face shrink", &programs.blur, &layouts.shrink)
             }
             .build(device),
             bake: Setup {
