@@ -87,6 +87,31 @@ fn options_can_be_added_to_older_faces() {
     assert_eq!(own.to_string().parse(), Ok(own));
 }
 
+/// Touches by hand are only on faces that somebody touched, and codes from
+/// before them say the same.
+#[test]
+fn nobody_has_a_touched_face_by_chance() {
+    let touches = || {
+        let first = [Extra::Average, Extra::EyeSize];
+        first.into_iter().chain(Extra::measures().iter().copied())
+    };
+    assert_eq!(touches().count(), 21);
+    for seed in 0..2_000 {
+        for person in [
+            Profile::new(seed, 30, Presentation::Neutral),
+            Profile::someone(seed),
+        ] {
+            assert!(touches().all(|item| person.extra(item) == 0), "{person}");
+            let touched = touches().fold(person, |own, item| own.with_extra(item, 9));
+            let back = touches().fold(touched, |own, item| own.with_extra(item, 0));
+            assert_eq!(back.to_string(), person.to_string());
+        }
+    }
+    assert_eq!(Extra::NoseWidth.label(1), "-1.9");
+    assert_eq!(Extra::NoseWidth.label(39), "+1.9");
+    assert_eq!(Extra::NoseWidth.count(), 40);
+}
+
 #[test]
 fn wrong_options_are_rejected() {
     let code = Profile::new(7, 30, Presentation::Neutral).to_string();

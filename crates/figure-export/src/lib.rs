@@ -18,16 +18,19 @@
 //! std::fs::write("person.glb", model).unwrap();
 //! ```
 
+mod brows;
 mod glb;
 mod hair;
+mod locks;
 mod paint;
 mod pieces;
 mod shape;
 mod skeleton;
+mod things;
 
 use body_core::{
-    BodyGenerator, Clothes, FRAMES_PER_SECOND, Figure, Garment, GarmentKind, Look, Mimic, Motion,
-    Pose, Rig,
+    BodyGenerator, Clip, Clothes, FRAMES_PER_SECOND, Figure, Garment, GarmentKind, Look, Mimic,
+    Motion, Pose, Rig,
 };
 use face_core::{Detail, Expression, Face, FaceGenerator, FaceMove, Gaze, Movement, Profile};
 use face_render::{Atlas, AtlasPart, Component, Renderer};
@@ -37,9 +40,11 @@ use serde_json::{Value, json};
 
 use glb::Writer;
 use hair::{Cards, Hair, Tones};
+use locks::Locks;
 use pieces::{Cover, Pieces, is_shoe, material, spot, worn};
 use shape::{Part, Shape, Vertex, Weights, strongest};
 use skeleton::{CHEST, HEAD, Skeleton, Track};
+use things::{Channel, Things};
 
 /// How many triangles a model has.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -49,16 +54,19 @@ pub enum Quality {
     High,
     /// Some 20 000, for games with many people.
     Game,
+    /// Some 8 000, for those who are far away.
+    Far,
 }
 
 impl Quality {
-    pub const ALL: [Self; 2] = [Self::High, Self::Game];
+    pub const ALL: [Self; 3] = [Self::High, Self::Game, Self::Far];
 
     /// Stable textual key.
     pub const fn key(self) -> &'static str {
         match self {
             Self::High => "high",
             Self::Game => "game",
+            Self::Far => "far",
         }
     }
 
@@ -71,8 +79,16 @@ impl Quality {
                 tongue: 400,
                 body: 26_000,
                 hair: 2_200,
+                locks: Locks {
+                    triangles: 21_000,
+                    rings: (14, 26.0),
+                    sides: 8,
+                    wide: 1.15,
+                },
                 pieces: 12,
                 beard: 2_600,
+                lashes: 420,
+                short: (4.0, 0.22),
             },
             Self::Game => Budget {
                 face: 5_000,
@@ -81,12 +97,42 @@ impl Quality {
                 tongue: 120,
                 body: 8_500,
                 hair: 700,
+                locks: Locks {
+                    triangles: 6_200,
+                    rings: (10, 16.0),
+                    sides: 6,
+                    wide: 1.56,
+                },
                 pieces: 6,
                 beard: 700,
+                lashes: 210,
+                short: (4.0, 0.22),
+            },
+            Self::Far => Budget {
+                face: 2_000,
+                eyes: 120,
+                teeth: 200,
+                tongue: 40,
+                body: 3_400,
+                hair: 200,
+                locks: Locks {
+                    triangles: 2_200,
+                    rings: (7, 8.0),
+                    sides: 6,
+                    wide: 2.1,
+                },
+                pieces: 3,
+                beard: 120,
+                // The skin is dark enough where they grow.
+                lashes: 0,
+                short: (2.0, 0.5),
             },
         }
     }
 }
+
+/// Part of the strips that there still are where there are locks.
+const FILLING: f32 = 0.4;
 
 /// Triangles of every kind of piece, and strips of hair.
 struct Budget {
@@ -96,14 +142,42 @@ struct Budget {
     tongue: usize,
     body: usize,
     hair: usize,
+    locks: Locks,
     pieces: usize,
     beard: usize,
+    lashes: usize,
+    /// See [`Cards::short`].
+    short: (f32, f32),
+}
+
+/// What the hair of the head is made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HairShape {
+    /// Flat strips with hairs painted on them.
+    #[default]
+    Strips,
+    /// Closed locks with a thickness, and fewer strips between them. Braids,
+    /// curls and what is shorter than 3.5 cm only have strips.
+    Locks,
+}
+
+impl HairShape {
+    pub const ALL: [Self; 2] = [Self::Strips, Self::Locks];
+
+    /// Stable textual key.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Strips => "strips",
+            Self::Locks => "locks",
+        }
+    }
 }
 
 /// What a model has.
 #[derive(Clone, Debug)]
 pub struct Options {
     pub quality: Quality,
+    pub hair: HairShape,
     /// Side of the pictures (pixels), a power of two from 256 to 4096.
     pub texture: u32,
     pub clothes: Option<Clothes>,
@@ -114,12 +188,17 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             quality: Quality::High,
+            hair: HairShape::Strips,
             texture: 2048,
             clothes: None,
-            motions: Motion::ALL.to_vec(),
+            motions: Motion::USUAL.to_vec(),
         }
     }
 }
+
+/// Years from which somebody may have the moves that are [for
+/// adults](Motion::for_adults).
+pub const ADULT: u8 = 18;
 
 /// Writes models. The generators and the renderer are shared.
 pub struct Exporter<'a> {
@@ -175,6 +254,11 @@ impl<'a> Exporter<'a> {
         }
         if !options.texture.is_power_of_two() || !(256..=4096).contains(&options.texture) {
             return Err("pictures have sides of 256, 512, 1024, 2048 or 4096".into());
+        }
+        if let Some(motion) = options.motions.iter().find(|own| own.for_adults())
+            && profile.age() < ADULT
+        {
+            return Err(format!("only adults do {}: {profile}", motion.key()));
         }
         let look = Look {
             expression: Expression::Neutral,
@@ -238,7 +322,7 @@ impl<'a> Exporter<'a> {
             }
         });
 
-        let pictures = self.pictures(&figure, &face, &parts, options.texture as usize)?;
+        let pictures = self.pictures(&figure, &face, &parts, &place, options.texture as usize)?;
         let (mut on_face, mut on_body) = (Shape::default(), Shape::default());
         for (k, part) in parts.iter().enumerate() {
             let shape = if k < of_mouth {
@@ -248,7 +332,8 @@ impl<'a> Exporter<'a> {
             };
             shape.append(&part.shape);
         }
-        let [scalp, facial] = self.hair(&figure, &skeleton, &budget, &place);
+        let [scalp, facial, locks] = self.hair(&figure, &skeleton, (&budget, options.hair), &place);
+        let has_locks = !locks.shape.indices.is_empty();
         let drawn = [
             Drawn {
                 name: "Face",
@@ -285,10 +370,17 @@ impl<'a> Exporter<'a> {
                 colors: Some(&facial.colors),
                 moves: true,
             },
+            Drawn {
+                name: "HairLocks",
+                material: 3,
+                shape: &locks.shape,
+                colors: Some(&locks.colors),
+                moves: false,
+            },
         ];
         let tracks = options.motions.iter().map(|&motion| {
             let clip = motion.clip(&figure, &rig, profile);
-            (motion, clip.speed, skeleton.track(&rig, &clip, &place))
+            (skeleton.track(&rig, &clip, &place), clip)
         });
         let tracks: Vec<_> = tracks.collect();
         let movements = self.faces.moves(profile, &rig.share);
@@ -300,6 +392,8 @@ impl<'a> Exporter<'a> {
             skeleton: &skeleton,
             movements: &movements,
             pictures: &pictures,
+            fine: options.quality == Quality::High,
+            has_locks,
         };
         Ok(document.write(&drawn, &tracks))
     }
@@ -328,6 +422,7 @@ impl<'a> Exporter<'a> {
         figure: &Figure,
         face: &Shape,
         parts: &[Part],
+        place: &dyn Fn(DVec3) -> DVec3,
         size: usize,
     ) -> Result<[Pictures; 2], String> {
         let topology = self.faces.topology();
@@ -350,34 +445,60 @@ impl<'a> Exporter<'a> {
             let size = size as u32 * 2;
             (self.renderer).bake(topology, &model, &figure.face, &figure.body, size, &parts)
         };
-        let skin = pack(bake(&[(Component::Skin, face)]), size)?;
+        let mut skin = bake(&[(Component::Skin, face)]);
+        let brows = hair::strands(&figure.face.brows, place);
+        let tones = Tones::new(&figure.face.appearance.brow, None);
+        brows::paint(&mut skin, size * 2, face, &brows, &tones);
+        let skin = pack(skin, size)?;
         let rest: Vec<_> = (parts.iter())
             .map(|part| (part.component, &part.shape))
             .collect();
         Ok([skin, pack(bake(&rest), size)?])
     }
 
-    /// Strips for the head, and for beard, brows and lashes.
+    /// Strips for the head, and for beard and lashes, and locks for the head.
     fn hair(
         &self,
         figure: &Figure,
         skeleton: &Skeleton,
-        budget: &Budget,
+        (budget, kind): (&Budget, HairShape),
         place: &dyn Fn(DVec3) -> DVec3,
-    ) -> [Hair; 2] {
+    ) -> [Hair; 3] {
         let face = &figure.face;
         let own = &face.appearance;
         let head = skeleton.bones[HEAD].place.as_vec3();
         let center = place(DVec3::from(face_core::HEAD_CENTER)).as_vec3();
-        let [mut scalp, mut facial] = [Hair::default(), Hair::default()];
+        let [mut scalp, mut facial, mut of_locks] = [(); 3].map(|()| Hair::default());
+        let tones = Tones::new(&own.hair, own.dye);
+        let strands = hair::strands(&face.hair, place);
+        let mut strips = budget.hair;
+        if kind == HairShape::Locks {
+            let long: Vec<_> = strands.iter().filter(|own| locks::has_way(own)).collect();
+            // Some long hairs in a haircut of curls are no reason for locks.
+            if long.len() * 2 > strands.len() {
+                let hat = face.hat.iter().flat_map(|hat| &hat.mesh.positions);
+                let hat: Vec<_> = hat
+                    .map(|own| place(Vec3::from(*own).as_dvec3()).as_vec3())
+                    .collect();
+                let head = locks::Head {
+                    center,
+                    hat: &hat,
+                    weights: &|point| skeleton.hair(point),
+                };
+                locks::add(&mut of_locks, &long, &tones, &head, budget.locks);
+                // Thin hairs fill what is left between the locks.
+                strips = (budget.hair as f32 * FILLING) as usize;
+            }
+        }
         scalp.add(
-            &hair::strands(&face.hair, place),
-            &Tones::new(&own.hair, own.dye),
+            &strands,
+            &tones,
             center,
             Cards {
-                count: budget.hair,
+                count: strips,
                 pieces: budget.pieces,
                 width: 0.0105 * (2_200.0 / budget.hair as f32).sqrt(),
+                short: budget.short,
                 single: false,
             },
             &|point| skeleton.hair(point),
@@ -393,36 +514,26 @@ impl<'a> Exporter<'a> {
                 count: budget.beard,
                 pieces: 3,
                 width: 0.0028 * (2_600.0 / budget.beard as f32).sqrt(),
+                short: budget.short,
                 single: false,
             },
             &on_head,
         );
         let few = budget.beard as f32 / 2_600.0;
         facial.add(
-            &hair::strands(&face.brows, place),
-            &Tones::new(&own.brow, None),
-            center,
-            Cards {
-                count: (1_500.0 * few) as usize,
-                pieces: 2,
-                width: 0.000_19 / few.sqrt(),
-                single: true,
-            },
-            &on_head,
-        );
-        facial.add(
             &hair::lashes(&face.eyes.lashes, place),
             &Tones::plain(face.eyes.lash_root),
             center,
             Cards {
-                count: (420.0 * few.max(0.5)) as usize,
+                count: budget.lashes,
                 pieces: 4,
                 width: 0.000_17 / few.sqrt(),
+                short: budget.short,
                 single: true,
             },
             &on_head,
         );
-        [scalp, facial]
+        [scalp, facial, of_locks]
     }
 }
 
@@ -588,7 +699,10 @@ impl<'a> Binder<'a> {
 }
 
 /// How strong every movement of the face is at a moment.
-fn strengths(mimic: &Mimic) -> [f32; FaceMove::ALL.len()] {
+/// `up` says how far (degrees) the eyes look up from the head.
+fn strengths(mimic: &Mimic, up: f64) -> [f32; FaceMove::ALL.len()] {
+    /// How far eyes look up and down when their lids go all the way.
+    const FAR: [f64; 2] = [12.0, 15.0];
     FaceMove::ALL.map(|kind| {
         let value = match kind {
             // A smile already narrows the eyes.
@@ -597,10 +711,45 @@ fn strengths(mimic: &Mimic) -> [f32; FaceMove::ALL.len()] {
             FaceMove::Pucker => mimic.pucker,
             FaceMove::BrowsUp => mimic.brows,
             FaceMove::Smile => mimic.smile,
+            FaceMove::BrowsDown => mimic.brows_down,
+            FaceMove::Squint => mimic.squint * (1.0 - mimic.blink),
+            FaceMove::WideEyes => mimic.wide * (1.0 - mimic.blink),
+            FaceMove::UpperLipUp => mimic.upper_lip,
+            FaceMove::LowerLipDown => mimic.lower_lip,
+            // Closed lids have no way left to go.
+            FaceMove::LookUp => (up / FAR[0]).clamp(0.0, 1.0) * (1.0 - mimic.blink),
+            FaceMove::LookDown => (-up / FAR[1]).clamp(0.0, 1.0) * (1.0 - mimic.blink),
             _ => 0.0,
         };
         value as f32
     })
+}
+
+/// Whether a move takes the figure somewhere.
+fn travels(clip: &Clip) -> bool {
+    clip.frames.iter().any(|frame| frame.gone != [0.0; 2])
+}
+
+/// Only the first moment and the last one of what stays as it is.
+fn shorter<const N: usize>(all: usize, ends: usize, own: Vec<[f32; N]>) -> (usize, Vec<[f32; N]>) {
+    let first = own[0];
+    let still = own.iter().all(|other| {
+        let gaps = other.iter().zip(first);
+        gaps.fold(0.0f32, |most, (a, b)| most.max((a - b).abs())) < 1e-6
+    });
+    if still {
+        (ends, vec![first; 2])
+    } else {
+        (all, own)
+    }
+}
+
+/// Nodes that a move changes, besides the bones.
+struct Moved<'a> {
+    face: &'a [usize],
+    /// The one over the bones, if there are moves that go somewhere.
+    figure: Option<usize>,
+    things: &'a Things,
 }
 
 /// What goes into the file.
@@ -613,10 +762,13 @@ struct Document<'a> {
     skeleton: &'a Skeleton,
     movements: &'a [Movement],
     pictures: &'a [Pictures; 2],
+    /// Whether what they hold has round edges.
+    fine: bool,
+    has_locks: bool,
 }
 
 impl Document<'_> {
-    fn write(&self, drawn: &[Drawn], tracks: &[(Motion, f64, Track)]) -> Vec<u8> {
+    fn write(&self, drawn: &[Drawn], tracks: &[(Track, Clip)]) -> Vec<u8> {
         let mut writer = Writer::default();
         let bones = &self.skeleton.bones;
         let mut nodes: Vec<Value> = bones
@@ -657,12 +809,36 @@ impl Document<'_> {
                 of_face.push(node);
             }
         }
+        let names: Vec<_> = bones.iter().map(|bone| bone.name.clone()).collect();
+        let (mut materials, textures, images) = self.materials(&mut writer);
+        // To the edge, and over it for the locks.
+        let wraps = [33071, 10497];
+        let samplers = wraps[..1 + usize::from(self.has_locks)].iter();
+        let samplers = samplers.map(
+            |wrap| json!({"magFilter": 9729, "minFilter": 9987, "wrapS": wrap, "wrapT": wrap}),
+        );
+        let samplers: Vec<_> = samplers.collect();
+        let things = Things::new(
+            &mut writer,
+            tracks.iter().map(|(_, clip)| clip),
+            &names,
+            self.fine,
+            materials.len(),
+            &mut nodes,
+            &mut meshes,
+        );
+        materials.extend(things.materials());
+        // All moves say where the figure is as soon as one of them takes it
+        // somewhere: it comes back when another one begins.
+        let travels = tracks.iter().any(|(_, clip)| travels(clip));
+        let moved = Moved {
+            face: &of_face,
+            figure: travels.then_some(figure),
+            things: &things,
+        };
         let animations: Vec<Value> = (tracks.iter())
-            .map(|(motion, speed, track)| {
-                self.animation(&mut writer, *motion, *speed, track, &of_face)
-            })
+            .map(|(track, clip)| self.animation(&mut writer, clip, track, &moved))
             .collect();
-        let (materials, textures, images) = self.materials(&mut writer);
         let mut document = json!({
             "asset": {
                 "version": "2.0",
@@ -683,7 +859,7 @@ impl Document<'_> {
             "materials": materials,
             "textures": textures,
             "images": images,
-            "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}],
+            "samplers": samplers,
         });
         if !animations.is_empty() {
             document["animations"] = json!(animations);
@@ -731,13 +907,13 @@ impl Document<'_> {
                         (own + turned).to_array()
                     })
                     .collect();
-                let mut target = json!({"POSITION": writer.vertices(&moved)});
+                let mut target = json!({"POSITION": writer.moved(&moved, 2e-6)});
                 // The light on hairs changes little.
                 if own.colors.is_none() {
                     let turned: Vec<_> = (vertices.iter())
                         .map(|v| movement.normals[v.source as usize])
                         .collect();
-                    target["NORMAL"] = json!(writer.vertices(&turned));
+                    target["NORMAL"] = json!(writer.moved(&turned, 2e-3));
                 }
                 target
             });
@@ -761,14 +937,7 @@ impl Document<'_> {
         Quat::from_rotation_arc(normal, now) * along - along
     }
 
-    fn animation(
-        &self,
-        writer: &mut Writer,
-        motion: Motion,
-        speed: f64,
-        track: &Track,
-        of_face: &[usize],
-    ) -> Value {
+    fn animation(&self, writer: &mut Writer, clip: &Clip, track: &Track, moved: &Moved) -> Value {
         let count = track.hips.len();
         let times: Vec<[f32; 1]> = (0..count)
             .map(|k| [(k as f64 / FRAMES_PER_SECOND) as f32])
@@ -778,12 +947,52 @@ impl Document<'_> {
         // last one.
         let ends = writer.values(&[times[0], times[count - 1]]);
         let (mut samplers, mut channels) = (Vec::new(), Vec::new());
-        let mut add = |input: usize, output: usize, node: usize, path: &str| {
+        let mut add_as = |input: usize, output: usize, node: usize, path: &str, way: &str| {
             channels.push(json!({
                 "sampler": samplers.len(),
                 "target": {"node": node, "path": path},
             }));
-            samplers.push(json!({"input": input, "output": output, "interpolation": "LINEAR"}));
+            samplers.push(json!({"input": input, "output": output, "interpolation": way}));
+        };
+        let mut things = Vec::new();
+        (moved.things).animate(clip, f64::from(self.scale), &mut |node, channel| {
+            things.push((node, channel));
+        });
+        for (node, channel) in things {
+            match channel {
+                Channel::Shown(shown) => {
+                    let times: Vec<_> = shown.iter().map(|&(at, _)| [at]).collect();
+                    let sizes: Vec<_> = (shown.iter())
+                        .map(|&(_, is)| [if is { 1.0 } else { 0.0 }; 3])
+                        .collect();
+                    // Those that never change share the times of the ends.
+                    let (input, output) = match sizes[..] {
+                        [one] => (ends, writer.values(&[one; 2])),
+                        _ => (writer.values(&times), writer.values(&sizes)),
+                    };
+                    add_as(input, output, node, "scale", "STEP");
+                }
+                Channel::Places(places) => {
+                    let (input, places) = shorter(all, ends, places);
+                    add_as(input, writer.values(&places), node, "translation", "LINEAR");
+                }
+                Channel::Turns(turns) => {
+                    let (input, turns) = shorter(all, ends, turns);
+                    add_as(input, writer.values(&turns), node, "rotation", "LINEAR");
+                }
+            }
+        }
+        if let Some(figure) = moved.figure {
+            let gone = clip.frames.iter();
+            let gone = gone.map(|frame| {
+                let [left, ahead] = frame.gone.map(|own| own as f32 * self.scale);
+                [left, 0.0, ahead]
+            });
+            let (input, gone) = shorter(all, ends, gone.collect());
+            add_as(input, writer.values(&gone), figure, "translation", "LINEAR");
+        }
+        let mut add = |input: usize, output: usize, node: usize, path: &str| {
+            add_as(input, output, node, path, "LINEAR");
         };
         for (bone, turns) in track.turns.iter().enumerate() {
             let values: Vec<[f32; 4]> = turns.iter().map(|q| q.as_quat().to_array()).collect();
@@ -798,24 +1007,63 @@ impl Document<'_> {
         }
         let hips: Vec<[f32; 3]> = track.hips.iter().map(|p| p.as_vec3().to_array()).collect();
         add(all, writer.values(&hips), 0, "translation");
-        let face: Vec<[f32; 1]> = (track.mimics.iter())
-            .flat_map(strengths)
+        let face: Vec<[f32; 1]> = (track.mimics.iter().zip(&track.looks))
+            .flat_map(|(mimic, &up)| strengths(mimic, up))
             .map(|value| [value])
             .collect();
         let face = writer.values(&face);
-        for &node in of_face {
+        for &node in moved.face {
             add(all, face, node, "weights");
         }
+        // The program moves the figure ahead this fast (m/s).
+        let mut extras = json!({"speed": clip.speed, "loops": clip.motion.repeats()});
+        if let Some(seat) = clip.seat {
+            extras["seat"] = json!(seat);
+        }
+        let meters = |own: [f64; 2]| own.map(|own| own * f64::from(self.scale));
+        let last = clip.frames.len() - 1;
+        if travels(clip) {
+            extras["travels"] = json!(meters(clip.frames[last].gone));
+        }
+        if let (Some([before, after]), Some([leaves, enters])) = (clip.motion.ends(), clip.joins) {
+            // How fast it goes at the beginning and at the end (m/s), and the
+            // moments (s) of the moves before and after it.
+            let speed = |k: usize| {
+                let [from, to] = [k, k + 1].map(|k| meters(clip.frames[k].gone));
+                (to[0] - from[0]).hypot(to[1] - from[1]) * FRAMES_PER_SECOND
+            };
+            extras["speeds"] = json!([speed(0), speed(last - 1)]);
+            extras["from"] = json!({"motion": before.key(), "at": leaves});
+            extras["to"] = json!({"motion": after.key(), "at": enters});
+        }
+        if !clip.hits.is_empty() {
+            extras["hits"] = json!(clip.hits);
+        }
+        if let Some(partner) = &clip.partner {
+            extras["partner"] = json!({
+                "motion": partner.motion.key(),
+                "place": partner.place,
+                "turn": partner.turn,
+                "later": partner.later,
+            });
+        }
+        if let Some(obstacle) = &clip.obstacle {
+            extras["obstacle"] = json!({
+                "kind": obstacle.kind,
+                "place": obstacle.place,
+                "turn": obstacle.turn,
+                "size": obstacle.size,
+            });
+        }
         json!({
-            "name": motion.key(),
+            "name": clip.motion.key(),
             "samplers": samplers,
             "channels": channels,
-            // The program moves the figure ahead this fast (m/s).
-            "extras": {"speed": speed, "loops": motion.repeats()},
+            "extras": extras,
         })
     }
 
-    fn materials(&self, writer: &mut Writer) -> (Value, Value, Value) {
+    fn materials(&self, writer: &mut Writer) -> (Vec<Value>, Value, Value) {
         let mut images = Vec::new();
         let mut picture = |writer: &mut Writer, name: &str, bytes: &[u8]| {
             let view = writer.picture(bytes);
@@ -855,9 +1103,25 @@ impl Document<'_> {
             // Without it, dark hair would look grey against the light.
             "extensions": {"KHR_materials_specular": {"specularFactor": 0.45}},
         }));
-        let textures = (0..images.len()).map(|k| json!({"source": k, "sampler": 0}));
+        if self.has_locks {
+            const SIDE: usize = 256;
+            let hairs = paint::png(SIDE, &locks::picture(SIDE)).expect("a picture in memory");
+            let hairs = picture(writer, "HairLocks", &hairs);
+            materials.push(json!({
+                "name": "HairLocks",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": {"index": hairs},
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": 0.5,
+                },
+                "extensions": {"KHR_materials_specular": {"specularFactor": 0.45}},
+            }));
+        }
+        let strips = 7;
+        let textures =
+            (0..images.len()).map(|k| json!({"source": k, "sampler": usize::from(k >= strips)}));
         (
-            json!(materials),
+            materials,
             json!(textures.collect::<Vec<_>>()),
             json!(images),
         )

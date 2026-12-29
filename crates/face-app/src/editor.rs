@@ -481,8 +481,34 @@ fn garment_controls(ui: &mut egui::Ui, worn: &mut Garments, profile: &Profile, c
     }
 }
 
+/// Touches to a face by hand. All but the first two are measures.
+const SHAPE: &[Extra] = &[
+    Extra::Average,
+    Extra::EyeSize,
+    Extra::FaceWidth,
+    Extra::FaceHeight,
+    Extra::ForeheadHeight,
+    Extra::JawWidth,
+    Extra::ChinWidth,
+    Extra::EyeWidth,
+    Extra::EyeOpening,
+    Extra::EyeDepth,
+    Extra::CanthalTilt,
+    Extra::BrowHeight,
+    Extra::NoseLength,
+    Extra::NoseWidth,
+    Extra::NoseProjection,
+    Extra::BridgeHeight,
+    Extra::MouthWidth,
+    Extra::LipThickness,
+    Extra::MouthCornerLift,
+    Extra::EarHeight,
+    Extra::EarProjection,
+];
+
 /// The options that new players have besides the traits, in groups.
-const OPTIONS: [(&str, &[Extra]); 6] = [
+const OPTIONS: [(&str, &[Extra]); 7] = [
+    ("Shape of the face", SHAPE),
     (
         "Hair and beard",
         &[
@@ -539,11 +565,42 @@ const OPTIONS: [(&str, &[Extra]); 6] = [
     ("Work", &[Extra::Trade]),
 ];
 
+/// A slider for a touch to the face, and for measures whether it is chosen or
+/// left to chance.
+fn shape(ui: &mut egui::Ui, item: Extra, value: u8) -> Option<u8> {
+    let mut wanted = value;
+    ui.label(title(item.key()));
+    if item.is_measure() {
+        let mut deviations = item.measure(value).unwrap_or(0.0);
+        let mut chosen = value != 0;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut chosen, "");
+            let slider = egui::Slider::new(&mut deviations, -1.9..=1.9).step_by(0.1);
+            ui.add_enabled(chosen, slider);
+        });
+        wanted = if chosen {
+            Extra::of_measure(deviations)
+        } else {
+            0
+        };
+    } else {
+        ui.add(egui::Slider::new(&mut wanted, 0..=item.count() - 1).suffix(" %"));
+    }
+    ui.end_row();
+    (wanted != value).then_some(wanted)
+}
+
 fn options(ui: &mut egui::Ui, profile: &mut Profile) {
     for (group, items) in OPTIONS {
         ui.collapsing(group, |ui| {
             egui::Grid::new(group).num_columns(2).show(ui, |ui| {
                 for &item in items {
+                    if SHAPE.contains(&item) {
+                        if let Some(value) = shape(ui, item, profile.extra(item)) {
+                            *profile = profile.with_extra(item, value);
+                        }
+                        continue;
+                    }
                     let names: Vec<_> = (0..item.count())
                         .map(|value| value_name(&item.label(value)))
                         .collect();

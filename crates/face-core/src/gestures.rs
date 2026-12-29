@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use crate::face::FaceGenerator;
 use crate::math::{Vec3, add, length, narrow, scale, smoothstep, sub, wide};
 use crate::model::{Model, smooth_normals};
-use crate::{Expression, Profile};
+use crate::{Expression, Muscles, Profile};
 
 const MM: f64 = 0.001;
 
@@ -26,10 +26,25 @@ pub enum FaceMove {
     Sad,
     Alert,
     Tired,
+    /// Eyes half closed, as against the sun.
+    Squint,
+    WideEyes,
+    /// What the lids do as the eyes look up or down. The eyes themselves turn
+    /// around their middle.
+    LookUp,
+    LookDown,
+    /// Lips as in "ee".
+    Stretch,
+    /// The upper lip shows the teeth.
+    UpperLipUp,
+    /// The lower lip shows the teeth.
+    LowerLipDown,
+    BrowsDown,
+    Frown,
 }
 
 impl FaceMove {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 19] = [
         Self::BlinkRight,
         Self::BlinkLeft,
         Self::JawOpen,
@@ -40,9 +55,19 @@ impl FaceMove {
         Self::Sad,
         Self::Alert,
         Self::Tired,
+        Self::Squint,
+        Self::WideEyes,
+        Self::LookUp,
+        Self::LookDown,
+        Self::Stretch,
+        Self::UpperLipUp,
+        Self::LowerLipDown,
+        Self::BrowsDown,
+        Self::Frown,
     ];
 
-    /// Stable textual key; those that ARKit also has are called the same.
+    /// Stable textual key; those that ARKit also has are called the same, without
+    /// a side for those of both.
     pub const fn key(self) -> &'static str {
         match self {
             Self::BlinkRight => "eyeBlinkRight",
@@ -55,18 +80,40 @@ impl FaceMove {
             Self::Sad => "sad",
             Self::Alert => "alert",
             Self::Tired => "tired",
+            Self::Squint => "eyeSquint",
+            Self::WideEyes => "eyeWide",
+            Self::LookUp => "eyeLookUp",
+            Self::LookDown => "eyeLookDown",
+            Self::Stretch => "mouthStretch",
+            Self::UpperLipUp => "mouthUpperUp",
+            Self::LowerLipDown => "mouthLowerDown",
+            Self::BrowsDown => "browDown",
+            Self::Frown => "mouthFrown",
         }
     }
 
-    const fn expression(self) -> Option<Expression> {
-        match self {
-            Self::Smile => Some(Expression::Smile),
-            Self::Angry => Some(Expression::Angry),
-            Self::Sad => Some(Expression::Sad),
-            Self::Alert => Some(Expression::Alert),
-            Self::Tired => Some(Expression::Tired),
-            _ => None,
-        }
+    fn expression(self) -> Option<Expression> {
+        let muscles: &[(&str, f64)] = match self {
+            Self::Smile => return Some(Expression::Smile),
+            Self::Angry => return Some(Expression::Angry),
+            Self::Sad => return Some(Expression::Sad),
+            Self::Alert => return Some(Expression::Alert),
+            Self::Tired => return Some(Expression::Tired),
+            Self::Squint => &[("lid_tightener", 1.0), ("cheek_raiser", 0.5)],
+            Self::WideEyes => &[("upper_lid_raiser", 1.0)],
+            Self::LookUp => &[("eyes_look_up", 1.0)],
+            Self::LookDown => &[("eyes_look_down", 1.0)],
+            Self::Stretch => &[("lip_stretcher", 1.0)],
+            Self::UpperLipUp => &[("upper_lip_raiser", 1.0)],
+            Self::LowerLipDown => &[("lower_lip_depressor", 1.0)],
+            Self::BrowsDown => &[("brow_lowerer", 1.0)],
+            Self::Frown => &[("lip_corner_depressor", 1.0), ("chin_raiser_b", 0.4)],
+            _ => return None,
+        };
+        let all = (muscles.iter()).try_fold(Muscles::default(), |all, &(name, amount)| {
+            all.with(name, amount)
+        });
+        Some(Expression::Own(all.expect("names of muscles")))
     }
 }
 
@@ -296,8 +343,13 @@ mod tests {
             for own in &moves {
                 assert_eq!(own.positions.len(), topology.vertex_count);
                 let most = own.positions.iter().map(|&p| length(p)).fold(0.0, f32::max);
+                // Lids go a shorter way.
+                let least = match own.kind {
+                    FaceMove::LookUp | FaceMove::LookDown | FaceMove::WideEyes => 0.001,
+                    _ => 0.002,
+                };
                 assert!(
-                    (0.002..0.045).contains(&most),
+                    (least..0.045).contains(&most),
                     "{:?} moves {most} m",
                     own.kind
                 );
@@ -328,6 +380,23 @@ mod tests {
                 let other = faces.eyelids().gaps(1 - side, &after(kind));
                 assert_eq!(other, faces.eyelids().gaps(1 - side, &rest));
             }
+            // Lids follow the eyes, and the eyes are left where they are.
+            let open = |points: &[Vec3]| {
+                let gaps = faces.eyelids().gaps(0, points);
+                gaps.iter().copied().fold(0.0, f64::max)
+            };
+            let [up, down, wide_open, squint, still] = [
+                FaceMove::LookUp,
+                FaceMove::LookDown,
+                FaceMove::WideEyes,
+                FaceMove::Squint,
+                FaceMove::Pucker,
+            ]
+            .map(|kind| open(&after(kind)));
+            assert!(
+                down < still && squint < still && still < wide_open && down < up,
+                "lids open {up} {down} {wide_open} {squint} of {still} m: {profile}"
+            );
             let lips = |points: &[Vec3]| {
                 let own = faces.model().landmarks(points);
                 own[62][1] - own[66][1]

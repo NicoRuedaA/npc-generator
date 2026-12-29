@@ -4,9 +4,9 @@
 use body_core::{Figure, GarmentKind, Material, Worn};
 use face_core::{HeadTopology, Mesh};
 use face_render::Component;
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 
-use crate::shape::{Part, Shape};
+use crate::shape::{Part, Shape, Vertex};
 
 pub struct Pieces {
     pub face: Shape,
@@ -86,6 +86,80 @@ pub fn spot(figure: &Figure, v: u32) -> [f32; 2] {
 
 pub fn material(figure: &Figure, v: u32) -> i32 {
     figure.body.surface[v as usize][0] as i32
+}
+
+/// Skin of the neck and the throat with cloth over it. When somebody bends the
+/// head it follows it further than the cloth does, and would come through.
+struct Under {
+    /// Corners of the triangles of the cloth around the neck (m).
+    cloth: Vec<[Vec3; 3]>,
+}
+
+/// A shape with skin around the neck.
+struct Near<'a> {
+    shape: &'a mut Shape,
+    /// Which vertices are there.
+    own: &'a dyn Fn(&Vertex) -> bool,
+    /// How far (m) they go inwards under the cloth.
+    inwards: f32,
+}
+
+/// How far (m) under the edge of the cloth nobody sees the skin.
+const UNDER: f32 = 0.022;
+
+impl Under {
+    fn covers(&self, vertex: &Vertex) -> bool {
+        const REACH: f32 = 0.06;
+        let (from, way) = (vertex.position - vertex.normal * 0.003, vertex.normal);
+        self.cloth.iter().any(|&[a, b, c]| {
+            let (e1, e2) = (b - a, c - a);
+            let across = way.cross(e2);
+            let size = e1.dot(across);
+            if size.abs() < 1e-12 {
+                return false;
+            }
+            let to = from - a;
+            let u = to.dot(across) / size;
+            let turned = to.cross(e1);
+            let v = way.dot(turned) / size;
+            let far = e2.dot(turned) / size;
+            u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..REACH).contains(&far)
+        })
+    }
+
+    /// Take out what is far under the cloth, and move the rest of what it
+    /// covers inwards.
+    fn tuck(&self, shapes: &mut [Near]) {
+        let mut shown = Vec::new();
+        let mut covered = Vec::new();
+        for Near { shape, own, .. } in shapes.iter() {
+            let own = shape.vertices.iter().map(|vertex| {
+                let covered = own(vertex) && self.covers(vertex);
+                if !covered {
+                    shown.push(vertex.position);
+                }
+                covered
+            });
+            covered.push(own.collect::<Vec<_>>());
+        }
+        for (Near { shape, inwards, .. }, covered) in shapes.iter_mut().zip(covered) {
+            let deep: Vec<f32> = (shape.vertices.iter().zip(covered))
+                .map(|(vertex, covered)| match covered {
+                    true => (shown.iter())
+                        .map(|point| point.distance_squared(vertex.position))
+                        .fold(UNDER * UNDER, f32::min)
+                        .sqrt(),
+                    false => 0.0,
+                })
+                .collect();
+            for (vertex, deep) in shape.vertices.iter_mut().zip(&deep) {
+                vertex.position -= vertex.normal * *inwards * (deep / UNDER);
+            }
+            let kept = shape.indices.as_chunks::<3>().0.iter();
+            let kept = kept.filter(|t| t.iter().any(|&v| deep[v as usize] < UNDER));
+            shape.indices = kept.flatten().copied().collect();
+        }
+    }
 }
 
 pub fn cut(topology: &HeadTopology, figure: &Figure, place: &dyn Fn(DVec3) -> DVec3) -> Pieces {
@@ -227,8 +301,40 @@ pub fn cut(topology: &HeadTopology, figure: &Figure, place: &dyn Fn(DVec3) -> DV
             _ => cloth.push(triangle),
         }
     }
+    let mut skin = solid(own, skin);
+    let mut neck = Shape::cut(range(&topology.parts.skin).filter(shown), head);
+    let corner = |v: u32| place(DVec3::from(own.positions[v as usize].map(f64::from))).as_vec3();
+    let low = place(DVec3::new(0.0, face.bust.collar_height, 0.0)).y as f32 - 0.25;
+    let under = Under {
+        cloth: (cloth.iter().chain(&others))
+            .filter(|t| {
+                t.iter()
+                    .all(|&v| own.uvs[v as usize][0] < 0.0 || kind(v) == 23)
+            })
+            .map(|t| t.map(corner))
+            .filter(|t| t.iter().any(|point| point.y > low))
+            .collect(),
+    };
+    under.tuck(&mut [
+        Near {
+            shape: &mut neck,
+            own: &|vertex| {
+                let point = face.positions[vertex.source as usize].map(f64::from);
+                face.bust.above_collar(point) < 0.02
+            },
+            inwards: 0.009,
+        },
+        Near {
+            shape: &mut skin,
+            own: &|vertex| {
+                let [along, height] = own.uvs[vertex.source as usize];
+                along < 0.0 && height >= cover.bare
+            },
+            inwards: 0.018,
+        },
+    ]);
     let mut body = vec![
-        part(Component::Body, solid(own, skin), 1.5),
+        part(Component::Body, skin, 1.5),
         part(Component::Body, solid(own, shoes), 1.1),
         part(Component::Body, solid(own, cloth), 1.0),
     ];
@@ -251,7 +357,7 @@ pub fn cut(topology: &HeadTopology, figure: &Figure, place: &dyn Fn(DVec3) -> DV
     }
     body.retain(|part| !part.shape.indices.is_empty());
     Pieces {
-        face: Shape::cut(range(&topology.parts.skin).filter(shown), head),
+        face: neck,
         mouth,
         body,
         cover,

@@ -63,6 +63,53 @@ impl Writer {
         self.numbers(data, Some(VERTICES))
     }
 
+    /// How far every vertex goes. Most stay where they are in the movements of
+    /// a face, so only the others are written, with their numbers.
+    pub fn moved(&mut self, data: &[[f32; 3]], least: f32) -> usize {
+        let goes = |own: &[f32; 3]| own.iter().any(|value| value.abs() > least);
+        let mut list: Vec<u32> = (0..data.len() as u32)
+            .filter(|&v| goes(&data[v as usize]))
+            .collect();
+        if list.len() * 3 > data.len() * 2 {
+            return self.vertices(data);
+        }
+        if list.is_empty() {
+            // There has to be one.
+            list.push(0);
+        }
+        let values: Vec<[f32; 3]> = list.iter().map(|&v| data[v as usize]).collect();
+        // The limits are those of all vertices, and most are at 0.
+        let limit = |pick: fn(f32, f32) -> f32| {
+            [0, 1, 2].map(|k| {
+                let own = values.iter().map(|own| own[k]).reduce(pick).unwrap_or(0.0);
+                if list.len() < data.len() {
+                    pick(own, 0.0)
+                } else {
+                    own
+                }
+            })
+        };
+        let (min, max) = (limit(f32::min), limit(f32::max));
+        let bytes =
+            |values: &mut dyn Iterator<Item = [u8; 4]>| -> Vec<u8> { values.flatten().collect() };
+        let numbers = bytes(&mut list.iter().map(|v| v.to_le_bytes()));
+        let numbers = self.view(&numbers, None);
+        let places = bytes(&mut values.iter().flatten().map(|v| v.to_le_bytes()));
+        let places = self.view(&places, None);
+        self.accessor(json!({
+            "componentType": 5126,
+            "count": data.len(),
+            "type": "VEC3",
+            "min": min,
+            "max": max,
+            "sparse": {
+                "count": list.len(),
+                "indices": {"bufferView": numbers, "componentType": 5125},
+                "values": {"bufferView": places},
+            },
+        }))
+    }
+
     /// Values that are not of vertices: times, turns, matrices.
     pub fn values<const N: usize>(&mut self, data: &[[f32; N]]) -> usize {
         self.numbers(data, None)

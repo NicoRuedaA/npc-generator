@@ -72,19 +72,77 @@ extras! {
     Vitiligo "vitiligo" ["none", "light", "medium", "wide"]
     /// Uniform for the street instead of clothes of their own.
     Trade "trade" ["none", "police", "nurse", "paramedic", "builder", "waiter", "courier", "street-cleaner", "mechanic", "cook", "guard"]
+    /// How much of what makes a face its own is taken away (%): 100 is a face
+    /// that only has its labels.
+    Average "average" []
+    /// How much larger the eyes are, lids and all (%).
+    EyeSize "eyeSize" []
+    /// From here on, measures of the face that somebody chose, instead of those
+    /// that it has by chance: see [`Extra::measure`].
+    FaceWidth "faceWidth" []
+    FaceHeight "faceHeight" []
+    ForeheadHeight "foreheadHeight" []
+    JawWidth "jawWidth" []
+    ChinWidth "chinWidth" []
+    EyeWidth "eyeWidth" []
+    EyeOpening "eyeOpening" []
+    EyeDepth "eyeDepth" []
+    CanthalTilt "canthalTilt" []
+    BrowHeight "browHeight" []
+    NoseLength "noseLength" []
+    NoseWidth "noseWidth" []
+    NoseProjection "noseProjection" []
+    BridgeHeight "bridgeHeight" []
+    MouthWidth "mouthWidth" []
+    LipThickness "lipThickness" []
+    MouthCornerLift "mouthCornerLift" []
+    EarHeight "earHeight" []
+    EarProjection "earProjection" []
 }
 
 const COUNT: usize = Extra::ALL.len();
 /// Highest number on a shirt.
 const MOST: u8 = 99;
+/// Most that eyes grow (%).
+const LARGEST_EYES: u8 = 40;
+/// Steps of a measure from the average to either end, of a tenth of a standard
+/// deviation.
+const STEPS: u8 = 19;
 
 impl Extra {
     /// How many values it has.
     pub const fn count(self) -> u8 {
         match self {
             Self::Number => MOST + 1,
+            Self::Average => 100 + 1,
+            Self::EyeSize => LARGEST_EYES + 1,
+            _ if self.is_measure() => 2 * STEPS + 2,
             _ => self.names().len() as u8,
         }
+    }
+
+    /// Whether it is a measure of the face.
+    pub const fn is_measure(self) -> bool {
+        self as usize >= Self::FaceWidth as usize
+    }
+
+    /// The measures of the face.
+    pub fn measures() -> &'static [Self] {
+        &Self::ALL[Self::FaceWidth as usize..]
+    }
+
+    /// What a value of a measure means, in standard deviations from the average
+    /// face: from -1.9 to 1.9. `None` for 0, which leaves it to chance, and for
+    /// the other options.
+    pub fn measure(self, value: u8) -> Option<f64> {
+        let steps = f64::from(value) - f64::from(STEPS + 1);
+        (self.is_measure() && value != 0).then_some(steps / 10.0)
+    }
+
+    /// The value of a measure for some standard deviations from the average.
+    pub fn of_measure(deviations: f64) -> u8 {
+        let most = f64::from(STEPS);
+        ((deviations * 10.0).round().clamp(-most, most) + most + 1.0) as u8
     }
 
     /// Places for a tattoo.
@@ -117,6 +175,9 @@ impl Extra {
 
     /// Name of a value, for lists.
     pub fn label(self, value: u8) -> String {
+        if let Some(deviations) = self.measure(value) {
+            return format!("{deviations:+.1}");
+        }
         match self.names().get(usize::from(value)) {
             Some(name) => (*name).to_owned(),
             None if value == 0 => "none".to_owned(),

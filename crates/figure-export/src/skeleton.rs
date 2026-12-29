@@ -19,6 +19,8 @@ pub struct Track {
     pub turns: Vec<Vec<DQuat>>,
     pub hips: Vec<DVec3>,
     pub mimics: Vec<Mimic>,
+    /// How far (degrees) the eyes look up from the head.
+    pub looks: Vec<f64>,
 }
 
 pub struct Skeleton {
@@ -33,6 +35,8 @@ pub struct Skeleton {
 }
 
 pub const HEAD: usize = 5;
+/// The right one; both look the same way.
+const EYE: usize = 6;
 pub const CHEST: usize = 3;
 /// Clavicle, shoulder, elbow and wrist.
 const ARMS: [[usize; 4]; 2] = [[8, 9, 10, 11], [32, 33, 34, 35]];
@@ -228,7 +232,10 @@ impl Skeleton {
             }
         }
         let hips = clip.frames.iter();
+        let looks = turns[EYE].iter();
+        let looks = looks.map(|turn| (*turn * DVec3::Z).y.clamp(-1.0, 1.0).asin().to_degrees());
         Track {
+            looks: looks.collect(),
             turns,
             hips: hips.map(|frame| place(DVec3::from(frame.hips))).collect(),
             mimics: clip.frames.iter().map(|frame| frame.mimic).collect(),

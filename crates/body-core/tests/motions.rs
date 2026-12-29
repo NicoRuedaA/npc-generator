@@ -29,10 +29,10 @@ fn people() -> Vec<Profile> {
     citizens.collect()
 }
 
-fn each(check: impl Fn(&Profile, &Figure, &Rig, &Clip)) {
+fn each(check: impl Fn(&Profile, &Figure, &Rig, &Clip) + Sync) {
     let faces = FaceGenerator::new();
     let bodies = BodyGenerator::new(&faces);
-    for profile in people() {
+    let one = |profile: Profile| {
         let look = Look {
             expression: Expression::Neutral,
             gaze: Gaze::Ahead,
@@ -45,6 +45,9 @@ fn each(check: impl Fn(&Profile, &Figure, &Rig, &Clip)) {
         };
         let (figure, rig) = bodies.rigged(&faces, &profile, look);
         for motion in Motion::ALL {
+            if motion.for_adults() && profile.age() < 18 {
+                continue;
+            }
             check(
                 &profile,
                 &figure,
@@ -52,7 +55,13 @@ fn each(check: impl Fn(&Profile, &Figure, &Rig, &Clip)) {
                 &motion.clip(&figure, &rig, &profile),
             );
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        let one = &one;
+        for profile in people() {
+            scope.spawn(move || one(profile));
+        }
+    });
 }
 
 #[test]
@@ -76,6 +85,11 @@ fn moves_are_those_of_a_body() {
                 mimic.pucker,
                 mimic.smile,
                 mimic.brows,
+                mimic.brows_down,
+                mimic.squint,
+                mimic.wide,
+                mimic.upper_lip,
+                mimic.lower_lip,
             ] {
                 assert!(
                     (0.0..=1.0).contains(&value),
@@ -84,10 +98,12 @@ fn moves_are_those_of_a_body() {
             }
             // Legs never bend the wrong way, and feet get where they should.
             for [hip, knee, ankle, _] in LEGS {
+                // Around the axis of the knee, wherever the figure looks.
+                let axis = turned(frame.turns[hip], [1.0, 0.0, 0.0]);
                 let [hip, knee, ankle] = [hip, knee, ankle].map(|joint| places[number][joint]);
                 let thigh = sub(knee, hip);
                 let shin = sub(ankle, knee);
-                let bend = thigh[1] * shin[2] - thigh[2] * shin[1];
+                let bend: f64 = (0..3).map(|k| cross(thigh, shin)[k] * axis[k]).sum();
                 assert!(
                     bend / length(thigh) / length(shin) > -0.02,
                     "{name}: knee at {number}"
@@ -98,13 +114,18 @@ fn moves_are_those_of_a_body() {
         for (number, pair) in clip.frames.windows(2).enumerate() {
             for joint in 0..rig.joints.len() {
                 let turn = apart(pair[0].turns[joint], pair[1].turns[joint]);
+                // As fast as those that were recorded: a test of the captures
+                // compares every one of them.
+                let most = if clip.motion.is_action() { 140.0 } else { 55.0 };
                 assert!(
-                    turn < 50.0,
+                    turn < most,
                     "{name}: joint {joint} turns {turn} at {number}"
                 );
             }
             let far = length(sub(pair[0].hips, pair[1].hips)) * figure.scale;
-            assert!(far < 0.12, "{name}: hips go {far} m at {number}");
+            // Those who fall or jump get faster.
+            let most = if clip.motion.is_action() { 0.20 } else { 0.12 };
+            assert!(far < most, "{name}: hips go {far} m at {number}");
         }
         let (first, last) = (&clip.frames[0], &clip.frames[clip.frames.len() - 1]);
         let gap = length(sub(first.hips, last.hips)) * figure.scale;
@@ -134,7 +155,8 @@ fn feet_neither_slide_nor_sink() {
                 );
                 let turn = frame.turns[ankle];
                 let point = add(places[ankle], turned(turn, ball));
-                [0, 1, 2].map(|k| (point[k] - [0.0, figure.ground, 0.0][k]) * figure.scale)
+                let from = [-frame.gone[0], figure.ground, -frame.gone[1]];
+                [0, 1, 2].map(|k| (point[k] - from[k]) * figure.scale)
             });
             for (side, foot) in feet.iter().enumerate() {
                 assert!(
@@ -142,11 +164,12 @@ fn feet_neither_slide_nor_sink() {
                     "{name}: foot {side} at {} m, {number}",
                     foot[1]
                 );
+                // Somebody on tiptoe has the ball a little higher.
+                touched += usize::from(foot[1] < 0.004);
                 if let Some(before) = before
                     && foot[1] < 0.001
                     && before[side][1] < 0.001
                 {
-                    touched += 1;
                     let gone = [
                         foot[0] - before[side][0],
                         0.0,
@@ -157,7 +180,15 @@ fn feet_neither_slide_nor_sink() {
             }
             before = Some(feet);
         }
-        assert!(touched > 3, "{name}: touches the ground {touched} times");
+        // Those who climb or crawl do not stand on their feet.
+        let stands = !matches!(
+            clip.motion,
+            Motion::ClimbWall | Motion::ClimbDown | Motion::Crawl
+        );
+        assert!(
+            touched > 3 || !stands,
+            "{name}: touches the ground {touched} times"
+        );
     });
 }
 
@@ -168,6 +199,10 @@ fn speeds_are_those_of_people() {
             Motion::Walk => 0.7..1.7,
             Motion::Run => 1.9..4.2,
             Motion::Sprint => 3.6..8.0,
+            Motion::Stroll | Motion::Amble | Motion::Limp | Motion::Stagger => 0.35..1.4,
+            Motion::Hurry => 0.7..1.9,
+            Motion::Strut => 0.4..1.3,
+            Motion::Jog => 1.1..2.9,
             _ => -0.001..0.001,
         };
         assert!(
@@ -183,14 +218,15 @@ fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [0, 1, 2].map(|k| a[k] + b[k])
 }
 
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
 fn turned([x, y, z, w]: [f64; 4], v: [f64; 3]) -> [f64; 3] {
-    let cross = |a: [f64; 3], b: [f64; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
     let around = cross([x, y, z], v).map(|k| 2.0 * k);
     let more = cross([x, y, z], around);
     [0, 1, 2].map(|k| v[k] + w * around[k] + more[k])

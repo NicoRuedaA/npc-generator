@@ -17,20 +17,40 @@ pub struct Strand {
     /// Way done (0 to 1) and light that gets to every point.
     along: Vec<f32>,
     seen: Vec<f32>,
-    half_width: f32,
-    random: f32,
+    pub half_width: f32,
+    pub random: f32,
     kind: f32,
     /// Vertex of the head under the root.
-    root: u32,
+    pub root: u32,
 }
 
 impl Strand {
-    fn length(&self) -> f32 {
+    /// Whether it is one of those of a braid, which are few and thick.
+    pub fn is_braid(&self) -> bool {
+        (2.5..3.5).contains(&self.kind)
+    }
+
+    #[cfg(test)]
+    pub fn plain(points: Vec<Vec3>, random: f32) -> Self {
+        let last = (points.len() - 1) as f32;
+        Self {
+            along: (0..points.len()).map(|k| k as f32 / last).collect(),
+            seen: vec![1.0; points.len()],
+            points,
+            half_width: 5e-5,
+            random,
+            kind: 0.0,
+            root: 0,
+        }
+    }
+
+    pub fn length(&self) -> f32 {
         let pairs = self.points.windows(2);
         pairs.map(|pair| pair[0].distance(pair[1])).sum()
     }
 
-    fn at(&self, along: f32) -> (Vec3, f32) {
+    /// A point and the light that gets there.
+    pub fn at(&self, along: f32) -> (Vec3, f32) {
         let next = self.along.partition_point(|&own| own < along);
         let next = next.clamp(1, self.points.len() - 1);
         let [a, b] = [self.along[next - 1], self.along[next]];
@@ -134,7 +154,7 @@ impl Tones {
     }
 
     /// Of a lock: grey and colored hairs mix in it.
-    fn of_lock(&self, random: f32, along: f32, seen: f32) -> [f32; 3] {
+    pub fn of_lock(&self, random: f32, along: f32, seen: f32) -> [f32; 3] {
         const HAIRS: usize = 6;
         let mut sum = Vec3::ZERO;
         for k in 0..HAIRS {
@@ -146,7 +166,7 @@ impl Tones {
         (sum / HAIRS as f32).lerp(own, 0.2).to_array()
     }
 
-    fn of(&self, random: f32, along: f32, seen: f32) -> [f32; 3] {
+    pub fn of(&self, random: f32, along: f32, seen: f32) -> [f32; 3] {
         let (random, t) = (f64::from(random), f64::from(along));
         let own = |by: f64, more: f64| (random * by + more).fract();
         let grey = self.share + (own(7.31, 0.137) - 0.5) * 1.8 * self.share.min(1.0 - self.share);
@@ -178,6 +198,9 @@ pub struct Cards {
     pub pieces: usize,
     /// Width (m).
     pub width: f32,
+    /// Short hair takes up to so many times the strips, and none is wider than
+    /// this part of its length.
+    pub short: (f32, f32),
     /// Stand for one hair each, a little wider than it is.
     pub single: bool,
 }
@@ -203,8 +226,8 @@ impl Hair {
             return;
         }
         // Braids are few and thick: they get strips of their own.
-        let braid = |strand: &&Strand| (2.5..3.5).contains(&strand.kind);
-        let (braids, loose): (Vec<_>, Vec<_>) = strands.iter().partition(braid);
+        let (braids, loose): (Vec<_>, Vec<_>) =
+            strands.iter().partition(|strand| strand.is_braid());
         let lengths: Vec<f32> = loose.iter().map(|strand| strand.length()).collect();
         let mean = lengths.iter().sum::<f32>() / lengths.len().max(1) as f32;
         // The shortest ones do not come out.
@@ -220,7 +243,7 @@ impl Hair {
         // Short hair takes more strips, each narrower and with fewer stretches.
         let more = match cards.single {
             true => 1.0,
-            false => (0.05 / mean.max(0.001)).clamp(1.0, 4.0),
+            false => (0.05 / mean.max(0.001)).clamp(1.0, cards.short.0),
         };
         for (list, count, wide) in [
             (&loose, (cards.count as f32 * more) as usize, 1.0),
@@ -255,7 +278,7 @@ impl Hair {
         let width = if cards.single {
             (strand.half_width * 2.0).max(cards.width)
         } else {
-            (cards.width * wide * (length / 0.04).clamp(0.45, 1.0)).min(length * 0.22)
+            (cards.width * wide * (length / 0.04).clamp(0.45, 1.0)).min(length * cards.short.1)
                 * (0.75 + 0.5 * strand.random)
         };
         // Short hair does not need as many.

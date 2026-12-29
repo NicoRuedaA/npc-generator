@@ -22,6 +22,7 @@ mod garment;
 mod math;
 mod motion;
 mod piece;
+mod props;
 mod shoes;
 mod stance;
 mod street;
@@ -42,8 +43,9 @@ use stance::Stance;
 use sway::Sway;
 use wardrobe::{Wardrobe, Wearer};
 
-pub use clips::{Clip, ClipFrame, FRAMES_PER_SECOND, Mimic, Motion};
+pub use clips::{Clip, ClipFrame, FRAMES_PER_SECOND, Held, Mimic, Motion, Obstacle, Partner};
 pub use garment::{Fit, Garment, GarmentKind, Worn};
+pub use props::{Piece, Prop, Solid};
 pub use twist::Part;
 pub use wardrobe::{Clothes, Material};
 

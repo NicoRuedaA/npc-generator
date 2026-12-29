@@ -12,7 +12,7 @@ use batch::Shot;
 use bevy_face::face_core::{ADULT, CITIZEN_AGES, MAX_AGE, MIN_AGE};
 use bevy_face::{Camera, Expression, Extra, Gaze, Kit, Lighting, Muscles, Presentation, Rgb};
 use body_core::{Clothes, Motion, Pose};
-use figure_export::Quality;
+use figure_export::{HairShape, Quality};
 
 const HELP: &str = "\
 Usage:
@@ -68,10 +68,30 @@ Batch options:
   --output <folder>  where to save them (portraits)
 
 Export options:
-  --quality <q>      high, with some 100 000 triangles, or game, with some 25 000 (high)
+  --quality <q>      high, with some 75 000 triangles, game, with some 25 000, or
+                     far, with some 8 000 (high)
+  --hair-shape <s>   strips, flat and with hairs painted on them, or locks, closed
+                     and with a thickness (strips)
   --texture <pixels> side of the pictures: 256, 512, 1024, 2048 or 4096 (2048)
-  --motions <names>  idle, walk, run, sprint, talk, wave, celebrate and jump, as
-                     idle,walk, or none (all of them)
+  --motions <names>  some of these, as idle,walk, or all or none (the first eight):
+                     idle, walk, run, sprint, talk, wave, celebrate, jump,
+                     stroll, amble, hurry, strut, limp, stagger, jog, wait,
+                     look-around, fidget, stretch, yawn, cough, scratch-head,
+                     touch-hair, dust-off, crouch, chat, argue, listen, nod,
+                     refuse, shrug, laugh, think, show-way, calm-down, clap,
+                     knock, sit, sit-look, text, call, photo, drink, note,
+                     walk-start, walk-stop, run-start, run-stop, walk-to-run,
+                     run-to-walk, vault-fence, leap, climb-wall, climb-down,
+                     jump-down, roll, drop-prone, duck-under, sneak, crawl;
+                     and only for adults, cross, guard, jab, hook, uppercut,
+                     combo, elbow, knee, front-kick, side-kick, round-kick,
+                     shove, block-high, block-low, cover-head, dodge-back,
+                     dodge-aside, duck, break-free, grab-pull, grapple,
+                     shield-other, hit-face, hit-body, reel, fall-back,
+                     fall-front, rise-back, rise-front, draw-gun, aim, shoot,
+                     reload, holster-gun, peek-cover, draw-bat, bat-guard,
+                     bat-swing, bat-chop, bat-block, face-off, point-finger,
+                     hands-up, handcuff, be-cuffed
   --clothes <which>  kit or street (kit; street for a town)
   --wear <names>     garments of the closet, on those they are made for
   --output <folder>  where to save them (models)";
@@ -302,6 +322,10 @@ fn export_options(arguments: &[String]) -> Result<export::Options, String> {
                 let found = Quality::ALL.into_iter().find(|q| q.key() == value);
                 model.quality = found.ok_or(format!("unknown quality {value}"))?;
             }
+            "--hair-shape" => {
+                let found = HairShape::ALL.into_iter().find(|own| own.key() == value);
+                model.hair = found.ok_or(format!("unknown hair shape {value}"))?;
+            }
             "--texture" => {
                 model.texture = number(name, value)?;
                 if !model.texture.is_power_of_two() || !(256..=4096).contains(&model.texture) {
@@ -309,6 +333,7 @@ fn export_options(arguments: &[String]) -> Result<export::Options, String> {
                 }
             }
             "--motions" if value == "none" => model.motions.clear(),
+            "--motions" if value == "all" => model.motions = Motion::ALL.to_vec(),
             "--motions" => {
                 let find = |name: &str| {
                     let found = Motion::ALL.into_iter().find(|motion| motion.key() == name);
@@ -433,6 +458,16 @@ mod tests {
         );
         assert_eq!(own.model.motions, [Motion::Idle, Motion::Walk]);
         assert!(read("--motions none").unwrap().model.motions.is_empty());
+        assert_eq!(read("--motions all").unwrap().model.motions, Motion::ALL);
+        assert_eq!(read("--quality far").unwrap().model.motions, Motion::USUAL);
+        assert_eq!(
+            read("--hair-shape locks").unwrap().model.hair,
+            HairShape::Locks
+        );
+        assert!(read("--hair-shape wig").is_err());
+        for motion in Motion::ALL {
+            assert!(super::HELP.contains(motion.key()), "{}", motion.key());
+        }
         for line in [
             "--quality best",
             "--texture 1000",

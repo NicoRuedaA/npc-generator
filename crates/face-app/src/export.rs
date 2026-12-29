@@ -47,7 +47,12 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             let own: Vec<&Garment> = (garments.iter().copied())
                 .filter(|garment| garment.suits(profile))
                 .collect();
-            let model = exporter.model(profile, &options.model, &own)?;
+            let mut wanted = options.model.clone();
+            if profile.age() < figure_export::ADULT {
+                // Children neither fight nor have weapons.
+                wanted.motions.retain(|motion| !motion.for_adults());
+            }
+            let model = exporter.model(profile, &wanted, &own)?;
             let path = (options.output.join(file_name(profile))).with_extension("glb");
             std::fs::write(&path, &model)
                 .map_err(|error| format!("cannot write {}: {error}", path.display()))?;

@@ -15,7 +15,7 @@ use crate::moves::Movement;
 use crate::profile::Edition;
 use crate::random::{Randomizer, hash_seed};
 use crate::table::Table;
-use crate::{Expression, Feature, Presentation, Profile, Trait};
+use crate::{Expression, Extra, Feature, Presentation, Profile, Trait};
 
 const METADATA: &str = include_str!("../data/gnm-player-generator.json");
 const PAYLOAD: &[u8] = include_bytes!("../data/gnm-player-generator.bin");
@@ -32,6 +32,9 @@ const HEAD: &[u8] = include_bytes!("../data/gnm-official-head-render.glb");
 
 /// Standard deviation of the noise around each label's target.
 const TARGET_TAU: f64 = 0.3;
+/// The same for a measure that somebody chose. With none at all, measures that
+/// contradict each other would bend the head.
+const CHOSEN_TAU: f64 = 0.06;
 const TARGET_LIMIT: f64 = 2.0;
 const PRIOR_LIMIT: f64 = 3.0;
 /// Largest z-score of a measured feature in `SF4` faces.
@@ -150,6 +153,21 @@ fn distinguish(profile: &Profile, targets: &mut Vec<Target>) {
     }
 }
 
+/// Measures that somebody chose go before all others.
+fn choose(profile: &Profile, targets: &mut Vec<Target>) {
+    for &item in Extra::measures() {
+        if let Some(value) = item.measure(profile.extra(item)) {
+            targets.retain(|target| target.feature != item.key());
+            targets.push(Target {
+                feature: item.key(),
+                value,
+                added: false,
+                sources: String::new(),
+            });
+        }
+    }
+}
+
 fn presentation_targets(presentation: Presentation) -> Targets {
     match presentation {
         Presentation::Masculine => &[
@@ -195,6 +213,13 @@ struct Target {
     /// Added to the natural value of the face instead of replacing it.
     added: bool,
     sources: String,
+}
+
+impl Target {
+    /// Whether somebody chose it: only labels and chance have sources.
+    fn is_chosen(&self) -> bool {
+        self.sources.is_empty()
+    }
 }
 
 pub(crate) struct Part {
@@ -637,6 +662,11 @@ impl Model {
                 .map(|_| normal(&mut random).clamp(-PRIOR_LIMIT, PRIOR_LIMIT));
             coefficients.extend(more);
         }
+        // How much of what is only of this face there still is.
+        let own = 1.0 - f64::from(profile.extra(Extra::Average)) / 100.0;
+        if own < 1.0 {
+            coefficients.iter_mut().for_each(|value| *value *= own);
+        }
         let prior = coefficients.clone();
         coefficients.resize(self.head_count, 0.0);
 
@@ -647,10 +677,10 @@ impl Model {
             .enumerate()
             .map(|(row, &a)| {
                 let entry = |(column, &b): (usize, &usize)| {
-                    let noise = if row == column {
-                        TARGET_TAU * TARGET_TAU
-                    } else {
-                        0.0
+                    let noise = match row == column {
+                        true if targets[row].is_chosen() => CHOSEN_TAU * CHOSEN_TAU,
+                        true => TARGET_TAU * TARGET_TAU,
+                        false => 0.0,
                     };
                     product(self.gradient(a), self.gradient(b)) + noise
                 };
@@ -668,6 +698,7 @@ impl Model {
                     let limit = natural.abs().max(TARGET_LIMIT);
                     return (natural + target.value).clamp(-limit, limit) - natural;
                 }
+                let noise = if target.is_chosen() { 0.0 } else { noise * own };
                 target.value + TARGET_TAU * noise - natural
             })
             .collect();
@@ -680,11 +711,20 @@ impl Model {
         }
         if profile.edition >= Edition::Broad {
             // Chance and labels may add up to measures that hardly anyone has.
-            for _ in 0..4 {
+            // Those that somebody chose stay where they are meanwhile.
+            let mut limits = vec![[-MEASURE_LIMIT, MEASURE_LIMIT]; feature_weights.len()];
+            let mut rounds = 4;
+            for (target, &row) in targets.iter().zip(&active) {
+                if target.is_chosen() {
+                    limits[row] = [target.value; 2];
+                    rounds = 16;
+                }
+            }
+            for _ in 0..rounds {
                 for (row, weight) in feature_weights.iter_mut().enumerate() {
                     let gradient = self.gradient(row);
                     let measure = product(gradient, &coefficients);
-                    let excess = measure - measure.clamp(-MEASURE_LIMIT, MEASURE_LIMIT);
+                    let excess = measure - measure.clamp(limits[row][0], limits[row][1]);
                     if excess != 0.0 {
                         let step = excess / product(gradient, gradient);
                         *weight -= step;
@@ -736,6 +776,7 @@ impl Model {
                 }
             }
             distinguish(profile, &mut targets);
+            choose(profile, &mut targets);
             self.condition(profile, &targets)
         };
         let local = [
@@ -891,8 +932,38 @@ impl Model {
                 self.fill_cheeks(amount, &template, &landmarks, &mut positions);
             }
             self.keep_inside(&mut positions);
+            self.enlarge_eyes(profile, &mut positions);
         }
         positions
+    }
+
+    /// Larger eyes: balls, lids and lashes at the same time, less and less
+    /// towards the cheeks, the brows and the middle of the nose. Balls stay
+    /// round, and come forward half of what they grow.
+    fn enlarge_eyes(&self, profile: &Profile, positions: &mut [Vec3]) {
+        let more = f64::from(profile.extra(Extra::EyeSize)) / 100.0;
+        if more == 0.0 {
+            return;
+        }
+        for eye in self.eyeballs() {
+            let middle = |place: &dyn Fn(usize) -> Vec3| {
+                let sum = (eye.ball.iter()).fold([0.0; 3], |sum, &v| add(sum, place(v)));
+                scale(sum, 1.0 / eye.ball.len() as f64)
+            };
+            let usual = middle(&|v| wide(self.template[v]));
+            let now = middle(&|v| positions[v]);
+            let far = |sum: f64, &v: &usize| sum + length(sub(positions[v], now));
+            let radius = eye.ball.iter().fold(0.0, far) / eye.ball.len() as f64;
+            // Half of it goes away from the nose, which has to fit between them.
+            let kept = [-0.5 * radius * now[0].signum(), 0.0, 0.5 * radius];
+            for (position, &place) in positions.iter_mut().zip(&self.template) {
+                let away = length(sub(wide(place), usual));
+                let side = smoothstep(0.0, 0.012, f64::from(place[0]).abs());
+                let grow = more * side * (1.0 - smoothstep(0.016, 0.042, away));
+                let step = sub(sub(*position, now), kept);
+                *position = add(*position, scale(step, grow));
+            }
+        }
     }
 }
 
@@ -1399,6 +1470,88 @@ mod tests {
                         assert!(hidden, "{profile} {expression:?} {}", inner.vertex);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn chosen_measures_are_those_of_the_face() {
+        let model = Model::load();
+        let (mut worst, mut farthest) = (0f64, [0f64; 2]);
+        for (seed, &item) in (0u32..).zip(Extra::measures()) {
+            for wanted in [-1.5, 0.0, 1.5] {
+                let person = Profile::someone(seed * 31 + 7);
+                let person = person.with_extra(item, Extra::of_measure(wanted));
+                assert_eq!(item.measure(person.extra(item)), Some(wanted));
+                let own = model.identity(&person).coefficients;
+                let gradient = model.gradient(model.features[item.key()]);
+                let found: f64 = gradient.iter().zip(&own).map(|(a, b)| a * b).sum();
+                worst = worst.max((found - wanted).abs());
+            }
+        }
+        assert!(worst < 0.1, "{worst} standard deviations away");
+        // Neither do those that contradict each other bend the head.
+        let mut random = Randomizer::new(5);
+        for seed in 0..40 {
+            let person = Profile::someone(seed);
+            let every = Extra::measures().iter().fold(person, |own, &item| {
+                let end = if random.chance(0.5) { 1 } else { u8::MAX };
+                own.with_extra(item, end)
+            });
+            let far = |person: &Profile| {
+                let points = model.positions(person, Expression::Neutral);
+                let away = points.iter().zip(&model.template);
+                away.map(|(p, &usual)| length(sub(*p, wide(usual))))
+                    .fold(0.0, f64::max)
+            };
+            for (most, person) in farthest.iter_mut().zip([&person, &every]) {
+                *most = most.max(far(person));
+            }
+        }
+        let [usual, chosen] = farthest;
+        assert!(chosen < 1.25 * usual, "{chosen} m, and {usual} m by chance");
+    }
+
+    #[test]
+    fn faces_get_nearer_to_the_average() {
+        let model = Model::load();
+        for seed in 0..12u32 {
+            let person = Profile::someone(seed * 17 + 3);
+            let away = |percent: u8| {
+                let own = model.identity(&person.with_extra(Extra::Average, percent));
+                let all = own.coefficients.iter().chain(&own.more);
+                all.map(|value| value * value).sum::<f64>().sqrt()
+            };
+            let [usual, half, all] = [0, 55, 100].map(away);
+            assert!(half < 0.75 * usual && all < half, "{usual} {half} {all}");
+        }
+    }
+
+    #[test]
+    fn eyes_grow_as_a_whole() {
+        let model = Model::load();
+        for seed in 0..8u32 {
+            let person = Profile::someone(seed * 29 + 11);
+            let larger = person.with_extra(Extra::EyeSize, 30);
+            for expression in [Expression::Neutral, Expression::Smile] {
+                let before = model.positions(&person, expression);
+                let after = model.positions(&larger, expression);
+                for eye in model.eyeballs() {
+                    let ball = |points: &[Vec3]| {
+                        let own: Vec<Vec3> = eye.ball.iter().map(|&v| points[v]).collect();
+                        let front = own.iter().map(|p| p[2]).fold(f64::MIN, f64::max);
+                        let side = |low: f64, p: &Vec3| low.min(p[0]);
+                        let left = own.iter().map(|p| p[0]).fold(f64::MIN, f64::max);
+                        [left - own.iter().fold(f64::MAX, side), front]
+                    };
+                    let ([wide, front], [wider, nearer]) = (ball(&before), ball(&after));
+                    assert!((wider / wide - 1.3).abs() < 0.001, "{person}");
+                    // They do not pop out.
+                    assert!((0.0..0.003).contains(&(nearer - front)), "{person}");
+                }
+                // The rest of the face is as it was.
+                let moved = (before.iter().zip(&after)).filter(|(a, b)| a != b).count();
+                assert!(moved * 2 < before.len(), "{moved} of {}", before.len());
             }
         }
     }

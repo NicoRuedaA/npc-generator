@@ -1510,7 +1510,12 @@ void main() {
       mucosa = mix(mucosa, albedo, 0.5 * (1.0 - uSkinLightness));
       albedo = mix(albedo, mucosa * (0.92 + 0.16 * noise3(vObject * 3200.0)), wet * 0.85 * (1.0 - 0.55 * upperLid));
       normal = safeNormalize(normal + (vec3(noise3(vObject * 2600.0), noise3(vObject * 2600.0 + 17.0), noise3(vObject * 2600.0 + 31.0)) - 0.5) * 0.5 * caruncle, normal);
+#ifndef BAKE
       roughness = mix(roughness, 0.2, wet);
+#else
+      // Engines do not shade it by the lids: it would shine all around the eye.
+      roughness = mix(roughness, 0.76, wet);
+#endif
       cavity *= 1.0 - wet;
       // The visible waterline faces the opening: the coarse per-vertex bake
       // over-darkens it next to the eyeball.
@@ -1747,6 +1752,13 @@ void main() {
     }
     // The tear film and cornea (glass pass) carry the sharp reflections.
     roughness = 0.5;
+#ifdef BAKE
+    // There is no such pass in an engine: the ball shines itself, and a window
+    // is painted on every iris, on the same side.
+    roughness = 0.24;
+    vec2 window = vec2(dot(planar, cross(up, irisNormal)), dot(planar, up)) / irisRadius - vec2(-0.3, 0.29);
+    albedo = mix(albedo, vec3(0.98), 1.0 - smoothstep(0.09, 0.19, length(window)));
+#endif
     f0 = 0.012;
     specularWeight = 0.4 * (1.0 - iris);
     wrap = 0.12;
@@ -2680,6 +2692,13 @@ void main() {
 #ifdef BAKE
   // Always so: the compiler wants a way to the rest.
   if (uComponent >= 0) {
+    // Closed lips let no light in, but engines would draw a line of shine
+    // where the skin rolls inwards, and teeth as bright as in the open.
+    if (uComponent == 0) roughness = mix(roughness, 0.83, clamp(vA.x + vA.y + lipInside, 0.0, 1.0));
+    if (uComponent == 2 || uComponent == 3) {
+      albedo *= 0.45;
+      roughness = max(roughness, 0.55);
+    }
     vec3 own = mix(albedo, metalColor, metal) * occlusion;
     if (any(isnan(own)) || any(isinf(own))) own = uSkin;
     vec3 across = cross(vViewNormal, vTangent.xyz) * vTangent.w;

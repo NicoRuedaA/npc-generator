@@ -1,20 +1,26 @@
 //! Moves for the bodies: how they stand, walk, run, talk and cheer.
 //!
-//! Nothing here was recorded. Steps are built from the feet up: a foot on the
+//! Those of [`Motion::USUAL`] are built here, and the others were recorded: see
+//! `captures.rs`. Steps are built from the feet up: a foot on the
 //! ground stays where it is, or goes back as fast as the player goes ahead, and
 //! hips, knees and ankles follow from there. So steps fit everybody, whatever
 //! the length of the legs, and feet neither slide nor sink.
 
 use std::f64::consts::TAU;
 
-use face_core::{Profile, Randomizer, hash_seed};
+use face_core::{Presentation, Profile, Randomizer, hash_seed};
 
 use crate::data::joint;
 use crate::math::{
     Transform, Vec3, add, cross, dot, length, normalize, scale, smoothstep, sub, times, turn_about,
     turn_around, turned,
 };
-use crate::{Figure, GarmentKind, Rig};
+use crate::{Figure, GarmentKind, Prop, Rig};
+
+mod captures;
+mod holding;
+
+use holding::Marks;
 
 type Turn = [f64; 4];
 
@@ -24,26 +30,199 @@ const CLAVICLES: [usize; 2] = [8, 32];
 /// Gravity (m/s²).
 const GRAVITY: f64 = 9.81;
 
-/// What a figure does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Motion {
+macro_rules! motions {
+    ($($(#[$text:meta])* $name:ident = $key:literal,)*) => {
+        /// What a figure does.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Motion {
+            $($(#[$text])* $name,)*
+        }
+
+        impl Motion {
+            pub const ALL: [Self; [$($key),*].len()] = [$(Self::$name),*];
+
+            /// Stable textual key.
+            pub const fn key(self) -> &'static str {
+                match self {
+                    $(Self::$name => $key,)*
+                }
+            }
+        }
+    };
+}
+
+motions! {
     /// Stands, breathes and looks around.
-    Idle,
-    Walk,
-    Run,
-    Sprint,
+    Idle = "idle",
+    Walk = "walk",
+    Run = "run",
+    Sprint = "sprint",
     /// Stands and talks with both hands.
-    Talk,
+    Talk = "talk",
     /// Greets with the right hand.
-    Wave,
+    Wave = "wave",
     /// Hops with both arms up.
-    Celebrate,
+    Celebrate = "celebrate",
     /// Jumps once and lands.
-    Jump,
+    Jump = "jump",
+    /// Walks with time to spare.
+    Stroll = "stroll",
+    /// Walks slowly.
+    Amble = "amble",
+    /// Walks fast.
+    Hurry = "hurry",
+    /// Walks full of confidence.
+    Strut = "strut",
+    /// Walks with a leg that hurts.
+    Limp = "limp",
+    /// Walks after a few drinks.
+    Stagger = "stagger",
+    /// Runs slowly.
+    Jog = "jog",
+    /// Stands and has to wait.
+    Wait = "wait",
+    /// Looks to both sides.
+    LookAround = "look-around",
+    /// Stands and is nervous.
+    Fidget = "fidget",
+    /// Stretches the arms.
+    Stretch = "stretch",
+    Yawn = "yawn",
+    Cough = "cough",
+    ScratchHead = "scratch-head",
+    TouchHair = "touch-hair",
+    /// Brushes the clothes with the hands.
+    DustOff = "dust-off",
+    /// Stays squatting.
+    Crouch = "crouch",
+    /// Talks at ease.
+    Chat = "chat",
+    /// Talks excitedly.
+    Argue = "argue",
+    /// Stands and listens to somebody.
+    Listen = "listen",
+    /// Says yes with the head.
+    Nod = "nod",
+    /// Says no with the head.
+    Refuse = "refuse",
+    Shrug = "shrug",
+    /// Laughs out loud.
+    Laugh = "laugh",
+    /// Thinks something over.
+    Think = "think",
+    /// Points out the way with the right hand.
+    ShowWay = "show-way",
+    /// Asks somebody to calm down.
+    CalmDown = "calm-down",
+    Clap = "clap",
+    /// Knocks on a door.
+    Knock = "knock",
+    /// Sits on a chair, which the program has to put there: see
+    /// [`Clip::seat`].
+    Sit = "sit",
+    /// Sits and looks around.
+    SitLook = "sit-look",
+    /// Writes on a phone.
+    Text = "text",
+    /// Talks on a phone.
+    Call = "call",
+    /// Takes a picture with a phone.
+    Photo = "photo",
+    /// Drinks from a cup.
+    Drink = "drink",
+    /// Writes something down.
+    Note = "note",
+    /// Begins to walk.
+    WalkStart = "walk-start",
+    /// Walks, and stops.
+    WalkStop = "walk-stop",
+    RunStart = "run-start",
+    RunStop = "run-stop",
+    WalkToRun = "walk-to-run",
+    RunToWalk = "run-to-walk",
+    /// Goes over a fence with one hand on it.
+    VaultFence = "vault-fence",
+    /// Jumps far while running.
+    Leap = "leap",
+    ClimbWall = "climb-wall",
+    /// Lets go of a wall.
+    ClimbDown = "climb-down",
+    JumpDown = "jump-down",
+    /// Rolls over the ground.
+    Roll = "roll",
+    /// Throws the whole body on the ground.
+    DropProne = "drop-prone",
+    /// Runs under something.
+    DuckUnder = "duck-under",
+    /// Goes on with bent knees.
+    Sneak = "sneak",
+    Crawl = "crawl",
+    /// Hits with the right fist, ahead.
+    Cross = "cross",
+    /// Waits with both fists up.
+    Guard = "guard",
+    /// Hits with the left fist, ahead.
+    Jab = "jab",
+    Hook = "hook",
+    Uppercut = "uppercut",
+    /// Hits three times.
+    Combo = "combo",
+    Elbow = "elbow",
+    Knee = "knee",
+    FrontKick = "front-kick",
+    SideKick = "side-kick",
+    RoundKick = "round-kick",
+    /// Pushes somebody with both hands.
+    Shove = "shove",
+    BlockHigh = "block-high",
+    BlockLow = "block-low",
+    CoverHead = "cover-head",
+    DodgeBack = "dodge-back",
+    DodgeAside = "dodge-aside",
+    Duck = "duck",
+    /// Gets out of the hands of somebody.
+    BreakFree = "break-free",
+    /// Takes hold of somebody and pulls.
+    GrabPull = "grab-pull",
+    Grapple = "grapple",
+    /// Stands in front of somebody.
+    ShieldOther = "shield-other",
+    /// Is hit in the face.
+    HitFace = "hit-face",
+    /// Is hit in the belly.
+    HitBody = "hit-body",
+    /// Is pushed, and does not fall.
+    Reel = "reel",
+    FallBack = "fall-back",
+    FallFront = "fall-front",
+    /// Gets up from the back.
+    RiseBack = "rise-back",
+    /// Gets up from the belly.
+    RiseFront = "rise-front",
+    DrawGun = "draw-gun",
+    Aim = "aim",
+    Shoot = "shoot",
+    Reload = "reload",
+    HolsterGun = "holster-gun",
+    /// Looks around a corner with a pistol.
+    PeekCover = "peek-cover",
+    DrawBat = "draw-bat",
+    BatGuard = "bat-guard",
+    BatSwing = "bat-swing",
+    BatChop = "bat-chop",
+    BatBlock = "bat-block",
+    /// Comes too near to somebody.
+    FaceOff = "face-off",
+    PointFinger = "point-finger",
+    HandsUp = "hands-up",
+    /// Puts handcuffs on somebody.
+    Handcuff = "handcuff",
+    BeCuffed = "be-cuffed",
 }
 
 impl Motion {
-    pub const ALL: [Self; 8] = [
+    /// Those that everybody needs, each with an own way to do them.
+    pub const USUAL: [Self; 8] = [
         Self::Idle,
         Self::Walk,
         Self::Run,
@@ -54,43 +233,97 @@ impl Motion {
         Self::Jump,
     ];
 
-    /// Stable textual key.
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Walk => "walk",
-            Self::Run => "run",
-            Self::Sprint => "sprint",
-            Self::Talk => "talk",
-            Self::Wave => "wave",
-            Self::Celebrate => "celebrate",
-            Self::Jump => "jump",
-        }
-    }
-
     /// Whether it goes on from its end to its beginning.
     pub const fn repeats(self) -> bool {
-        !matches!(self, Self::Jump)
+        !matches!(self, Self::Jump) && !self.is_change() && !self.is_action()
+    }
+
+    /// Whether it goes over from one of [`Self::USUAL`] to another one.
+    pub const fn is_change(self) -> bool {
+        self.ends().is_some()
+    }
+
+    /// The moves before and after a change.
+    pub const fn ends(self) -> Option<[Self; 2]> {
+        Some(match self {
+            Self::WalkStart => [Self::Idle, Self::Walk],
+            Self::WalkStop => [Self::Walk, Self::Idle],
+            Self::RunStart => [Self::Idle, Self::Run],
+            Self::RunStop => [Self::Run, Self::Idle],
+            Self::WalkToRun => [Self::Walk, Self::Run],
+            Self::RunToWalk => [Self::Run, Self::Walk],
+            _ => return None,
+        })
+    }
+
+    /// Whether it is something that is done once, as to jump, to hit or to fall.
+    pub const fn is_action(self) -> bool {
+        self as usize >= Self::VaultFence as usize
+    }
+
+    /// Whether the head and the arms go where something is that they use.
+    const fn uses_hands(self) -> bool {
+        matches!(
+            self,
+            Self::Text | Self::Call | Self::Photo | Self::Drink | Self::Note
+        )
+    }
+
+    /// Whether only adults do it: fights, weapons and arrests.
+    pub const fn for_adults(self) -> bool {
+        self as usize >= Self::Cross as usize
+    }
+
+    /// Whether it was recorded. The others are built for every body.
+    pub const fn is_captured(self) -> bool {
+        self as usize >= Self::USUAL.len()
+    }
+
+    /// Whether somebody sits, and needs a chair.
+    pub const fn sits(self) -> bool {
+        matches!(self, Self::Sit | Self::SitLook)
     }
 
     /// The move of a figure from [`crate::BodyGenerator::rigged`]. Everybody
     /// has an own way to move, which the seed and the age decide.
     pub fn clip(self, figure: &Figure, rig: &Rig, profile: &Profile) -> Clip {
         let body = Body::new(figure, rig, profile, self);
-        let (seconds, speed, frames) = match self {
+        let seat = self.sits().then(|| body.under_thighs(rig));
+        let mut clip = match self {
             Self::Walk | Self::Run | Self::Sprint => body.steps(self),
             Self::Idle => body.stands(8.0, |_, _| {}),
             Self::Talk => body.talks(),
             Self::Wave => body.waves(),
             Self::Celebrate => body.celebrates(),
             Self::Jump => body.jumps(),
+            _ => body.plays(self),
         };
-        Clip {
-            motion: self,
-            seconds,
-            speed: speed * figure.scale,
-            frames,
+        clip.motion = self;
+        // As high as the thighs are at their lowest.
+        clip.seat = seat.map(|deep| {
+            let hips = clip.frames.iter().map(|frame| {
+                let places = frame.places(rig);
+                joint::LEGS.map(|leg| places[leg[0]][1])
+            });
+            let low = hips.flatten().fold(f64::MAX, f64::min);
+            (low - deep - figure.ground) * figure.scale
+        });
+        clip.speed *= figure.scale;
+        if let Some(partner) = &mut clip.partner {
+            partner.place = partner.place.map(|own| own * figure.scale);
         }
+        if let Some(obstacle) = &mut clip.obstacle {
+            obstacle.place = scale(obstacle.place, figure.scale);
+            obstacle.size = scale(obstacle.size, figure.scale);
+        }
+        clip.joins = self.ends().map(|[before, after]| {
+            let last = clip.frames.len() - 2;
+            [(before, 0), (after, last)].map(|(motion, k)| {
+                let own = &clip.frames[k..k + 2];
+                motion.clip(figure, rig, profile).like(rig, own)
+            })
+        });
+        clip
     }
 }
 
@@ -101,9 +334,109 @@ pub struct Clip {
     pub motion: Motion,
     pub seconds: f64,
     /// How fast (m/s) the ground goes back under the feet: figures stay in
-    /// their place, and the program moves them ahead this fast.
+    /// their place, and the program moves them ahead this fast. What does not
+    /// repeat has 0 here and goes as in [`ClipFrame::gone`].
     pub speed: f64,
+    /// Height (m) of the chair that somebody sits on, under the hips.
+    pub seat: Option<f64>,
+    /// What the figure uses.
+    pub props: Vec<Held>,
+    /// When (s) it hits something.
+    pub hits: Vec<f64>,
+    /// Somebody else who does the other half of it.
+    pub partner: Option<Partner>,
+    /// What the program has to put there.
+    pub obstacle: Option<Obstacle>,
+    /// For [`Motion::ends`]: the moments (s) of the moves before and after it
+    /// that look the most like its beginning and its end.
+    pub joins: Option<[f64; 2]>,
     pub frames: Vec<ClipFrame>,
+}
+
+/// A thing in a hand or on the hips.
+#[derive(Clone, Debug)]
+pub struct Held {
+    pub prop: Prop,
+    /// Joint of the rig that it goes with.
+    pub joint: usize,
+    /// When (s) it is there.
+    pub from: f64,
+    pub to: f64,
+    /// Place and turn for every moment, seen from the joint and turned with it.
+    /// In the units of the rig; things have the size of their pieces in meters.
+    pub poses: Vec<(Vec3, [f64; 4])>,
+}
+
+/// Where somebody else has to be for both to meet.
+#[derive(Clone, Copy, Debug)]
+pub struct Partner {
+    pub motion: Motion,
+    /// To the left and ahead of the figure at the beginning (m).
+    pub place: [f64; 2],
+    /// How far they are turned to the left (radians).
+    pub turn: f64,
+    /// How much later they begin (s).
+    pub later: f64,
+}
+
+/// Something to jump over, to climb or to stand behind.
+#[derive(Clone, Copy, Debug)]
+pub struct Obstacle {
+    /// "fence", "wall" or "platform".
+    pub kind: &'static str,
+    /// The middle of it on the ground, to the left, up and ahead of the figure
+    /// at the beginning (m).
+    pub place: Vec3,
+    pub turn: [f64; 4],
+    /// From side to side, height and depth (m).
+    pub size: Vec3,
+}
+
+impl Clip {
+    /// One that only moves the figure.
+    fn plain(seconds: f64, speed: f64, frames: Vec<ClipFrame>) -> Self {
+        Self {
+            motion: Motion::Idle,
+            seconds,
+            speed,
+            seat: None,
+            props: Vec::new(),
+            hits: Vec::new(),
+            partner: None,
+            obstacle: None,
+            joins: None,
+            frames,
+        }
+    }
+
+    /// The moment (s) that looks the most like two others that follow each
+    /// other, with bones that go the same way.
+    fn like(&self, rig: &Rig, own: &[ClipFrame]) -> f64 {
+        let seen = |frame: &ClipFrame| -> Vec<Vec3> {
+            let places = frame.places(rig);
+            let hips = places[0];
+            // Fingers do not matter.
+            let is_finger = |joint: usize| {
+                (joint::ARMS.iter()).any(|arm| (arm[2] + 1..=arm[2] + 20).contains(&joint))
+            };
+            let own = (0..places.len()).filter(|&joint| !is_finger(joint));
+            own.map(|joint| sub(places[joint], hips)).collect()
+        };
+        let [first, second] = [seen(&own[0]), seen(&own[1])];
+        let all: Vec<_> = self.frames.iter().map(seen).collect();
+        let apart = |pair: &[Vec<Vec3>]| -> f64 {
+            let own = first.iter().zip(&second).zip(pair[0].iter().zip(&pair[1]));
+            own.map(|((a, b), (c, d))| {
+                let place = length(sub(*a, *c));
+                let way = length(sub(sub(*b, *a), sub(*d, *c)));
+                place * place + 4.0 * way * way
+            })
+            .sum()
+        };
+        let near = all.windows(2).map(apart).enumerate();
+        let near = near.min_by(|a, b| a.1.total_cmp(&b.1));
+        near.map_or(0, |(k, _)| k) as f64 / FRAMES_PER_SECOND
+    }
 }
 
 /// One moment of a move.
@@ -115,6 +448,10 @@ pub struct ClipFrame {
     /// (quaternion x, y, z, w).
     pub turns: Vec<Turn>,
     pub mimic: Mimic,
+    /// How far the whole figure has gone to the left and ahead since the
+    /// beginning, in the same units. The hips and all the rest are seen from
+    /// there.
+    pub gone: [f64; 2],
 }
 
 /// What the face does, from 0 to 1.
@@ -125,6 +462,11 @@ pub struct Mimic {
     pub pucker: f64,
     pub smile: f64,
     pub brows: f64,
+    pub brows_down: f64,
+    pub squint: f64,
+    pub wide: f64,
+    pub upper_lip: f64,
+    pub lower_lip: f64,
 }
 
 impl ClipFrame {
@@ -291,6 +633,11 @@ struct Body<'a> {
     tall: f64,
     /// Something hangs from the left hand.
     carries: bool,
+    presentation: Presentation,
+    /// Points of the head, and those of trunk and legs with their clothes: only
+    /// for the moves that need them.
+    marks: Option<Marks>,
+    dressed: Vec<Vec3>,
     manner: Manner,
     random: Randomizer,
 }
@@ -464,6 +811,23 @@ impl<'a> Body<'a> {
             hands,
             tall: rig.joints[0][1] - ground,
             carries: (figure.worn.iter()).any(|worn| worn.kind == GarmentKind::Hand),
+            presentation: profile.presentation(),
+            marks: motion.uses_hands().then(|| {
+                let skin: Vec<Vec3> = (rig.points.iter().zip(&rig.share))
+                    .filter(|(_, share)| **share > 0.99)
+                    .map(|(point, _)| *point)
+                    .collect();
+                let eyes = [0, 1].map(|k| figure.face.eyes.rigs[k].ball.center);
+                Marks::new(&figure.face.landmarks, eyes, &skin, figure.scale)
+            }),
+            dressed: if motion.is_action() {
+                (figure.body.positions.iter().zip(&figure.body.uvs))
+                    .filter(|(_, place)| place[0] < 0.0)
+                    .map(|(point, _)| point.map(f64::from))
+                    .collect()
+            } else {
+                Vec::new()
+            },
             manner,
             random: Randomizer::new(hash_seed(&text)),
         }
@@ -475,6 +839,7 @@ impl<'a> Body<'a> {
             hips: self.rig.joints[0],
             turns: vec![STILL; self.rig.joints.len()],
             mimic: Mimic::default(),
+            gone: [0.0; 2],
         }
     }
 
@@ -602,6 +967,20 @@ impl<'a> Body<'a> {
         }
     }
 
+    /// How thick the thighs are behind the hips, which is what lies on a chair.
+    fn under_thighs(&self, rig: &Rig) -> f64 {
+        let deep = joint::LEGS.map(|[hip, knee, _]| {
+            let (from, to) = (rig.joints[hip], rig.joints[knee]);
+            let near = (rig.points.iter().zip(&rig.follows)).filter(|(point, follows)| {
+                let along = (from[1] - point[1]) / (from[1] - to[1]);
+                (0.1..0.5).contains(&along) && follows.iter().any(|&(joint, _)| joint == hip)
+            });
+            let back = near.map(|(point, _)| from[2] - point[2]);
+            back.fold(0.0, f64::max)
+        });
+        deep[0].max(deep[1])
+    }
+
     /// Place of a hip once the pelvis is in its place.
     fn hip(&self, frame: &ClipFrame, side: usize) -> Vec3 {
         let bone = sub(self.legs[side].joints[0], self.rig.joints[0]);
@@ -610,16 +989,21 @@ impl<'a> Body<'a> {
 
     /// Bend hip and knee so that the foot gets to its place.
     fn set_leg(&self, frame: &mut ClipFrame, side: usize, step: Step) {
+        // The knee looks where the hips and the foot do, half and half.
+        let ahead = mixed(frame.turns[0], step.foot, 0.4);
+        let mut hinge = turned(ahead, [1.0, 0.0, 0.0]);
+        hinge[1] = 0.0;
+        self.set_leg_around(frame, side, step, hinge);
+    }
+
+    /// The same with a knee that bends around an axis, from right to left.
+    fn set_leg_around(&self, frame: &mut ClipFrame, side: usize, step: Step, hinge: Vec3) {
         let leg = &self.legs[side];
         let hip = self.hip(frame, side);
         let [upper, lower] = leg.long;
         let way = sub(step.ankle, hip);
         let far = length(way).clamp((upper - lower).abs() + 1e-4, (upper + lower) * 0.9999);
         let way = normalize(way);
-        // The knee looks where the hips and the foot do, half and half.
-        let ahead = mixed(frame.turns[0], step.foot, 0.4);
-        let mut hinge = turned(ahead, [1.0, 0.0, 0.0]);
-        hinge[1] = 0.0;
         let hinge = normalize(sub(hinge, scale(way, dot(hinge, way))));
         let front = cross(way, hinge);
         let cosine = (upper * upper + far * far - lower * lower) / (2.0 * upper * far);
@@ -650,23 +1034,39 @@ impl<'a> Body<'a> {
 
     /// Lift a foot that would go through the ground.
     fn clear(&self, side: usize, step: &mut Step, room: f64) {
+        step.ankle[1] += (room - self.over_ground(side, step)).max(0.0);
+    }
+
+    /// How high the lowest point of a foot is: of its sole, or of its other side
+    /// when somebody lies on their front.
+    fn over_ground(&self, side: usize, step: &Step) -> f64 {
         let leg = &self.legs[side];
         let ball = sub(leg.joints[3], leg.joints[2]);
         let [heel, under, tip] = leg.sole;
-        let front = add(turned(step.foot, ball), turned(step.toes, sub(tip, ball)));
-        let low = [turned(step.foot, heel), turned(step.foot, under), front];
+        // How thick a shoe is there, by its length.
+        let long = length(ball);
+        let over = |point: Vec3, share: f64| add(point, [0.0, share * long, 0.0]);
+        let front = |tip: Vec3| add(turned(step.foot, ball), turned(step.toes, sub(tip, ball)));
+        let low = [
+            turned(step.foot, heel),
+            turned(step.foot, under),
+            front(tip),
+            turned(step.foot, [0.0, 0.0, 0.4 * long]),
+            turned(step.foot, over(under, 0.55)),
+            front(over(tip, 0.35)),
+        ];
         let low = low
             .map(|point| point[1])
             .into_iter()
             .fold(f64::MAX, f64::min);
-        step.ankle[1] += (self.ground + room - step.ankle[1] - low).max(0.0);
+        step.ankle[1] + low - self.ground
     }
 
     fn moments(&self, seconds: f64) -> usize {
         (seconds * FRAMES_PER_SECOND).round() as usize
     }
 
-    fn steps(mut self, motion: Motion) -> (f64, f64, Vec<ClipFrame>) {
+    fn steps(mut self, motion: Motion) -> Clip {
         let gait = match motion {
             Motion::Walk => WALK,
             Motion::Run => RUN,
@@ -731,7 +1131,7 @@ impl<'a> Body<'a> {
             frame
         });
         let frames = frames.collect();
-        (seconds, speed, frames)
+        Clip::plain(seconds, speed, frames)
     }
 
     /// Hips, back and head at a moment of a step.
@@ -882,11 +1282,7 @@ impl<'a> Body<'a> {
     }
 
     /// Standing for some seconds, with something more on top.
-    fn stands(
-        mut self,
-        seconds: f64,
-        more: impl Fn(&mut ClipFrame, f64),
-    ) -> (f64, f64, Vec<ClipFrame>) {
+    fn stands(mut self, seconds: f64, more: impl Fn(&mut ClipFrame, f64)) -> Clip {
         let blinks = self.blinks(seconds);
         // Places that the eyes jump to, and the head follows a little later.
         let glances: Vec<[f64; 3]> = (0..(seconds / 1.6) as usize)
@@ -916,7 +1312,7 @@ impl<'a> Body<'a> {
             frame
         });
         let frames = frames.collect();
-        (seconds, 0.0, frames)
+        Clip::plain(seconds, 0.0, frames)
     }
 
     /// Breathing, with the weight going from one leg to the other.
@@ -946,16 +1342,17 @@ impl<'a> Body<'a> {
         frame
     }
 
-    fn talks(mut self) -> (f64, f64, Vec<ClipFrame>) {
-        const SECONDS: f64 = 9.0;
+    /// A mouth that speaks for some seconds: how far it is open and how round,
+    /// at a second.
+    fn speech(&mut self, seconds: f64) -> impl Fn(f64) -> [f64; 2] + use<> {
         // Syllables, four or five every second, with pauses between sentences.
-        let mut syllables: Vec<[f64; 5]> = Vec::new();
+        let mut syllables: Vec<[f64; 4]> = Vec::new();
         let mut time = 0.35;
         let mut left = 9;
-        while time < SECONDS - 0.7 {
+        while time < seconds - 0.7 {
             let [a, b, c] = [0; 3].map(|_| self.random.next_f64());
             let long = 0.17 + 0.09 * a;
-            syllables.push([time, long, 0.25 + 0.5 * b, (c - 0.55).max(0.0) * 1.9, a]);
+            syllables.push([time, long, 0.25 + 0.5 * b, (c - 0.55).max(0.0) * 1.9]);
             time += long;
             left -= 1;
             if left == 0 {
@@ -963,6 +1360,23 @@ impl<'a> Body<'a> {
                 left = 7 + (c * 7.0) as i32;
             }
         }
+        move |time: f64| {
+            let mut mouth = [0.0f64; 2];
+            for &[start, long, open, round] in &syllables {
+                let t = (time - start) / long;
+                if (-0.25..1.25).contains(&t) {
+                    let shape = (std::f64::consts::PI * ((t + 0.25) / 1.5)).sin().powi(2);
+                    mouth[0] = mouth[0].max(open * shape);
+                    mouth[1] = mouth[1].max(round * shape);
+                }
+            }
+            [mouth[0], mouth[1].min(0.9)]
+        }
+    }
+
+    fn talks(mut self) -> Clip {
+        const SECONDS: f64 = 9.0;
+        let mouth = self.speech(SECONDS);
         let beats: Vec<[f64; 4]> = (0..7)
             .map(|k| {
                 let [a, b, c] = [0; 3].map(|_| self.random.next_f64());
@@ -973,17 +1387,7 @@ impl<'a> Body<'a> {
         let talk = self.copy();
         self.stands(SECONDS, move |frame, at| {
             let time = at * SECONDS;
-            let mut mouth = [0.0f64; 2];
-            for &[start, long, open, round, _] in &syllables {
-                let t = (time - start) / long;
-                if (-0.25..1.25).contains(&t) {
-                    let shape = (std::f64::consts::PI * ((t + 0.25) / 1.5)).sin().powi(2);
-                    mouth[0] = mouth[0].max(open * shape);
-                    mouth[1] = mouth[1].max(round * shape);
-                }
-            }
-            frame.mimic.jaw = mouth[0];
-            frame.mimic.pucker = mouth[1].min(0.9);
+            [frame.mimic.jaw, frame.mimic.pucker] = mouth(time);
             // Hands go up for the whole of it, and strike with some words.
             let up =
                 smoothstep(0.4, 1.3, time) * (1.0 - smoothstep(SECONDS - 1.5, SECONDS - 0.5, time));
@@ -1036,12 +1440,15 @@ impl<'a> Body<'a> {
             hands: self.hands,
             tall: self.tall,
             carries: self.carries,
+            presentation: self.presentation,
+            marks: None,
+            dressed: Vec::new(),
             manner: Manner { ..self.manner },
             random: self.random.clone(),
         }
     }
 
-    fn waves(self) -> (f64, f64, Vec<ClipFrame>) {
+    fn waves(self) -> Clip {
         const SECONDS: f64 = 4.0;
         let own = self.copy();
         self.stands(SECONDS, move |frame, at| {
@@ -1085,7 +1492,7 @@ impl<'a> Body<'a> {
         }
     }
 
-    fn celebrates(mut self) -> (f64, f64, Vec<ClipFrame>) {
+    fn celebrates(mut self) -> Clip {
         // Two hops, each with a flight of so many seconds.
         const FLIGHT: f64 = 0.3;
         const HOP: f64 = 0.62;
@@ -1151,10 +1558,10 @@ impl<'a> Body<'a> {
             frame
         });
         let frames = frames.collect();
-        (seconds, 0.0, frames)
+        Clip::plain(seconds, 0.0, frames)
     }
 
-    fn jumps(self) -> (f64, f64, Vec<ClipFrame>) {
+    fn jumps(self) -> Clip {
         const SECONDS: f64 = 1.7;
         const LEAVE: f64 = 0.6;
         const FLIGHT: f64 = 0.5;
@@ -1247,7 +1654,7 @@ impl<'a> Body<'a> {
             frame
         });
         let frames = frames.collect();
-        (seconds, 0.0, frames)
+        Clip::plain(seconds, 0.0, frames)
     }
 }
 
